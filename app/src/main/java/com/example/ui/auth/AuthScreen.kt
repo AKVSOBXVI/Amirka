@@ -60,11 +60,13 @@ import com.example.R
 import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.PrivacyBadgePill
 import com.example.ui.theme.GhaddTheme
+import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.launch
 
 @Composable
 fun AuthScreen(
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onAuthSuccess: (FirebaseUser) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -196,6 +198,7 @@ fun AuthScreen(
                         when (val outcome = signInWithGoogleInteractive(context)) {
                             is GoogleSignInOutcome.Success -> {
                                 isSigningIn = false
+                                onAuthSuccess(outcome.user)
                             }
                             GoogleSignInOutcome.Cancelled -> {
                                 isSigningIn = false

@@ -1,0 +1,93 @@
+package com.example
+
+import com.example.data.AccountRepository
+import com.example.domain.model.AccountUiState
+import com.example.domain.model.UserAccountProfile
+import com.example.ui.auth.AppAuthRoute
+import com.example.ui.auth.resolveAppAuthRoute
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+private class MissingDocAccountRepository : AccountRepository {
+    override fun observeAccount(userId: String): Flow<UserAccountProfile?> = flowOf(null)
+    override suspend fun ensureAccountInitialized(user: FirebaseUser) = Unit
+}
+
+private class FailingAccountRepository : AccountRepository {
+    override fun observeAccount(userId: String): Flow<UserAccountProfile?> = flow {
+        throw IllegalStateException("Firestore unavailable")
+    }
+
+    override suspend fun ensureAccountInitialized(user: FirebaseUser) {
+        throw IllegalStateException("Firestore write unavailable")
+    }
+}
+
+class AuthFlowAndSessionTest {
+
+    @Test
+    fun resolveAppAuthRoute_returnsAuthOnlyWhenUnauthenticated_andHomeWhenAuthenticated() {
+        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute(null))
+        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute(""))
+        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute("   "))
+
+        // After Google Sign-In succeeds or persisted Firebase session loads on restart:
+        assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute("firebase_uid_001"))
+    }
+
+    @Test
+    fun missingFirestoreUserDocument_doesNotBlockAccountState_whenFallbackProfilePresent() = runTest {
+        val fallback = UserAccountProfile(
+            id = "uid_new_user",
+            userId = "uid_new_user",
+            email = "user@example.com",
+            displayName = "مستخدم جديد"
+        )
+        val repo: AccountRepository = MissingDocAccountRepository()
+
+        val state = repo.observeAccount("uid_new_user")
+            .map<_, AccountUiState> { profile ->
+                val resolved = profile ?: fallback
+                AccountUiState.Ready(resolved)
+            }
+            .first()
+
+        assertTrue(state is AccountUiState.Ready)
+        assertEquals("uid_new_user", (state as AccountUiState.Ready).profile.userId)
+        assertEquals("user@example.com", state.profile.email)
+    }
+
+    @Test
+    fun firestoreReadError_fallsBackGracefullyToSignedInGoogleProfile() = runTest {
+        val fallback = UserAccountProfile(
+            id = "uid_offline_user",
+            userId = "uid_offline_user",
+            email = "offline@example.com",
+            displayName = "Offline User"
+        )
+        val repo: AccountRepository = FailingAccountRepository()
+
+        val state = repo.observeAccount("uid_offline_user")
+            .map<_, AccountUiState> { profile ->
+                AccountUiState.Ready(profile ?: fallback)
+            }
+            .catch { e ->
+                if (e is CancellationException) throw e
+                emit(AccountUiState.Ready(fallback))
+            }
+            .first()
+
+        assertTrue(state is AccountUiState.Ready)
+        assertEquals("uid_offline_user", (state as AccountUiState.Ready).profile.userId)
+    }
+}

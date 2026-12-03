@@ -1,6 +1,8 @@
 package com.example.ui.auth
 
+import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
 import androidx.credentials.CredentialManager
@@ -14,6 +16,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
@@ -22,18 +25,36 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val AUTH_TAG = "GhaddAuth"
+private val interactiveSignInInProgress = AtomicBoolean(false)
+
+enum class AppAuthRoute {
+    AUTH,
+    HOME
+}
+
+internal fun resolveAppAuthRoute(authenticatedUserId: String?): AppAuthRoute =
+    if (authenticatedUserId.isNullOrBlank()) AppAuthRoute.AUTH else AppAuthRoute.HOME
+
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 fun com.google.firebase.auth.FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    trySend(currentUser)
     val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { firebaseAuth ->
         trySend(firebaseAuth.currentUser)
     }
     addAuthStateListener(listener)
     awaitClose { removeAuthStateListener(listener) }
-}
+}.distinctUntilChanged { old, new -> old?.uid == new?.uid }
 
 sealed interface GoogleSignInOutcome {
     data class Success(val user: FirebaseUser) : GoogleSignInOutcome
@@ -47,9 +68,11 @@ sealed interface GoogleSignInOutcome {
  */
 suspend fun attemptAutoSignIn(context: Context): Boolean {
     if (Firebase.auth.currentUser != null) return true
+    if (interactiveSignInInProgress.get()) return false
     val serverClientId = resolveDefaultWebClientId(context) ?: return false
 
-    val credentialManager = CredentialManager.create(context)
+    val credentialContext = context.findActivity() ?: context
+    val credentialManager = CredentialManager.create(credentialContext)
     val googleIdOption = GetGoogleIdOption.Builder()
         .setFilterByAuthorizedAccounts(true)
         .setServerClientId(serverClientId)
@@ -61,15 +84,15 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
         .build()
 
     return try {
-        val result = credentialManager.getCredential(context = context, request = request)
+        val result = credentialManager.getCredential(context = credentialContext, request = request)
         val credential = result.credential
         if (credential is CustomCredential &&
             credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
         ) {
             val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
             val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
-            Firebase.auth.signInWithCredential(firebaseCred).await()
-            true
+            val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
+            (authResult.user ?: Firebase.auth.currentUser) != null
         } else {
             false
         }
@@ -77,7 +100,11 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
         throw e
     } catch (_: NoCredentialException) {
         false
-    } catch (_: GetCredentialException) {
+    } catch (e: GetCredentialException) {
+        Log.w(AUTH_TAG, "Silent auto sign-in skipped: ${e.message}")
+        false
+    } catch (e: Exception) {
+        Log.w(AUTH_TAG, "Silent auto sign-in failed: ${e.message}")
         false
     }
 }
@@ -86,17 +113,23 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
  * Interactive Google Sign-In flow triggered by the user tapping the Sign in with Google button.
  */
 suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
+    Firebase.auth.currentUser?.let { existingUser ->
+        return GoogleSignInOutcome.Success(existingUser)
+    }
+
     val serverClientId = resolveDefaultWebClientId(context)
         ?: return GoogleSignInOutcome.Error("تعذر العثور على إعدادات عميل Google Web. تأكد من إضافة ملف google-services.json الصحيح.")
 
-    val credentialManager = CredentialManager.create(context)
+    val credentialContext = context.findActivity() ?: context
+    val credentialManager = CredentialManager.create(credentialContext)
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
     val request = GetCredentialRequest.Builder()
         .addCredentialOption(signInOption)
         .build()
 
+    interactiveSignInInProgress.set(true)
     return try {
-        val result = credentialManager.getCredential(context = context, request = request)
+        val result = credentialManager.getCredential(context = credentialContext, request = request)
         val credential = result.credential
         if (credential is CustomCredential &&
             credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
@@ -104,7 +137,7 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
             val tokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
             val firebaseCred = GoogleAuthProvider.getCredential(tokenCredential.idToken, null)
             val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
-            val user = authResult.user
+            val user = authResult.user ?: Firebase.auth.currentUser
             if (user != null) {
                 GoogleSignInOutcome.Success(user)
             } else {
@@ -115,17 +148,25 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
         }
     } catch (e: CancellationException) {
         throw e
-    } catch (_: GetCredentialCancellationException) {
-        GoogleSignInOutcome.Cancelled
+    } catch (e: GetCredentialCancellationException) {
+        Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
+        Firebase.auth.currentUser?.let { existingUser ->
+            GoogleSignInOutcome.Success(existingUser)
+        } ?: GoogleSignInOutcome.Cancelled
     } catch (e: NoCredentialException) {
         Log.w(AUTH_TAG, "No Google credential available on device", e)
         GoogleSignInOutcome.Error("لا يوجد حساب Google متاح أو مهيأ على هذا الجهاز.")
     } catch (e: GetCredentialException) {
         Log.e(AUTH_TAG, "CredentialManager error", e)
         GoogleSignInOutcome.Error("تعذر تسجيل الدخول عبر Google (${e.message ?: "خطأ اتصال"}). تأكد من توفر خدمات Google Play واتصال الإنترنت.")
+    } catch (e: FirebaseAuthException) {
+        Log.e(AUTH_TAG, "FirebaseAuth error (${e.errorCode}): ${e.message}", e)
+        GoogleSignInOutcome.Error("تعذر توثيق حساب Google مع Firebase (${e.errorCode}).")
     } catch (e: Exception) {
         Log.e(AUTH_TAG, "Firebase Google sign-in error", e)
-        GoogleSignInOutcome.Error("حدث خطأ أثناء توثيق حساب Google.")
+        GoogleSignInOutcome.Error("حدث خطأ أثناء توثيق حساب Google: ${e.localizedMessage ?: "خطأ غير متوقع"}")
+    } finally {
+        interactiveSignInInProgress.set(false)
     }
 }
 
@@ -136,7 +177,7 @@ suspend fun signOutGoogleAccount(context: Context) {
     withContext(NonCancellable) {
         runCatching { Firebase.auth.signOut() }
         runCatching {
-            CredentialManager.create(context)
+            CredentialManager.create(context.applicationContext)
                 .clearCredentialState(ClearCredentialStateRequest())
         }
     }

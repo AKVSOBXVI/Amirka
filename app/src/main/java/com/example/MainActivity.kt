@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -29,6 +30,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ads.AdMobManager
@@ -36,18 +40,22 @@ import com.example.data.FirestoreAccountRepository
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.ThemePreference
+import com.example.domain.model.UserAccountProfile
 import com.example.ui.GhaddAlBasarApp
 import com.example.ui.GhaddSplashOverlay
 import com.example.ui.GhaddViewModel
+import com.example.ui.auth.AppAuthRoute
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.attemptAutoSignIn
-import com.example.ui.auth.authStateFlow
+import com.example.ui.auth.resolveAppAuthRoute
 import com.example.ui.auth.signOutGoogleAccount
 import com.example.ui.theme.GhaddAlBasarTheme
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -65,6 +73,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val windowSizeClass = calculateWindowSizeClass(this)
             val appContext = applicationContext
+            val lifecycleOwner = LocalLifecycleOwner.current
             val settingsRepo = remember { SettingsRepository(appContext) }
             val settings by settingsRepo.settingsFlow.collectAsStateWithLifecycle(initialValue = AppSettings())
 
@@ -74,12 +83,47 @@ class MainActivity : ComponentActivity() {
                 ThemePreference.DARK -> true
             }
 
-            val hasFirebase = FirebaseApp.getApps(appContext).isNotEmpty()
-            val currentUser by remember(hasFirebase) {
-                if (hasFirebase) Firebase.auth.authStateFlow() else flowOf(null)
-            }.collectAsStateWithLifecycle(
-                initialValue = if (hasFirebase) runCatching { Firebase.auth.currentUser }.getOrNull() else null
-            )
+            val hasFirebase = remember { FirebaseApp.getApps(appContext).isNotEmpty() }
+            var currentUser by remember {
+                mutableStateOf<FirebaseUser?>(
+                    if (hasFirebase) runCatching { Firebase.auth.currentUser }.getOrNull() else null
+                )
+            }
+
+            // Keep AuthStateListener continuously attached even when Credential Manager / Play Services
+            // temporarily pauses or stops MainActivity during Google account selection.
+            DisposableEffect(hasFirebase) {
+                if (!hasFirebase) {
+                    onDispose { }
+                } else {
+                    val auth = Firebase.auth
+                    currentUser = auth.currentUser
+                    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+                        currentUser = firebaseAuth.currentUser
+                    }
+                    auth.addAuthStateListener(listener)
+                    onDispose { auth.removeAuthStateListener(listener) }
+                }
+            }
+
+            // Also synchronize persisted Firebase session whenever Activity resumes after external auth UI.
+            DisposableEffect(lifecycleOwner, hasFirebase) {
+                if (!hasFirebase) {
+                    onDispose { }
+                } else {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            val latestUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+                            if (currentUser?.uid != latestUser?.uid) {
+                                currentUser = latestUser
+                            }
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
+                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+                }
+            }
+
             var showSplash by rememberSaveable { mutableStateOf(true) }
             var mountMainContent by remember { mutableStateOf(!showSplash) }
             val adMobManager = remember { AdMobManager(appContext) }
@@ -99,10 +143,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(showSplash) {
+            LaunchedEffect(showSplash, hasFirebase) {
                 if (!showSplash) {
-                    runCatching { attemptAutoSignIn(this@MainActivity) }
                     adMobManager.gatherConsentAndInitialize(this@MainActivity)
+                    if (hasFirebase && currentUser == null) {
+                        launch {
+                            val signedIn = runCatching { attemptAutoSignIn(this@MainActivity) }
+                                .getOrDefault(false)
+                            if (signedIn) {
+                                currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
+                            }
+                        }
+                    }
                 }
             }
 
@@ -111,37 +163,64 @@ class MainActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (mountMainContent) {
                             val user = currentUser
-                            if (user == null) {
-                                AuthScreen()
-                            } else {
-                                key(user.uid) {
-                                    val accountRepository = remember(user.uid) {
-                                        FirestoreAccountRepository(appContext)
-                                    }
-                                    LaunchedEffect(user.uid) {
-                                        runCatching {
-                                            accountRepository.ensureAccountInitialized(user)
+                            when (resolveAppAuthRoute(user?.uid)) {
+                                AppAuthRoute.AUTH -> {
+                                    AuthScreen(
+                                        onAuthSuccess = { signedInUser ->
+                                            currentUser = signedInUser
                                         }
-                                    }
-                                    val viewModel: GhaddViewModel = viewModel(
-                                        key = user.uid,
-                                        factory = GhaddViewModel.factory(
-                                            application = application,
-                                            userId = user.uid,
-                                            accountRepository = accountRepository,
-                                            adMobManager = adMobManager
-                                        )
                                     )
-                                    GhaddAlBasarApp(
-                                        viewModel = viewModel,
-                                        windowSizeClass = windowSizeClass,
-                                        onSignOut = {
-                                            scope.launch {
-                                                signOutGoogleAccount(this@MainActivity)
+                                }
+
+                                AppAuthRoute.HOME -> {
+                                    val authenticatedUser = user!!
+                                    key(authenticatedUser.uid) {
+                                        val accountRepository = remember(authenticatedUser.uid) {
+                                            FirestoreAccountRepository(appContext)
+                                        }
+                                        LaunchedEffect(authenticatedUser.uid) {
+                                            try {
+                                                accountRepository.ensureAccountInitialized(authenticatedUser)
+                                            } catch (e: CancellationException) {
+                                                throw e
+                                            } catch (_: Exception) {
+                                                // Missing or offline Firestore profile must never block Home Screen access.
                                             }
-                                        },
-                                        showSplashInitially = false
-                                    )
+                                        }
+                                        val fallbackProfile = remember(
+                                            authenticatedUser.uid,
+                                            authenticatedUser.email,
+                                            authenticatedUser.displayName
+                                        ) {
+                                            UserAccountProfile(
+                                                id = authenticatedUser.uid,
+                                                userId = authenticatedUser.uid,
+                                                email = authenticatedUser.email,
+                                                displayName = authenticatedUser.displayName
+                                            )
+                                        }
+                                        val viewModel: GhaddViewModel = viewModel(
+                                            key = authenticatedUser.uid,
+                                            factory = GhaddViewModel.factory(
+                                                application = application,
+                                                userId = authenticatedUser.uid,
+                                                accountRepository = accountRepository,
+                                                adMobManager = adMobManager,
+                                                fallbackAccountProfile = fallbackProfile
+                                            )
+                                        )
+                                        GhaddAlBasarApp(
+                                            viewModel = viewModel,
+                                            windowSizeClass = windowSizeClass,
+                                            onSignOut = {
+                                                scope.launch {
+                                                    signOutGoogleAccount(this@MainActivity)
+                                                    currentUser = null
+                                                }
+                                            },
+                                            showSplashInitially = false
+                                        )
+                                    }
                                 }
                             }
                         }

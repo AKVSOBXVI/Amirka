@@ -35,6 +35,7 @@ import com.example.domain.model.ProcessingStats
 import com.example.domain.model.ProtectedAppEntry
 import com.example.domain.model.ScreenShieldStatus
 import com.example.domain.model.ThemePreference
+import com.example.domain.model.UserAccountProfile
 import com.example.domain.model.VideoStudioState
 import com.example.service.ScreenShieldService
 import kotlinx.coroutines.CancellationException
@@ -59,7 +60,8 @@ class GhaddViewModel(
     application: Application,
     private val currentUserId: String,
     private val accountRepository: AccountRepository = FirestoreAccountRepository(application.applicationContext),
-    private val adMobManager: AdMobManager = AdMobManager(application.applicationContext)
+    private val adMobManager: AdMobManager = AdMobManager(application.applicationContext),
+    private val fallbackAccountProfile: UserAccountProfile? = null
 ) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -82,20 +84,26 @@ class GhaddViewModel(
     val accountState: StateFlow<AccountUiState> = accountRepository
         .observeAccount(currentUserId)
         .map<_, AccountUiState> { profile ->
-            if (profile != null) {
-                AccountUiState.Ready(profile)
+            val resolved = profile ?: fallbackAccountProfile
+            if (resolved != null) {
+                AccountUiState.Ready(resolved)
             } else {
                 AccountUiState.Loading
             }
         }
         .catch { e ->
             if (e is CancellationException) throw e
-            emit(AccountUiState.Error("تعذر تحميل بيانات الحساب."))
+            val fallback = fallbackAccountProfile
+            if (fallback != null) {
+                emit(AccountUiState.Ready(fallback))
+            } else {
+                emit(AccountUiState.Error("تعذر تحميل بيانات الحساب."))
+            }
         }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5000),
-            initialValue = AccountUiState.Loading
+            initialValue = fallbackAccountProfile?.let { AccountUiState.Ready(it) } ?: AccountUiState.Loading
         )
 
     val adConsentState: StateFlow<AdConsentUiState> = adMobManager.consentState
@@ -704,7 +712,8 @@ class GhaddViewModel(
             application: Application,
             userId: String,
             accountRepository: AccountRepository = FirestoreAccountRepository(application.applicationContext),
-            adMobManager: AdMobManager = AdMobManager(application.applicationContext)
+            adMobManager: AdMobManager = AdMobManager(application.applicationContext),
+            fallbackAccountProfile: UserAccountProfile? = null
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -712,7 +721,8 @@ class GhaddViewModel(
                     application = application,
                     currentUserId = userId,
                     accountRepository = accountRepository,
-                    adMobManager = adMobManager
+                    adMobManager = adMobManager,
+                    fallbackAccountProfile = fallbackAccountProfile
                 ) as T
             }
         }
