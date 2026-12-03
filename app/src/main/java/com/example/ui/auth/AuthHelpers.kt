@@ -191,7 +191,7 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
     if (activity.isFinishing || activity.isDestroyed) return false
     val serverClientId = resolveDefaultWebClientId(context) ?: return false
 
-    val credentialManager = CredentialManager.create(activity.applicationContext ?: activity)
+    val credentialManager = CredentialManager.create(activity)
     val googleIdOption = GetGoogleIdOption.Builder()
         .setFilterByAuthorizedAccounts(true)
         .setServerClientId(serverClientId)
@@ -241,7 +241,9 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
 
 /**
  * Interactive Google Sign-In flow triggered by the user tapping the Sign in with Google button.
- * Keeps strictly one credential option per [GetCredentialRequest].
+ * Keeps strictly one credential option per [GetCredentialRequest], starting with
+ * [GetGoogleIdOption] (`filterByAuthorizedAccounts = false`) and falling back to
+ * [GetSignInWithGoogleOption] if [GetGoogleIdOption] fails with cancellation/no-credential/interruption.
  */
 suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
     var currentStage = AuthStage.FIREBASE_INIT
@@ -287,32 +289,32 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
         return GoogleSignInOutcome.Error(currentStage, "INVALID_ACTIVITY_CONTEXT", raw, msg)
     }
 
-    val credentialManager = CredentialManager.create(activity.applicationContext ?: activity)
-    val signInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
-    val interactiveRequest = GetCredentialRequest.Builder()
-        .addCredentialOption(signInOption)
+    val credentialManager = CredentialManager.create(activity)
+    val primaryGoogleIdOption = GetGoogleIdOption.Builder()
+        .setFilterByAuthorizedAccounts(false)
+        .setServerClientId(serverClientId)
+        .setAutoSelectEnabled(false)
+        .build()
+    val primaryRequest = GetCredentialRequest.Builder()
+        .addCredentialOption(primaryGoogleIdOption)
         .build()
 
     interactiveSignInInProgress.set(true)
     return try {
         val result = try {
-            Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Launching GetSignInWithGoogleOption via CredentialManager")
-            credentialManager.getCredential(context = activity, request = interactiveRequest)
+            Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Launching GetGoogleIdOption (filterByAuthorizedAccounts=false) via CredentialManager with Activity=${activity::class.java.simpleName}")
+            credentialManager.getCredential(context = activity, request = primaryRequest)
         } catch (primaryEx: GetCredentialException) {
-            if (shouldFallbackToGoogleIdSheet(primaryEx)) {
+            if (shouldFallbackToSignInWithGoogle(primaryEx)) {
                 val primaryCode = extractAuthErrorCode(primaryEx)
                 Log.w(
                     AUTH_TAG,
-                    "[stage=${currentStage.logName}] Primary GetSignInWithGoogleOption failed [type=${primaryEx::class.java.name}] [code=$primaryCode] msg=${primaryEx.message}; trying GetGoogleIdOption sheet",
+                    "[stage=${currentStage.logName}] Primary GetGoogleIdOption failed [type=${primaryEx::class.java.name}] [code=$primaryCode] msg=${primaryEx.message}; falling back to GetSignInWithGoogleOption",
                     primaryEx
                 )
-                val fallbackOption = GetGoogleIdOption.Builder()
-                    .setFilterByAuthorizedAccounts(false)
-                    .setServerClientId(serverClientId)
-                    .setAutoSelectEnabled(false)
-                    .build()
+                val fallbackSignInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
                 val fallbackRequest = GetCredentialRequest.Builder()
-                    .addCredentialOption(fallbackOption)
+                    .addCredentialOption(fallbackSignInOption)
                     .build()
                 credentialManager.getCredential(context = activity, request = fallbackRequest)
             } else {
@@ -500,8 +502,9 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
     }
 }
 
-internal fun shouldFallbackToGoogleIdSheet(exception: GetCredentialException): Boolean =
-    exception is NoCredentialException ||
+internal fun shouldFallbackToSignInWithGoogle(exception: GetCredentialException): Boolean =
+    exception is GetCredentialCancellationException ||
+        exception is NoCredentialException ||
         exception is GetCredentialInterruptedException ||
         exception is GetCredentialUnsupportedException
 
@@ -512,7 +515,7 @@ suspend fun signOutGoogleAccount(context: Context) {
     withContext(NonCancellable) {
         runCatching { Firebase.auth.signOut() }
         runCatching {
-            CredentialManager.create(context.applicationContext ?: context)
+            CredentialManager.create(context.findActivity() ?: context)
                 .clearCredentialState(ClearCredentialStateRequest())
         }
     }

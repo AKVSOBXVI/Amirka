@@ -12,7 +12,7 @@ import com.example.ui.auth.extractAuthErrorCode
 import com.example.ui.auth.isPureUserCancellation
 import com.example.ui.auth.isUserCancellationMessage
 import com.example.ui.auth.resolveAppAuthRoute
-import com.example.ui.auth.shouldFallbackToGoogleIdSheet
+import com.example.ui.auth.shouldFallbackToSignInWithGoogle
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.Status
 import com.google.firebase.auth.FirebaseUser
@@ -84,11 +84,11 @@ class AuthFlowAndSessionTest {
     }
 
     @Test
-    fun shouldFallbackToGoogleIdSheet_neverAutoRetriesUserCancellation() {
-        assertFalse(shouldFallbackToGoogleIdSheet(GetCredentialCancellationException("Activity is cancelled by the user.")))
-        assertTrue(shouldFallbackToGoogleIdSheet(NoCredentialException("No credentials available")))
-        assertTrue(shouldFallbackToGoogleIdSheet(GetCredentialInterruptedException("Interrupted")))
-        assertTrue(shouldFallbackToGoogleIdSheet(GetCredentialUnsupportedException("Unsupported")))
+    fun shouldFallbackToSignInWithGoogle_handlesCancellationAndNoCredential() {
+        assertTrue(shouldFallbackToSignInWithGoogle(GetCredentialCancellationException("activity is cancelled by the user.")))
+        assertTrue(shouldFallbackToSignInWithGoogle(NoCredentialException("No credentials available")))
+        assertTrue(shouldFallbackToSignInWithGoogle(GetCredentialInterruptedException("Interrupted")))
+        assertTrue(shouldFallbackToSignInWithGoogle(GetCredentialUnsupportedException("Unsupported")))
     }
 
     @Test
