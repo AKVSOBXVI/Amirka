@@ -27,7 +27,9 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
 
       - name: Accept Android SDK licenses
         shell: bash
@@ -38,6 +40,15 @@ jobs:
             export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
           fi
           yes | sdkmanager --licenses
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if ! command -v sdkmanager >/dev/null 2>&1 && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            export PATH="$SDK_ROOT/cmdline-tools/latest/bin:$PATH"
+          fi
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
