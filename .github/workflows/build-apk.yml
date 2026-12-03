@@ -74,32 +74,85 @@ jobs:
         run: |
           python3 - <<'PY'
           import base64
+          import binascii
           import json
           import os
+          import re
           import sys
 
           target = "app/google-services.json"
-          secret_val = (os.environ.get("GOOGLE_SERVICES_JSON") or "").lstrip("\ufeff").strip()
+
+          def clean_text(text: str) -> str:
+              return re.sub(r"[\ufeff\u200b-\u200f\u202a-\u202e\u2066-\u2069]", "", text).strip()
+
+          def strip_markdown_fence(text: str) -> str:
+              t = clean_text(text)
+              if t.startswith("```"):
+                  lines = t.splitlines()
+                  if len(lines) >= 2 and lines[0].lstrip().startswith("```"):
+                      lines = lines[1:]
+                  if lines and lines[-1].strip().startswith("```"):
+                      lines = lines[:-1]
+                  t = "\n".join(lines).strip()
+              return clean_text(t)
+
+          def parse_secret_json(secret_text: str):
+              cleaned = strip_markdown_fence(secret_text)
+              if cleaned.startswith("{"):
+                  return cleaned, json.loads(cleaned)
+
+              first_brace = cleaned.find("{")
+              last_brace = cleaned.rfind("}")
+              if first_brace != -1 and last_brace > first_brace and ":" in cleaned:
+                  candidate = cleaned[first_brace : last_brace + 1].strip()
+                  try:
+                      return candidate, json.loads(candidate)
+                  except json.JSONDecodeError:
+                      pass
+
+              cleaned_b64 = "".join(cleaned.split())
+              try:
+                  decoded_bytes = base64.b64decode(cleaned_b64, validate=True)
+              except (binascii.Error, ValueError) as exc:
+                  print(
+                      f"ERROR: GOOGLE_SERVICES_JSON is neither valid JSON starting with '{{' nor valid Base64 ({exc}).",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              try:
+                  decoded_text = clean_text(decoded_bytes.decode("utf-8"))
+              except UnicodeDecodeError as exc:
+                  print(f"ERROR: Base64-decoded GOOGLE_SERVICES_JSON is not valid UTF-8 ({exc}).", file=sys.stderr)
+                  sys.exit(1)
+
+              if not decoded_text.startswith("{"):
+                  print("ERROR: Base64-decoded GOOGLE_SERVICES_JSON is not a JSON object.", file=sys.stderr)
+                  sys.exit(1)
+
+              return decoded_text, json.loads(decoded_text)
+
+          secret_raw = os.environ.get("GOOGLE_SERVICES_JSON") or ""
 
           if not os.path.isfile(target):
-              if not secret_val:
+              if not clean_text(secret_raw):
                   print(
                       "ERROR: app/google-services.json is missing and GitHub Secret GOOGLE_SERVICES_JSON is empty.",
                       file=sys.stderr,
                   )
                   sys.exit(1)
 
-              if secret_val.startswith("{"):
-                  raw = secret_val
-              else:
-                  cleaned_b64 = "".join(secret_val.split())
-                  raw = base64.b64decode(cleaned_b64).decode("utf-8").lstrip("\ufeff").strip()
+              try:
+                  raw_json, data = parse_secret_json(secret_raw)
+              except json.JSONDecodeError as exc:
+                  print(f"ERROR: GOOGLE_SERVICES_JSON contains invalid JSON: {exc}", file=sys.stderr)
+                  sys.exit(1)
 
               with open(target, "w", encoding="utf-8") as f:
-                  f.write(raw + "\n")
-
-          with open(target, "r", encoding="utf-8") as f:
-              data = json.load(f)
+                  f.write(raw_json + "\n")
+          else:
+              with open(target, "r", encoding="utf-8") as f:
+                  data = json.load(f)
 
           expected_pkg = "com.aistudio.ghaddalbasar.khfpzm"
           clients = data.get("client") or []
