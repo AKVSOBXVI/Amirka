@@ -12,6 +12,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -29,7 +30,7 @@ data class AuthUiState(
  * credential exchange survive configuration changes / Activity pauses and never drop
  * the authenticated session transition to [AppAuthRoute.HOME].
  */
-class AuthViewModel @JvmOverloads constructor(
+class AuthViewModel(
     application: Application
 ) : AndroidViewModel(application) {
 
@@ -56,6 +57,7 @@ class AuthViewModel @JvmOverloads constructor(
 
     private var autoSignInAttempted = false
     private var userExplicitlySignedOut = false
+    private var autoSignInJob: Job? = null
     private var signInJob: Job? = null
 
     private val authStateListener = FirebaseAuth.AuthStateListener { auth ->
@@ -83,10 +85,11 @@ class AuthViewModel @JvmOverloads constructor(
 
     fun attemptAutoSignInOnce(activity: Activity) {
         if (!hasFirebase || autoSignInAttempted || userExplicitlySignedOut) return
+        if (activity.isFinishing || activity.isDestroyed) return
         if (_currentUser.value != null || _uiState.value.isSigningIn) return
         autoSignInAttempted = true
 
-        viewModelScope.launch {
+        autoSignInJob = viewModelScope.launch {
             val signedIn = runCatching { attemptAutoSignIn(activity) }.getOrDefault(false)
             if (signedIn) {
                 val user = firebaseAuth?.currentUser
@@ -114,8 +117,13 @@ class AuthViewModel @JvmOverloads constructor(
         autoSignInAttempted = true
         _uiState.value = AuthUiState(isSigningIn = true)
 
-        signInJob?.cancel()
+        val pendingAutoJob = autoSignInJob
+        autoSignInJob = null
+        val previousSignInJob = signInJob
+
         signInJob = viewModelScope.launch {
+            pendingAutoJob?.cancelAndJoin()
+            previousSignInJob?.cancelAndJoin()
             when (val outcome = signInWithGoogleInteractive(activity)) {
                 is GoogleSignInOutcome.Success -> {
                     _currentUser.value = outcome.user
@@ -148,7 +156,10 @@ class AuthViewModel @JvmOverloads constructor(
     fun signOut(context: Context) {
         userExplicitlySignedOut = true
         autoSignInAttempted = true
+        autoSignInJob?.cancel()
+        autoSignInJob = null
         signInJob?.cancel()
+        signInJob = null
         _uiState.value = AuthUiState()
         viewModelScope.launch {
             signOutGoogleAccount(context)

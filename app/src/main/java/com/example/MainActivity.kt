@@ -106,8 +106,7 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(showSplash) {
-                if (!showSplash) {
-                    adMobManager.gatherConsentAndInitialize(this@MainActivity)
+                if (!showSplash && currentUser == null) {
                     authViewModel.attemptAutoSignInOnce(this@MainActivity)
                 }
             }
@@ -136,6 +135,7 @@ class MainActivity : ComponentActivity() {
                                             FirestoreAccountRepository(appContext)
                                         }
                                         LaunchedEffect(authenticatedUser.uid) {
+                                            adMobManager.gatherConsentAndInitialize(this@MainActivity)
                                             try {
                                                 accountRepository.ensureAccountInitialized(authenticatedUser)
                                             } catch (e: CancellationException) {

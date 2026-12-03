@@ -1,11 +1,16 @@
 package com.example
 
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialInterruptedException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
 import com.example.data.AccountRepository
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.UserAccountProfile
 import com.example.ui.auth.AppAuthRoute
 import com.example.ui.auth.isUserCancellationMessage
 import com.example.ui.auth.resolveAppAuthRoute
+import com.example.ui.auth.shouldFallbackToGoogleIdSheet
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -53,6 +58,14 @@ class AuthFlowAndSessionTest {
         assertTrue(isUserCancellationMessage("Activity is cancelled by the user."))
         assertFalse(isUserCancellationMessage("[28444] Developer console is not set up correctly."))
         assertFalse(isUserCancellationMessage("16: Cannot find a matching credential due to SHA-1 mismatch"))
+    }
+
+    @Test
+    fun shouldFallbackToGoogleIdSheet_neverAutoRetriesUserCancellation() {
+        assertFalse(shouldFallbackToGoogleIdSheet(GetCredentialCancellationException("Activity is cancelled by the user.")))
+        assertTrue(shouldFallbackToGoogleIdSheet(NoCredentialException("No credentials available")))
+        assertTrue(shouldFallbackToGoogleIdSheet(GetCredentialInterruptedException("Interrupted")))
+        assertTrue(shouldFallbackToGoogleIdSheet(GetCredentialUnsupportedException("Unsupported")))
     }
 
     @Test
