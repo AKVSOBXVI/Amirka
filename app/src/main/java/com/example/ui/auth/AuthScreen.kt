@@ -66,14 +66,23 @@ import kotlinx.coroutines.launch
 @Composable
 fun AuthScreen(
     modifier: Modifier = Modifier,
+    isSigningIn: Boolean? = null,
+    errorMessage: String? = null,
+    statusMessage: String? = null,
+    onSignInClick: (() -> Unit)? = null,
     onAuthSuccess: (FirebaseUser) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val tokens = GhaddTheme.tokens
 
-    var isSigningIn by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var localIsSigningIn by remember { mutableStateOf(false) }
+    var localErrorMessage by remember { mutableStateOf<String?>(null) }
+    var localStatusMessage by remember { mutableStateOf<String?>(null) }
+
+    val effectiveSigningIn = isSigningIn ?: localIsSigningIn
+    val effectiveErrorMessage = errorMessage ?: localErrorMessage
+    val effectiveStatusMessage = statusMessage ?: localStatusMessage
 
     Box(
         modifier = modifier
@@ -173,17 +182,35 @@ fun AuthScreen(
                 }
             }
 
-            if (errorMessage != null) {
+            if (effectiveErrorMessage != null) {
                 Surface(
                     shape = RoundedCornerShape(16.dp),
                     color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.4f)),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_error_banner")
                 ) {
                     Text(
-                        text = errorMessage!!,
+                        text = effectiveErrorMessage,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            } else if (effectiveStatusMessage != null) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(1.dp, tokens.borderMuted),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("auth_status_banner")
+                ) {
+                    Text(
+                        text = effectiveStatusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp)
                     )
                 }
@@ -191,26 +218,32 @@ fun AuthScreen(
 
             Button(
                 onClick = {
-                    if (isSigningIn) return@Button
-                    errorMessage = null
-                    isSigningIn = true
-                    scope.launch {
-                        when (val outcome = signInWithGoogleInteractive(context)) {
-                            is GoogleSignInOutcome.Success -> {
-                                isSigningIn = false
-                                onAuthSuccess(outcome.user)
-                            }
-                            GoogleSignInOutcome.Cancelled -> {
-                                isSigningIn = false
-                            }
-                            is GoogleSignInOutcome.Error -> {
-                                isSigningIn = false
-                                errorMessage = outcome.messageAr
+                    if (effectiveSigningIn) return@Button
+                    if (onSignInClick != null) {
+                        onSignInClick()
+                    } else {
+                        localErrorMessage = null
+                        localStatusMessage = null
+                        localIsSigningIn = true
+                        scope.launch {
+                            when (val outcome = signInWithGoogleInteractive(context)) {
+                                is GoogleSignInOutcome.Success -> {
+                                    localIsSigningIn = false
+                                    onAuthSuccess(outcome.user)
+                                }
+                                GoogleSignInOutcome.Cancelled -> {
+                                    localIsSigningIn = false
+                                    localStatusMessage = "تم إغلاق نافذة اختيار حساب Google قبل إتمام الدخول. اضغط على الزر للمحاولة مرة أخرى."
+                                }
+                                is GoogleSignInOutcome.Error -> {
+                                    localIsSigningIn = false
+                                    localErrorMessage = outcome.messageAr
+                                }
                             }
                         }
                     }
                 },
-                enabled = !isSigningIn,
+                enabled = !effectiveSigningIn,
                 shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -225,7 +258,7 @@ fun AuthScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    if (isSigningIn) {
+                    if (effectiveSigningIn) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
                             strokeWidth = 2.dp,

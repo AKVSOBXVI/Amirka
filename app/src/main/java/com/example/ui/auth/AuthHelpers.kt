@@ -3,8 +3,10 @@ package com.example.ui.auth
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.MutableContextWrapper
 import android.util.Log
 import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.Credential
 import androidx.credentials.CredentialManager
 import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
@@ -15,7 +17,9 @@ import com.example.BuildConfig
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -47,6 +51,30 @@ internal tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
+internal fun isUserCancellationMessage(message: String?): Boolean {
+    val normalized = message?.trim()?.lowercase().orEmpty()
+    if (normalized.isEmpty()) return true
+    if (normalized.contains("[") || normalized.contains("developer") || normalized.contains("sha") ||
+        normalized.contains("config") || normalized.contains("sync account") ||
+        normalized.contains("error") || normalized.contains("16:")
+    ) {
+        return false
+    }
+    return normalized.contains("cancel")
+}
+
+internal fun extractGoogleIdToken(credential: Credential): String? = when (credential) {
+    is GoogleIdTokenCredential -> credential.idToken
+    is CustomCredential -> {
+        if (credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+            GoogleIdTokenCredential.createFrom(credential.data).idToken
+        } else {
+            null
+        }
+    }
+    else -> null
+}
+
 fun com.google.firebase.auth.FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     trySend(currentUser)
     val listener = com.google.firebase.auth.FirebaseAuth.AuthStateListener { firebaseAuth ->
@@ -62,16 +90,26 @@ sealed interface GoogleSignInOutcome {
     data class Error(val messageAr: String) : GoogleSignInOutcome
 }
 
+private fun ensureFirebaseInitialized(context: Context): Boolean = runCatching {
+    val appCtx = context.applicationContext ?: context
+    if (FirebaseApp.getApps(appCtx).isEmpty()) {
+        FirebaseApp.initializeApp(appCtx)
+    }
+    FirebaseApp.getApps(appCtx).isNotEmpty()
+}.getOrDefault(false)
+
 /**
  * Silent Credential Manager sign-in on startup using [GetGoogleIdOption]
  * with `setFilterByAuthorizedAccounts(true)`.
  */
 suspend fun attemptAutoSignIn(context: Context): Boolean {
+    if (!ensureFirebaseInitialized(context)) return false
     if (Firebase.auth.currentUser != null) return true
     if (interactiveSignInInProgress.get()) return false
     val serverClientId = resolveDefaultWebClientId(context) ?: return false
 
-    val credentialContext = context.findActivity() ?: context
+    val activityOrContext = context.findActivity() ?: context
+    val credentialContext = MutableContextWrapper(activityOrContext)
     val credentialManager = CredentialManager.create(credentialContext)
     val googleIdOption = GetGoogleIdOption.Builder()
         .setFilterByAuthorizedAccounts(true)
@@ -85,16 +123,11 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
 
     return try {
         val result = credentialManager.getCredential(context = credentialContext, request = request)
-        val credential = result.credential
-        if (credential is CustomCredential &&
-            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-        ) {
-            val googleIdTokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-            val firebaseCred = GoogleAuthProvider.getCredential(googleIdTokenCredential.idToken, null)
+        val idToken = extractGoogleIdToken(result.credential) ?: return false
+        val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
+        withContext(NonCancellable) {
             val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
             (authResult.user ?: Firebase.auth.currentUser) != null
-        } else {
-            false
         }
     } catch (e: CancellationException) {
         throw e
@@ -113,6 +146,10 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
  * Interactive Google Sign-In flow triggered by the user tapping the Sign in with Google button.
  */
 suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
+    if (!ensureFirebaseInitialized(context)) {
+        return GoogleSignInOutcome.Error("تعذر تهيئة Firebase Authentication في هذه النسخة.")
+    }
+
     Firebase.auth.currentUser?.let { existingUser ->
         return GoogleSignInOutcome.Success(existingUser)
     }
@@ -120,7 +157,8 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
     val serverClientId = resolveDefaultWebClientId(context)
         ?: return GoogleSignInOutcome.Error("تعذر العثور على إعدادات عميل Google Web. تأكد من إضافة ملف google-services.json الصحيح.")
 
-    val credentialContext = context.findActivity() ?: context
+    val activityOrContext = context.findActivity() ?: context
+    val credentialContext = MutableContextWrapper(activityOrContext)
     val credentialManager = CredentialManager.create(credentialContext)
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
     val request = GetCredentialRequest.Builder()
@@ -130,29 +168,37 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
     interactiveSignInInProgress.set(true)
     return try {
         val result = credentialManager.getCredential(context = credentialContext, request = request)
-        val credential = result.credential
-        if (credential is CustomCredential &&
-            credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-        ) {
-            val tokenCredential = GoogleIdTokenCredential.createFrom(credential.data)
-            val firebaseCred = GoogleAuthProvider.getCredential(tokenCredential.idToken, null)
-            val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
-            val user = authResult.user ?: Firebase.auth.currentUser
+        val idToken = extractGoogleIdToken(result.credential)
+        if (idToken.isNullOrBlank()) {
+            GoogleSignInOutcome.Error("نوع بيانات الاعتماد المستلم غير مدعوم.")
+        } else {
+            val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
+            val user = withContext(NonCancellable) {
+                val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
+                authResult.user ?: Firebase.auth.currentUser
+            }
             if (user != null) {
                 GoogleSignInOutcome.Success(user)
             } else {
                 GoogleSignInOutcome.Error("تعذر إتمام تسجيل الدخول بحساب Google.")
             }
-        } else {
-            GoogleSignInOutcome.Error("نوع بيانات الاعتماد المستلم غير مدعوم.")
         }
     } catch (e: CancellationException) {
         throw e
+    } catch (e: GoogleIdTokenParsingException) {
+        Log.e(AUTH_TAG, "Invalid Google ID token received", e)
+        GoogleSignInOutcome.Error("تعذر قراءة رمز التحقق من Google. حاول مرة أخرى.")
     } catch (e: GetCredentialCancellationException) {
         Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
         Firebase.auth.currentUser?.let { existingUser ->
             GoogleSignInOutcome.Success(existingUser)
-        } ?: GoogleSignInOutcome.Cancelled
+        } ?: if (isUserCancellationMessage(e.message)) {
+            GoogleSignInOutcome.Cancelled
+        } else {
+            GoogleSignInOutcome.Error(
+                "تعذر إتمام التوثيق عبر خدمات Google Play (${e.message}). تأكد من تطابق بصمة التطبيق SHA-1 في Firebase وإعدادات حساب Google."
+            )
+        }
     } catch (e: NoCredentialException) {
         Log.w(AUTH_TAG, "No Google credential available on device", e)
         GoogleSignInOutcome.Error("لا يوجد حساب Google متاح أو مهيأ على هذا الجهاز.")

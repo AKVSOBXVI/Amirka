@@ -22,7 +22,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -46,26 +45,16 @@ import com.example.ui.GhaddSplashOverlay
 import com.example.ui.GhaddViewModel
 import com.example.ui.auth.AppAuthRoute
 import com.example.ui.auth.AuthScreen
-import com.example.ui.auth.attemptAutoSignIn
+import com.example.ui.auth.AuthViewModel
 import com.example.ui.auth.resolveAppAuthRoute
-import com.example.ui.auth.signOutGoogleAccount
 import com.example.ui.theme.GhaddAlBasarTheme
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (FirebaseApp.getApps(applicationContext).isEmpty()) {
-            runCatching { FirebaseApp.initializeApp(applicationContext) }
-        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -83,51 +72,24 @@ class MainActivity : ComponentActivity() {
                 ThemePreference.DARK -> true
             }
 
-            val hasFirebase = remember { FirebaseApp.getApps(appContext).isNotEmpty() }
-            var currentUser by remember {
-                mutableStateOf<FirebaseUser?>(
-                    if (hasFirebase) runCatching { Firebase.auth.currentUser }.getOrNull() else null
-                )
-            }
+            val authViewModel: AuthViewModel = viewModel()
+            val currentUser by authViewModel.currentUser.collectAsStateWithLifecycle()
+            val authUiState by authViewModel.uiState.collectAsStateWithLifecycle()
 
-            // Keep AuthStateListener continuously attached even when Credential Manager / Play Services
-            // temporarily pauses or stops MainActivity during Google account selection.
-            DisposableEffect(hasFirebase) {
-                if (!hasFirebase) {
-                    onDispose { }
-                } else {
-                    val auth = Firebase.auth
-                    currentUser = auth.currentUser
-                    val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-                        currentUser = firebaseAuth.currentUser
+            // Re-sync persisted Firebase session whenever Activity resumes from Credential Manager / Play Services.
+            DisposableEffect(lifecycleOwner, authViewModel) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        authViewModel.syncSession()
                     }
-                    auth.addAuthStateListener(listener)
-                    onDispose { auth.removeAuthStateListener(listener) }
                 }
-            }
-
-            // Also synchronize persisted Firebase session whenever Activity resumes after external auth UI.
-            DisposableEffect(lifecycleOwner, hasFirebase) {
-                if (!hasFirebase) {
-                    onDispose { }
-                } else {
-                    val observer = LifecycleEventObserver { _, event ->
-                        if (event == Lifecycle.Event.ON_RESUME) {
-                            val latestUser = runCatching { Firebase.auth.currentUser }.getOrNull()
-                            if (currentUser?.uid != latestUser?.uid) {
-                                currentUser = latestUser
-                            }
-                        }
-                    }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
 
             var showSplash by rememberSaveable { mutableStateOf(true) }
             var mountMainContent by remember { mutableStateOf(!showSplash) }
             val adMobManager = remember { AdMobManager(appContext) }
-            val scope = rememberCoroutineScope()
 
             LaunchedEffect(darkTheme) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -143,18 +105,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            LaunchedEffect(showSplash, hasFirebase) {
+            LaunchedEffect(showSplash) {
                 if (!showSplash) {
                     adMobManager.gatherConsentAndInitialize(this@MainActivity)
-                    if (hasFirebase && currentUser == null) {
-                        launch {
-                            val signedIn = runCatching { attemptAutoSignIn(this@MainActivity) }
-                                .getOrDefault(false)
-                            if (signedIn) {
-                                currentUser = runCatching { Firebase.auth.currentUser }.getOrNull()
-                            }
-                        }
-                    }
+                    authViewModel.attemptAutoSignInOnce(this@MainActivity)
                 }
             }
 
@@ -166,8 +120,11 @@ class MainActivity : ComponentActivity() {
                             when (resolveAppAuthRoute(user?.uid)) {
                                 AppAuthRoute.AUTH -> {
                                     AuthScreen(
-                                        onAuthSuccess = { signedInUser ->
-                                            currentUser = signedInUser
+                                        isSigningIn = authUiState.isSigningIn,
+                                        errorMessage = authUiState.errorMessage,
+                                        statusMessage = authUiState.statusMessage,
+                                        onSignInClick = {
+                                            authViewModel.signInWithGoogle(this@MainActivity)
                                         }
                                     )
                                 }
@@ -213,10 +170,7 @@ class MainActivity : ComponentActivity() {
                                             viewModel = viewModel,
                                             windowSizeClass = windowSizeClass,
                                             onSignOut = {
-                                                scope.launch {
-                                                    signOutGoogleAccount(this@MainActivity)
-                                                    currentUser = null
-                                                }
+                                                authViewModel.signOut(this@MainActivity)
                                             },
                                             showSplashInitially = false
                                         )

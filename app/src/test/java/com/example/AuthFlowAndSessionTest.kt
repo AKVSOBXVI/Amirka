@@ -4,6 +4,7 @@ import com.example.data.AccountRepository
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.UserAccountProfile
 import com.example.ui.auth.AppAuthRoute
+import com.example.ui.auth.isUserCancellationMessage
 import com.example.ui.auth.resolveAppAuthRoute
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.CancellationException
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -43,6 +45,14 @@ class AuthFlowAndSessionTest {
 
         // After Google Sign-In succeeds or persisted Firebase session loads on restart:
         assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute("firebase_uid_001"))
+    }
+
+    @Test
+    fun isUserCancellationMessage_distinguishesManualCancelFromTechnicalErrors() {
+        assertTrue(isUserCancellationMessage(null))
+        assertTrue(isUserCancellationMessage("Activity is cancelled by the user."))
+        assertFalse(isUserCancellationMessage("[28444] Developer console is not set up correctly."))
+        assertFalse(isUserCancellationMessage("16: Cannot find a matching credential due to SHA-1 mismatch"))
     }
 
     @Test
