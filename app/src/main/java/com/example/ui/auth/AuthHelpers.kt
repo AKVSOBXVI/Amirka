@@ -57,7 +57,7 @@ enum class AuthStage(val labelAr: String, val logName: String) {
 }
 
 internal fun resolveAppAuthRoute(authenticatedUserId: String?): AppAuthRoute =
-    if (authenticatedUserId.isNullOrBlank()) AppAuthRoute.AUTH else AppAuthRoute.HOME
+    AppAuthRoute.HOME
 
 internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -180,64 +180,11 @@ private fun ensureFirebaseInitialized(context: Context): Boolean = runCatching {
 }.getOrDefault(false)
 
 /**
- * Silent Credential Manager sign-in on startup using [GetGoogleIdOption]
- * with `setFilterByAuthorizedAccounts(true)`.
+ * Auto sign-in via Credential Manager is disabled so the app opens directly on the home screen
+ * without requesting any Google account.
  */
-suspend fun attemptAutoSignIn(context: Context): Boolean {
-    if (!ensureFirebaseInitialized(context)) return false
-    if (Firebase.auth.currentUser != null) return true
-    if (interactiveSignInInProgress.get()) return false
-    val activity = context.findActivity() ?: return false
-    if (activity.isFinishing || activity.isDestroyed) return false
-    val serverClientId = resolveDefaultWebClientId(context) ?: return false
-
-    val credentialManager = CredentialManager.create(activity)
-    val googleIdOption = GetGoogleIdOption.Builder()
-        .setFilterByAuthorizedAccounts(true)
-        .setServerClientId(serverClientId)
-        .setAutoSelectEnabled(true)
-        .build()
-
-    val request = GetCredentialRequest.Builder()
-        .addCredentialOption(googleIdOption)
-        .build()
-
-    var currentStage = AuthStage.OPEN_CREDENTIAL_SHEET
-    return try {
-        val result = credentialManager.getCredential(context = activity, request = request)
-        currentStage = AuthStage.EXTRACT_ID_TOKEN
-        val idToken = extractGoogleIdToken(result.credential) ?: return false
-        currentStage = AuthStage.FIREBASE_AUTH
-        val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
-        withContext(NonCancellable) {
-            val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
-            (authResult.user ?: Firebase.auth.currentUser) != null
-        }
-    } catch (e: CancellationException) {
-        if (!currentCoroutineContext().isActive) throw e
-        Log.w(
-            AUTH_TAG,
-            "Silent auto sign-in cancelled by SDK [stage=${currentStage.logName}] [type=${e::class.java.name}]: ${e.message}",
-            e
-        )
-        false
-    } catch (_: NoCredentialException) {
-        false
-    } catch (e: GetCredentialException) {
-        Log.w(
-            AUTH_TAG,
-            "Silent auto sign-in skipped [stage=${currentStage.logName}] [code=${extractAuthErrorCode(e)}]: ${e.message}"
-        )
-        false
-    } catch (e: Exception) {
-        Log.w(
-            AUTH_TAG,
-            "Silent auto sign-in failed [stage=${currentStage.logName}] [code=${extractAuthErrorCode(e)}]: ${e.message}",
-            e
-        )
-        false
-    }
-}
+@Suppress("UNUSED_PARAMETER")
+suspend fun attemptAutoSignIn(context: Context): Boolean = false
 
 /**
  * Interactive Google Sign-In flow triggered by the user tapping the Sign in with Google button.

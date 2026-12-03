@@ -63,7 +63,7 @@ class NavigationAndTouchUiTest {
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     private fun launchAuthenticatedApp(
-        onSignOut: () -> Unit = {}
+        onSignOut: (() -> Unit)? = null
     ): GhaddViewModel {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val app = context as Application
@@ -213,26 +213,23 @@ class NavigationAndTouchUiTest {
     }
 
     @Test
-    fun adSettingsVisibleWithoutSubscriptionUi_andSignOutButtonTriggersCallback() {
-        var signedOut = false
-        launchAuthenticatedApp(onSignOut = { signedOut = true })
+    fun adSettingsVisibleWithoutSubscriptionUi_andDirectModeHidesSignOutButton() {
+        launchAuthenticatedApp(onSignOut = null)
 
         // Confirm no quota pill, paywall, or on-device APK install button exists
         assertTrue(composeRule.onAllNodesWithTag("top_quota_pill").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithTag("download_apk_button").fetchSemanticsNodes().isEmpty())
 
-        // Verify Ad Settings card & switch, no APK install card, and Sign-out button inside Settings
+        // Verify Ad Settings card & switch, local mode card, no APK install card, and no sign-out button
         composeRule.onNodeWithTag("nav_settings").performClick()
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("account_settings_card").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithTag("sign_out_button").fetchSemanticsNodes().isEmpty())
+
         composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("ad_non_personalized_switch"))
         composeRule.onNodeWithTag("ad_non_personalized_switch").performClick()
         composeRule.waitForIdle()
 
         assertTrue(composeRule.onAllNodesWithTag("settings_download_apk_button").fetchSemanticsNodes().isEmpty())
-
-        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("sign_out_button"))
-        composeRule.onNodeWithTag("sign_out_button").performClick()
-        composeRule.waitForIdle()
-        assertTrue(signedOut)
     }
 }

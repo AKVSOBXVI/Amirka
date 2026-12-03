@@ -12,11 +12,30 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.tasks.await
 
 interface AccountRepository {
     fun observeAccount(userId: String): Flow<UserAccountProfile?>
     suspend fun ensureAccountInitialized(user: FirebaseUser)
+}
+
+class LocalAccountRepository : AccountRepository {
+    override fun observeAccount(userId: String): Flow<UserAccountProfile?> =
+        flowOf(defaultProfile())
+
+    override suspend fun ensureAccountInitialized(user: FirebaseUser) = Unit
+
+    companion object {
+        const val LOCAL_USER_ID = "local_guest_user"
+
+        fun defaultProfile(): UserAccountProfile = UserAccountProfile(
+            id = LOCAL_USER_ID,
+            userId = LOCAL_USER_ID,
+            email = null,
+            displayName = "وصول مباشر بدون تسجيل دخول"
+        )
+    }
 }
 
 class FirestoreAccountRepository(context: Context) : AccountRepository {

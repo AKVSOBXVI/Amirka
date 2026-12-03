@@ -5,6 +5,7 @@ import androidx.credentials.exceptions.GetCredentialInterruptedException
 import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.data.AccountRepository
+import com.example.data.LocalAccountRepository
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.UserAccountProfile
 import com.example.ui.auth.AppAuthRoute
@@ -47,13 +48,19 @@ private class FailingAccountRepository : AccountRepository {
 class AuthFlowAndSessionTest {
 
     @Test
-    fun resolveAppAuthRoute_returnsAuthOnlyWhenUnauthenticated_andHomeWhenAuthenticated() {
-        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute(null))
-        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute(""))
-        assertEquals(AppAuthRoute.AUTH, resolveAppAuthRoute("   "))
-
-        // After Google Sign-In succeeds or persisted Firebase session loads on restart:
+    fun resolveAppAuthRoute_alwaysRoutesDirectlyToHome_withoutSignIn() {
+        assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute(null))
+        assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute(""))
+        assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute("   "))
         assertEquals(AppAuthRoute.HOME, resolveAppAuthRoute("firebase_uid_001"))
+    }
+
+    @Test
+    fun localAccountRepository_providesReadyLocalProfileWithoutGoogleAccount() = runTest {
+        val repo = LocalAccountRepository()
+        val profile = repo.observeAccount(LocalAccountRepository.LOCAL_USER_ID).first()
+        assertTrue(profile != null)
+        assertEquals(LocalAccountRepository.LOCAL_USER_ID, profile?.userId)
     }
 
     @Test

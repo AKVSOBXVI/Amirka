@@ -151,7 +151,7 @@ private val navItems = listOf(
 fun GhaddAlBasarApp(
     viewModel: GhaddViewModel,
     windowSizeClass: WindowSizeClass,
-    onSignOut: () -> Unit = {},
+    onSignOut: (() -> Unit)? = null,
     showSplashInitially: Boolean = false
 ) {
     val context = LocalContext.current

@@ -76,7 +76,7 @@ fun SettingsPlatformsScreen(
     onThemePreferenceChange: (ThemePreference) -> Unit,
     onNonPersonalizedAdsChange: (Boolean) -> Unit,
     onOpenAdPrivacyOptions: () -> Unit,
-    onSignOut: () -> Unit,
+    onSignOut: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -84,8 +84,12 @@ fun SettingsPlatformsScreen(
     val settingsPane: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
             SectionHeader(
-                title = "الحساب",
-                subtitle = "بيانات حساب Google المسجّل — جميع الميزات مجانية وبلا حدود"
+                title = if (onSignOut == null) "وضع التشغيل" else "الحساب",
+                subtitle = if (onSignOut == null) {
+                    "دخول مباشر بدون تسجيل دخول — جميع الميزات مجانية وبلا حدود"
+                } else {
+                    "بيانات حساب Google المسجّل — جميع الميزات مجانية وبلا حدود"
+                }
             )
 
             AccountCard(
@@ -377,7 +381,7 @@ fun SettingsPlatformsScreen(
 @Composable
 private fun AccountCard(
     accountState: AccountUiState,
-    onSignOut: () -> Unit
+    onSignOut: (() -> Unit)?
 ) {
     val profile = (accountState as? AccountUiState.Ready)?.profile
     EmeraldCardSurface(
@@ -408,15 +412,15 @@ private fun AccountCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = profile?.displayName ?: "حساب Google مسجّل",
+                        text = profile?.displayName ?: "وصول مباشر بدون تسجيل دخول",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
                         text = profile?.email ?: when (accountState) {
-                            AccountUiState.Loading -> "جارٍ تحميل بيانات الحساب..."
+                            AccountUiState.Loading -> "جارٍ تهيئة الوضع المحلي..."
                             is AccountUiState.Error -> accountState.messageAr
-                            else -> "مربوط بأمان عبر Google"
+                            else -> "تعمل جميع ميزات الحماية محلياً على جهازك"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -450,25 +454,27 @@ private fun AccountCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Start,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = onSignOut,
-                    shape = RoundedCornerShape(50),
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("sign_out_button")
+            if (onSignOut != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.Logout,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.sign_out))
+                    OutlinedButton(
+                        onClick = onSignOut,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("sign_out_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.Logout,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(stringResource(R.string.sign_out))
+                    }
                 }
             }
         }

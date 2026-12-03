@@ -20,7 +20,7 @@ import com.example.ai.PersonMotionTracker
 import com.example.ai.SceneChangeType
 import com.example.ai.VideoProcessor
 import com.example.data.AccountRepository
-import com.example.data.FirestoreAccountRepository
+import com.example.data.LocalAccountRepository
 import com.example.data.ProtectedAppsRepository
 import com.example.data.SettingsRepository
 import com.example.domain.model.AccountUiState
@@ -58,10 +58,10 @@ import java.io.File
 
 class GhaddViewModel(
     application: Application,
-    private val currentUserId: String,
-    private val accountRepository: AccountRepository = FirestoreAccountRepository(application.applicationContext),
+    private val currentUserId: String = LocalAccountRepository.LOCAL_USER_ID,
+    private val accountRepository: AccountRepository = LocalAccountRepository(),
     private val adMobManager: AdMobManager = AdMobManager(application.applicationContext),
-    private val fallbackAccountProfile: UserAccountProfile? = null
+    private val fallbackAccountProfile: UserAccountProfile? = LocalAccountRepository.defaultProfile()
 ) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
@@ -710,10 +710,10 @@ class GhaddViewModel(
     companion object {
         fun factory(
             application: Application,
-            userId: String,
-            accountRepository: AccountRepository = FirestoreAccountRepository(application.applicationContext),
+            userId: String = LocalAccountRepository.LOCAL_USER_ID,
+            accountRepository: AccountRepository = LocalAccountRepository(),
             adMobManager: AdMobManager = AdMobManager(application.applicationContext),
-            fallbackAccountProfile: UserAccountProfile? = null
+            fallbackAccountProfile: UserAccountProfile? = LocalAccountRepository.defaultProfile()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
