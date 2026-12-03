@@ -68,6 +68,12 @@ jobs:
             fi
           fi
 
+      - name: Get SHA-1 Fingerprint
+        run: |
+          keytool -list -v -keystore debug.keystore \
+            -alias androiddebugkey \
+            -storepass android | grep SHA1
+
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
 
