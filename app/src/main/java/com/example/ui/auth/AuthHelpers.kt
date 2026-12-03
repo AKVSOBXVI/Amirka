@@ -9,6 +9,7 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
+import com.example.BuildConfig
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -142,14 +143,37 @@ suspend fun signOutGoogleAccount(context: Context) {
 }
 
 @Suppress("DiscouragedApi")
-private fun resolveDefaultWebClientId(context: Context): String? {
-    val resId = context.resources.getIdentifier(
-        "default_web_client_id",
-        "string",
-        context.packageName
-    )
-    if (resId == 0) return null
-    return runCatching { context.getString(resId) }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
+internal fun resolveDefaultWebClientId(context: Context): String? {
+    val reflectiveResId = runCatching {
+        Class.forName("com.example.R\$string")
+            .getField("default_web_client_id")
+            .getInt(null)
+    }.getOrDefault(0)
+
+    if (reflectiveResId != 0) {
+        val value = runCatching { context.getString(reflectiveResId) }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it.endsWith(".apps.googleusercontent.com") }
+        if (value != null) return value
+    }
+
+    val candidatePackages = listOfNotNull(
+        context.packageName,
+        context.applicationContext?.packageName,
+        BuildConfig.APPLICATION_ID
+    ).distinct()
+
+    for (pkg in candidatePackages) {
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", pkg)
+        if (resId != 0) {
+            val value = runCatching { context.getString(resId) }
+                .getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it.endsWith(".apps.googleusercontent.com") }
+            if (value != null) return value
+        }
+    }
+
+    return null
 }
