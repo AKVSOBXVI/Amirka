@@ -9,7 +9,6 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
-import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -47,10 +46,7 @@ sealed interface GoogleSignInOutcome {
  */
 suspend fun attemptAutoSignIn(context: Context): Boolean {
     if (Firebase.auth.currentUser != null) return true
-    val serverClientId = runCatching { context.getString(R.string.default_web_client_id) }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
-        ?: return false
+    val serverClientId = resolveDefaultWebClientId(context) ?: return false
 
     val credentialManager = CredentialManager.create(context)
     val googleIdOption = GetGoogleIdOption.Builder()
@@ -89,10 +85,8 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
  * Interactive Google Sign-In flow triggered by the user tapping the Sign in with Google button.
  */
 suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
-    val serverClientId = runCatching { context.getString(R.string.default_web_client_id) }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
-        ?: return GoogleSignInOutcome.Error("تعذر العثور على إعدادات عميل Google Web.")
+    val serverClientId = resolveDefaultWebClientId(context)
+        ?: return GoogleSignInOutcome.Error("تعذر العثور على إعدادات عميل Google Web. تأكد من إضافة ملف google-services.json الصحيح.")
 
     val credentialManager = CredentialManager.create(context)
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId).build()
@@ -145,4 +139,17 @@ suspend fun signOutGoogleAccount(context: Context) {
                 .clearCredentialState(ClearCredentialStateRequest())
         }
     }
+}
+
+@Suppress("DiscouragedApi")
+private fun resolveDefaultWebClientId(context: Context): String? {
+    val resId = context.resources.getIdentifier(
+        "default_web_client_id",
+        "string",
+        context.packageName
+    )
+    if (resId == 0) return null
+    return runCatching { context.getString(resId) }
+        .getOrNull()
+        ?.takeIf { it.isNotBlank() }
 }

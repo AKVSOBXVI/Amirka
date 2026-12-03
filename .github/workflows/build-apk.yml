@@ -68,11 +68,17 @@ jobs:
             fi
           fi
 
-      - name: Get SHA-1 Fingerprint
+      - name: Restore google-services.json from secret if provided
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          keytool -list -v -keystore debug.keystore \
-            -alias androiddebugkey \
-            -storepass android | grep SHA1
+          if [ ! -f app/google-services.json ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            if printf '%s' "$GOOGLE_SERVICES_JSON" | grep -q '^[[:space:]]*{'; then
+              printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON" | base64 -d > app/google-services.json
+            fi
+          fi
 
       - name: Build Debug APK
         run: gradle assembleDebug --no-daemon
