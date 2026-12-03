@@ -231,9 +231,9 @@ fun AuthScreen(
                                     localIsSigningIn = false
                                     onAuthSuccess(outcome.user)
                                 }
-                                GoogleSignInOutcome.Cancelled -> {
+                                is GoogleSignInOutcome.Cancelled -> {
                                     localIsSigningIn = false
-                                    localStatusMessage = "تم إغلاق نافذة اختيار حساب Google قبل إتمام الدخول. اضغط على الزر للمحاولة مرة أخرى."
+                                    localStatusMessage = formatCancelledStatusMessage(outcome)
                                 }
                                 is GoogleSignInOutcome.Error -> {
                                     localIsSigningIn = false

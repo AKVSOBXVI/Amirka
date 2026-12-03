@@ -122,32 +122,46 @@ class AuthViewModel(
         val previousSignInJob = signInJob
 
         signInJob = viewModelScope.launch {
-            pendingAutoJob?.cancelAndJoin()
-            previousSignInJob?.cancelAndJoin()
-            when (val outcome = signInWithGoogleInteractive(activity)) {
-                is GoogleSignInOutcome.Success -> {
-                    _currentUser.value = outcome.user
-                    _uiState.value = AuthUiState(isSigningIn = false)
-                }
-
-                GoogleSignInOutcome.Cancelled -> {
-                    val recovered = firebaseAuth?.currentUser
-                    if (recovered != null) {
-                        _currentUser.value = recovered
+            try {
+                pendingAutoJob?.cancelAndJoin()
+                previousSignInJob?.cancelAndJoin()
+                when (val outcome = signInWithGoogleInteractive(activity)) {
+                    is GoogleSignInOutcome.Success -> {
+                        _currentUser.value = outcome.user
                         _uiState.value = AuthUiState(isSigningIn = false)
-                    } else {
+                    }
+
+                    is GoogleSignInOutcome.Cancelled -> {
+                        val recovered = firebaseAuth?.currentUser
+                        if (recovered != null) {
+                            _currentUser.value = recovered
+                            _uiState.value = AuthUiState(isSigningIn = false)
+                        } else {
+                            Log.w(
+                                TAG,
+                                "Interactive sign-in cancelled [stage=${outcome.stage.logName}] [code=${outcome.errorCode}] msg=${outcome.rawMessage}"
+                            )
+                            _uiState.value = AuthUiState(
+                                isSigningIn = false,
+                                statusMessage = formatCancelledStatusMessage(outcome)
+                            )
+                        }
+                    }
+
+                    is GoogleSignInOutcome.Error -> {
+                        Log.e(
+                            TAG,
+                            "Interactive sign-in failed [stage=${outcome.stage.logName}] [code=${outcome.errorCode}] msg=${outcome.rawMessage}"
+                        )
                         _uiState.value = AuthUiState(
                             isSigningIn = false,
-                            statusMessage = "تم إغلاق نافذة اختيار حساب Google قبل إتمام الدخول. اضغط على الزر للمحاولة مرة أخرى."
+                            errorMessage = outcome.messageAr
                         )
                     }
                 }
-
-                is GoogleSignInOutcome.Error -> {
-                    _uiState.value = AuthUiState(
-                        isSigningIn = false,
-                        errorMessage = outcome.messageAr
-                    )
+            } finally {
+                if (_uiState.value.isSigningIn) {
+                    _uiState.update { it.copy(isSigningIn = false) }
                 }
             }
         }

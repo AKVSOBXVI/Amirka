@@ -8,9 +8,13 @@ import com.example.data.AccountRepository
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.UserAccountProfile
 import com.example.ui.auth.AppAuthRoute
+import com.example.ui.auth.extractAuthErrorCode
+import com.example.ui.auth.isPureUserCancellation
 import com.example.ui.auth.isUserCancellationMessage
 import com.example.ui.auth.resolveAppAuthRoute
 import com.example.ui.auth.shouldFallbackToGoogleIdSheet
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.Status
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -54,10 +58,29 @@ class AuthFlowAndSessionTest {
 
     @Test
     fun isUserCancellationMessage_distinguishesManualCancelFromTechnicalErrors() {
-        assertTrue(isUserCancellationMessage(null))
+        // Empty or null message must NOT be disguised as user cancellation
+        assertFalse(isUserCancellationMessage(null))
+        assertFalse(isUserCancellationMessage(""))
         assertTrue(isUserCancellationMessage("Activity is cancelled by the user."))
+        assertTrue(isUserCancellationMessage("activity is canceled by the user."))
         assertFalse(isUserCancellationMessage("[28444] Developer console is not set up correctly."))
         assertFalse(isUserCancellationMessage("16: Cannot find a matching credential due to SHA-1 mismatch"))
+        assertFalse(isUserCancellationMessage("Caller has been temporarily blocked due to too many canceled sign-in prompts."))
+    }
+
+    @Test
+    fun isPureUserCancellation_rejectsWrappedCauseAndExtractsRealCode() {
+        val pureCancel = GetCredentialCancellationException("activity is cancelled by the user.")
+        assertTrue(isPureUserCancellation(pureCancel))
+
+        val withApiCause = GetCredentialCancellationException("activity is cancelled by the user.")
+        withApiCause.initCause(ApiException(Status(16, "CANCELED")))
+        assertFalse(isPureUserCancellation(withApiCause))
+        assertEquals("GMS_API_16", extractAuthErrorCode(withApiCause))
+
+        val blockedCancel = GetCredentialCancellationException("16: Caller has been temporarily blocked due to too many canceled sign-in prompts.")
+        assertFalse(isPureUserCancellation(blockedCancel))
+        assertTrue(extractAuthErrorCode(blockedCancel).contains("code=16"))
     }
 
     @Test

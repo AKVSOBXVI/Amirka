@@ -16,12 +16,14 @@ import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.BuildConfig
 import com.example.R
+import com.google.android.gms.common.api.ApiException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseException
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -29,9 +31,11 @@ import com.google.firebase.auth.auth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,6 +46,14 @@ private val interactiveSignInInProgress = AtomicBoolean(false)
 enum class AppAuthRoute {
     AUTH,
     HOME
+}
+
+enum class AuthStage(val labelAr: String, val logName: String) {
+    FIREBASE_INIT("تهيئة Firebase Auth", "FIREBASE_INIT"),
+    CLIENT_CONFIG("قراءة معرّف Google Web Client", "CLIENT_CONFIG"),
+    OPEN_CREDENTIAL_SHEET("فتح نافذة اختيار حساب Google واستلام بيانات الاعتماد", "OPEN_CREDENTIAL_SHEET"),
+    EXTRACT_ID_TOKEN("استلام رمز Google ID Token", "EXTRACT_ID_TOKEN"),
+    FIREBASE_AUTH("التوثيق عبر Firebase Auth", "FIREBASE_AUTH")
 }
 
 internal fun resolveAppAuthRoute(authenticatedUserId: String?): AppAuthRoute =
@@ -55,14 +67,72 @@ internal tailrec fun Context.findActivity(): Activity? = when (this) {
 
 internal fun isUserCancellationMessage(message: String?): Boolean {
     val normalized = message?.trim()?.lowercase().orEmpty()
-    if (normalized.isEmpty()) return true
-    if (normalized.contains("[") || normalized.contains("developer") || normalized.contains("sha") ||
-        normalized.contains("config") || normalized.contains("sync account") ||
-        normalized.contains("error") || normalized.contains("16:")
-    ) {
+    if (normalized.isEmpty()) return false
+    val nonCancelIndicators = listOf(
+        "[", "]", "16:", "10:", "7:", "8:", "12500", "12501", "12502", "28444",
+        "developer", "sha", "config", "sync", "blocked", "reauth", "token",
+        "credential", "timeout", "network", "internal", "failed", "error",
+        "denied", "invalid", "missing", "unsupported", "interrupted", "play services"
+    )
+    if (nonCancelIndicators.any { normalized.contains(it) }) {
         return false
     }
-    return normalized.contains("cancel")
+    return normalized.contains("activity is cancelled by the user") ||
+        normalized.contains("activity is canceled by the user") ||
+        normalized.contains("canceled by the user") ||
+        normalized.contains("cancelled by the user") ||
+        normalized.contains("user canceled") ||
+        normalized.contains("user cancelled") ||
+        normalized == "canceled" ||
+        normalized == "cancelled"
+}
+
+internal fun isPureUserCancellation(exception: GetCredentialCancellationException): Boolean {
+    if (exception.cause != null) return false
+    return isUserCancellationMessage(exception.message)
+}
+
+internal fun extractAuthErrorCode(throwable: Throwable): String {
+    val causeChain = generateSequence(throwable) { it.cause }.toList()
+    causeChain.filterIsInstance<FirebaseAuthException>().firstOrNull()?.let { authEx ->
+        return authEx.errorCode
+    }
+    causeChain.filterIsInstance<ApiException>().firstOrNull()?.let { apiEx ->
+        return "GMS_API_${apiEx.statusCode}"
+    }
+    if (throwable is GetCredentialException) {
+        val statusCodeMatch = Regex("""(?:^|\b)(\d{1,5})(?:\s*:|\])""").find(throwable.message.orEmpty())
+        val shortType = throwable.type.substringAfterLast('.')
+        return if (statusCodeMatch != null) {
+            "$shortType (code=${statusCodeMatch.groupValues[1]})"
+        } else {
+            shortType
+        }
+    }
+    return throwable::class.java.simpleName
+}
+
+internal fun formatCancelledStatusMessage(outcome: GoogleSignInOutcome.Cancelled): String = buildString {
+    append("تم إغلاق نافذة اختيار حساب Google قبل إتمام الدخول. اضغط على الزر للمحاولة مرة أخرى.")
+    append("\nالمرحلة: ").append(outcome.stage.labelAr)
+    append("\nالرمز: ").append(outcome.errorCode)
+    outcome.rawMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+        append("\nالتفاصيل: ").append(msg)
+    }
+}
+
+private fun formatDetailedErrorMessage(
+    summaryAr: String,
+    stage: AuthStage,
+    errorCode: String,
+    rawMessage: String?
+): String = buildString {
+    append(summaryAr)
+    append("\nالمرحلة: ").append(stage.labelAr)
+    append("\nرمز الخطأ: ").append(errorCode)
+    rawMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+        append("\nالتفاصيل: ").append(msg)
+    }
 }
 
 internal fun extractGoogleIdToken(credential: Credential): String? = when (credential) {
@@ -88,8 +158,17 @@ fun com.google.firebase.auth.FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> =
 
 sealed interface GoogleSignInOutcome {
     data class Success(val user: FirebaseUser) : GoogleSignInOutcome
-    data object Cancelled : GoogleSignInOutcome
-    data class Error(val messageAr: String) : GoogleSignInOutcome
+    data class Cancelled(
+        val stage: AuthStage,
+        val errorCode: String,
+        val rawMessage: String?
+    ) : GoogleSignInOutcome
+    data class Error(
+        val stage: AuthStage,
+        val errorCode: String,
+        val rawMessage: String?,
+        val messageAr: String
+    ) : GoogleSignInOutcome
 }
 
 private fun ensureFirebaseInitialized(context: Context): Boolean = runCatching {
@@ -123,23 +202,39 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
         .addCredentialOption(googleIdOption)
         .build()
 
+    var currentStage = AuthStage.OPEN_CREDENTIAL_SHEET
     return try {
         val result = credentialManager.getCredential(context = activity, request = request)
+        currentStage = AuthStage.EXTRACT_ID_TOKEN
         val idToken = extractGoogleIdToken(result.credential) ?: return false
+        currentStage = AuthStage.FIREBASE_AUTH
         val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
         withContext(NonCancellable) {
             val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
             (authResult.user ?: Firebase.auth.currentUser) != null
         }
     } catch (e: CancellationException) {
-        throw e
+        if (!currentCoroutineContext().isActive) throw e
+        Log.w(
+            AUTH_TAG,
+            "Silent auto sign-in cancelled by SDK [stage=${currentStage.logName}] [type=${e::class.java.name}]: ${e.message}",
+            e
+        )
+        false
     } catch (_: NoCredentialException) {
         false
     } catch (e: GetCredentialException) {
-        Log.w(AUTH_TAG, "Silent auto sign-in skipped (${e.type}): ${e.message}")
+        Log.w(
+            AUTH_TAG,
+            "Silent auto sign-in skipped [stage=${currentStage.logName}] [code=${extractAuthErrorCode(e)}]: ${e.message}"
+        )
         false
     } catch (e: Exception) {
-        Log.w(AUTH_TAG, "Silent auto sign-in failed: ${e.message}")
+        Log.w(
+            AUTH_TAG,
+            "Silent auto sign-in failed [stage=${currentStage.logName}] [code=${extractAuthErrorCode(e)}]: ${e.message}",
+            e
+        )
         false
     }
 }
@@ -149,20 +244,47 @@ suspend fun attemptAutoSignIn(context: Context): Boolean {
  * Keeps strictly one credential option per [GetCredentialRequest].
  */
 suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
+    var currentStage = AuthStage.FIREBASE_INIT
     if (!ensureFirebaseInitialized(context)) {
-        return GoogleSignInOutcome.Error("تعذر تهيئة Firebase Authentication في هذه النسخة.")
+        val msg = formatDetailedErrorMessage(
+            summaryAr = "تعذر تهيئة Firebase Authentication في هذه النسخة.",
+            stage = currentStage,
+            errorCode = "FIREBASE_INIT_FAILED",
+            rawMessage = "FirebaseApp.initializeApp returned empty app list"
+        )
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [code=FIREBASE_INIT_FAILED] $msg")
+        return GoogleSignInOutcome.Error(currentStage, "FIREBASE_INIT_FAILED", null, msg)
     }
 
     Firebase.auth.currentUser?.let { existingUser ->
         return GoogleSignInOutcome.Success(existingUser)
     }
 
+    currentStage = AuthStage.CLIENT_CONFIG
     val serverClientId = resolveDefaultWebClientId(context)
-        ?: return GoogleSignInOutcome.Error("تعذر العثور على إعدادات عميل Google Web. تأكد من إضافة ملف google-services.json الصحيح.")
+    if (serverClientId == null) {
+        val msg = formatDetailedErrorMessage(
+            summaryAr = "تعذر العثور على إعدادات عميل Google Web. تأكد من إضافة ملف google-services.json الصحيح.",
+            stage = currentStage,
+            errorCode = "MISSING_DEFAULT_WEB_CLIENT_ID",
+            rawMessage = "R.string.default_web_client_id could not be resolved"
+        )
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [code=MISSING_DEFAULT_WEB_CLIENT_ID] $msg")
+        return GoogleSignInOutcome.Error(currentStage, "MISSING_DEFAULT_WEB_CLIENT_ID", null, msg)
+    }
 
+    currentStage = AuthStage.OPEN_CREDENTIAL_SHEET
     val activity = context.findActivity()
     if (activity == null || activity.isFinishing || activity.isDestroyed) {
-        return GoogleSignInOutcome.Error("تعذر بدء نافذة تسجيل الدخول من السياق الحالي. أعد فتح التطبيق وحاول مرة أخرى.")
+        val raw = "activity=$activity finishing=${activity?.isFinishing} destroyed=${activity?.isDestroyed}"
+        val msg = formatDetailedErrorMessage(
+            summaryAr = "تعذر بدء نافذة تسجيل الدخول من السياق الحالي. أعد فتح التطبيق وحاول مرة أخرى.",
+            stage = currentStage,
+            errorCode = "INVALID_ACTIVITY_CONTEXT",
+            rawMessage = raw
+        )
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [code=INVALID_ACTIVITY_CONTEXT] $raw")
+        return GoogleSignInOutcome.Error(currentStage, "INVALID_ACTIVITY_CONTEXT", raw, msg)
     }
 
     val credentialManager = CredentialManager.create(activity.applicationContext ?: activity)
@@ -174,13 +296,14 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
     interactiveSignInInProgress.set(true)
     return try {
         val result = try {
-            Log.i(AUTH_TAG, "Launching GetSignInWithGoogleOption via CredentialManager")
+            Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Launching GetSignInWithGoogleOption via CredentialManager")
             credentialManager.getCredential(context = activity, request = interactiveRequest)
         } catch (primaryEx: GetCredentialException) {
             if (shouldFallbackToGoogleIdSheet(primaryEx)) {
+                val primaryCode = extractAuthErrorCode(primaryEx)
                 Log.w(
                     AUTH_TAG,
-                    "Primary GetSignInWithGoogleOption failed (${primaryEx::class.java.simpleName}, type=${primaryEx.type}): ${primaryEx.message}; trying GetGoogleIdOption sheet",
+                    "[stage=${currentStage.logName}] Primary GetSignInWithGoogleOption failed [type=${primaryEx::class.java.name}] [code=$primaryCode] msg=${primaryEx.message}; trying GetGoogleIdOption sheet",
                     primaryEx
                 )
                 val fallbackOption = GetGoogleIdOption.Builder()
@@ -197,53 +320,181 @@ suspend fun signInWithGoogleInteractive(context: Context): GoogleSignInOutcome {
             }
         }
 
+        currentStage = AuthStage.EXTRACT_ID_TOKEN
+        Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Credential received type=${result.credential.type}")
         val idToken = extractGoogleIdToken(result.credential)
         if (idToken.isNullOrBlank()) {
-            Log.e(AUTH_TAG, "Unsupported credential type returned: ${result.credential.type}")
-            GoogleSignInOutcome.Error("نوع بيانات الاعتماد المستلم غير مدعوم.")
+            val raw = "Unexpected credential class=${result.credential::class.java.name}, type=${result.credential.type}"
+            Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [code=UNSUPPORTED_CREDENTIAL] $raw")
+            GoogleSignInOutcome.Error(
+                stage = currentStage,
+                errorCode = "UNSUPPORTED_CREDENTIAL",
+                rawMessage = raw,
+                messageAr = formatDetailedErrorMessage(
+                    summaryAr = "نوع بيانات الاعتماد المستلم غير مدعوم.",
+                    stage = currentStage,
+                    errorCode = "UNSUPPORTED_CREDENTIAL",
+                    rawMessage = raw
+                )
+            )
         } else {
-            Log.i(AUTH_TAG, "Google ID token received; signing into Firebase Auth")
+            currentStage = AuthStage.FIREBASE_AUTH
+            Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Google ID token extracted; signing into Firebase Auth")
             val firebaseCred = GoogleAuthProvider.getCredential(idToken, null)
             val user = withContext(NonCancellable) {
                 val authResult = Firebase.auth.signInWithCredential(firebaseCred).await()
                 authResult.user ?: Firebase.auth.currentUser
             }
             if (user != null) {
-                Log.i(AUTH_TAG, "Firebase signInWithCredential succeeded uid=${user.uid}")
+                Log.i(AUTH_TAG, "[stage=${currentStage.logName}] Firebase signInWithCredential succeeded uid=${user.uid}")
                 GoogleSignInOutcome.Success(user)
             } else {
-                Log.e(AUTH_TAG, "Firebase signInWithCredential returned null user")
-                GoogleSignInOutcome.Error("تعذر إتمام تسجيل الدخول بحساب Google.")
+                val raw = "FirebaseAuth returned null user after signInWithCredential"
+                Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [code=FIREBASE_NULL_USER] $raw")
+                GoogleSignInOutcome.Error(
+                    stage = currentStage,
+                    errorCode = "FIREBASE_NULL_USER",
+                    rawMessage = raw,
+                    messageAr = formatDetailedErrorMessage(
+                        summaryAr = "تعذر إتمام تسجيل الدخول بحساب Google.",
+                        stage = currentStage,
+                        errorCode = "FIREBASE_NULL_USER",
+                        rawMessage = raw
+                    )
+                )
             }
         }
     } catch (e: CancellationException) {
-        throw e
+        if (!currentCoroutineContext().isActive) {
+            Log.w(AUTH_TAG, "[stage=${currentStage.logName}] Sign-in coroutine cancelled by caller", e)
+            throw e
+        }
+        val code = extractAuthErrorCode(e)
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [code=$code] SDK/Task cancelled: ${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "توقفت عملية التوثيق بسبب إلغاء مهمة الاتصال بخدمات Google أو Firebase.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } catch (e: GoogleIdTokenParsingException) {
-        Log.e(AUTH_TAG, "Invalid Google ID token received", e)
-        GoogleSignInOutcome.Error("تعذر قراءة رمز التحقق من Google. حاول مرة أخرى.")
+        val code = extractAuthErrorCode(e)
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [code=$code] Invalid Google ID token: ${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "تعذر قراءة رمز التحقق من Google.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } catch (e: GetCredentialCancellationException) {
-        Log.w(AUTH_TAG, "Google Sign-In flow cancelled or dismissed (${e.type}): ${e.message}", e)
-        Firebase.auth.currentUser?.let { existingUser ->
-            GoogleSignInOutcome.Success(existingUser)
-        } ?: if (isUserCancellationMessage(e.message)) {
-            GoogleSignInOutcome.Cancelled
+        val code = extractAuthErrorCode(e)
+        Log.w(
+            AUTH_TAG,
+            "[stage=${currentStage.logName}] [type=${e::class.java.name}] [credType=${e.type}] [code=$code] fullMessage=${e.message}",
+            e
+        )
+        val recoveredUser = Firebase.auth.currentUser
+        if (recoveredUser != null) {
+            GoogleSignInOutcome.Success(recoveredUser)
+        } else if (isPureUserCancellation(e)) {
+            GoogleSignInOutcome.Cancelled(
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
         } else {
             GoogleSignInOutcome.Error(
-                "تعذر إتمام التوثيق عبر خدمات Google Play (${e.message}). تأكد من تطابق بصمة التطبيق SHA-1 في Firebase وإعدادات حساب Google."
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message,
+                messageAr = formatDetailedErrorMessage(
+                    summaryAr = "تعذر إتمام التوثيق عبر خدمات Google Play (راجع بصمة SHA-1 وإعدادات OAuth / حساب Google).",
+                    stage = currentStage,
+                    errorCode = code,
+                    rawMessage = e.message
+                )
             )
         }
     } catch (e: NoCredentialException) {
-        Log.w(AUTH_TAG, "No Google credential available on device (${e.type}): ${e.message}", e)
-        GoogleSignInOutcome.Error("لا يوجد حساب Google متاح أو مفعّل لهذا التطبيق على هذا الجهاز.")
+        val code = extractAuthErrorCode(e)
+        Log.w(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [credType=${e.type}] [code=$code] fullMessage=${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "لا يوجد حساب Google متاح أو مفعّل لهذا التطبيق على هذا الجهاز.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } catch (e: GetCredentialException) {
-        Log.e(AUTH_TAG, "CredentialManager error (${e::class.java.simpleName}, type=${e.type}): ${e.message}", e)
-        GoogleSignInOutcome.Error("تعذر تسجيل الدخول عبر Google (${e.message ?: e.type}). تأكد من تحديث خدمات Google Play واتصال الإنترنت.")
+        val code = extractAuthErrorCode(e)
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [credType=${e.type}] [code=$code] fullMessage=${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "تعذر تسجيل الدخول عبر Google. تأكد من تحديث خدمات Google Play واتصال الإنترنت.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } catch (e: FirebaseAuthException) {
-        Log.e(AUTH_TAG, "FirebaseAuth error (${e.errorCode}): ${e.message}", e)
-        GoogleSignInOutcome.Error("تعذر توثيق حساب Google مع Firebase (${e.errorCode}).")
+        val code = e.errorCode
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [code=$code] fullMessage=${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "تعذر توثيق حساب Google مع Firebase Auth.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
+    } catch (e: FirebaseException) {
+        val code = extractAuthErrorCode(e)
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [code=$code] fullMessage=${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "تعذر إتمام الاتصال بخدمة Firebase.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } catch (e: Exception) {
-        Log.e(AUTH_TAG, "Firebase Google sign-in error", e)
-        GoogleSignInOutcome.Error("حدث خطأ أثناء توثيق حساب Google: ${e.localizedMessage ?: "خطأ غير متوقع"}")
+        val code = extractAuthErrorCode(e)
+        Log.e(AUTH_TAG, "[stage=${currentStage.logName}] [type=${e::class.java.name}] [code=$code] fullMessage=${e.message}", e)
+        GoogleSignInOutcome.Error(
+            stage = currentStage,
+            errorCode = code,
+            rawMessage = e.message,
+            messageAr = formatDetailedErrorMessage(
+                summaryAr = "حدث خطأ غير متوقع أثناء توثيق حساب Google.",
+                stage = currentStage,
+                errorCode = code,
+                rawMessage = e.message
+            )
+        )
     } finally {
         interactiveSignInInProgress.set(false)
     }
