@@ -1,0 +1,6 @@
+{
+  "name": "غضّ البصر",
+  "description": "تطبيق خصوصية ذكي لاكتشاف وتمويه الأشخاص في الصور والفيديوهات محلياً على الجهاز بالذكاء الاصطناعي، مع متصفح محمي ودرع شاشة للأندرويد.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>غضّ البصر — تنزيل APK لأجهزة Android</title>
+  <style>
+    :root {
+      --bg-top: #07130f;
+      --bg-bottom: #030907;
+      --card: #0e1d17;
+      --border: rgba(52, 211, 153, 0.28);
+      --primary: #34d399;
+      --primary-dark: #059669;
+      --text: #ecfdf5;
+      --muted: #a7c9b9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top center, rgba(16, 185, 129, 0.16), transparent 55%),
+                  linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 480px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+    }
+    .badge {
+      display: inline-block;
+      background: rgba(52, 211, 153, 0.14);
+      color: var(--primary);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    h1 {
+      margin: 14px 0 8px;
+      font-size: 26px;
+    }
+    p {
+      margin: 0 0 18px;
+      color: var(--muted);
+      line-height: 1.65;
+      font-size: 14px;
+    }
+    .meta {
+      background: rgba(0, 0, 0, 0.26);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 18px;
+      font-size: 13px;
+      line-height: 1.85;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      background: linear-gradient(90deg, var(--primary), var(--primary-dark));
+      color: #032217;
+      font-weight: 800;
+      font-size: 16px;
+      padding: 15px 18px;
+      border-radius: 999px;
+      box-shadow: 0 10px 24px rgba(16, 185, 129, 0.28);
+    }
+    .secondary-link {
+      display: none;
+      margin-top: 10px;
+      width: 100%;
+      text-align: center;
+      text-decoration: none;
+      color: var(--primary);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 11px 14px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+    }
+    .steps {
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.85;
+    }
+    .steps strong { color: var(--text); }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">تطبيق Android جاهز للتثبيت المباشر</span>
+    <h1>تطبيق غضّ البصر</h1>
+    <p>اضغط على الزر أدناه لتنزيل ملف APK الفعلي وتثبيته مباشرة على هاتف Android من المتصفح.</p>
+
+    <div class="meta">
+      <div><strong>الحزمة:</strong> <span id="apk-name">GhaddAlBasar.apk</span></div>
+      <div><strong>الحالة:</strong> <span id="apk-size">جاهز للتنزيل المباشر</span></div>
+    </div>
+
+    <a id="download-apk-btn" class="btn" href="./GhaddAlBasar.apk" download="GhaddAlBasar.apk">تنزيل APK مباشرة</a>
+    <a id="github-release-btn" class="secondary-link" style="display: block;" href="https://github.com/AKVSOBXVI/Amirka/releases/latest/download/GhaddAlBasar.apk">الرابط المباشر من GitHub Releases</a>
+    <div id="apk-status" class="status"></div>
+
+    <div class="steps">
+      <strong>خطوات التثبيت على هاتف Android:</strong><br />
+      1. اضغط زر <strong>«تنزيل APK مباشرة»</strong> لبدء التنزيل في متصفح الهاتف فوراً.<br />
+      2. بعد اكتمال التنزيل، افتح الملف من إشعار المتصفح أو تطبيق «الملفات».<br />
+      3. عند ظهور رسالة الأمان، فعّل <strong>«السماح من هذا المصدر»</strong> ثم اضغط <strong>«تثبيت»</strong>.
+    </div>
+  </main>
+
+  <script>
+    (async function () {
+      const defaultReleaseUrl = 'https://github.com/AKVSOBXVI/Amirka/releases/latest/download/GhaddAlBasar.apk';
+      const host = window.location.hostname || '';
+      const pathParts = (window.location.pathname || '/').split('/').filter(Boolean);
+      const releaseUrl = (host.endsWith('.github.io') && pathParts.length > 0)
+        ? ('https://github.com/' + host.replace('.github.io', '') + '/' + pathParts[0] + '/releases/latest/download/GhaddAlBasar.apk')
+        : defaultReleaseUrl;
+
+      const btn = document.getElementById('download-apk-btn');
+      const releaseBtn = document.getElementById('github-release-btn');
+      releaseBtn.href = releaseUrl;
+
+      try {
+        const res = await fetch('./apk-meta.json', { cache: 'no-store' });
+        if (!res.ok) throw new Error('missing-meta');
+        const meta = await res.json();
+        if (meta.fileName) {
+          document.getElementById('apk-name').textContent = meta.fileName;
+          btn.setAttribute('href', './' + meta.fileName);
+          btn.setAttribute('download', meta.fileName);
+        }
+        if (meta.sizeMb) {
+          document.getElementById('apk-size').textContent = meta.sizeMb + ' MB • الإصدار ' + (meta.versionName || '1.0');
+        }
+        if (meta.builtAt) {
+          document.getElementById('apk-status').textContent = 'آخر بناء تلقائي: ' + meta.builtAt;
+        }
+      } catch (_) {
+        btn.setAttribute('href', releaseUrl);
+        btn.setAttribute('download', 'GhaddAlBasar.apk');
+      }
+    })();
+  </script>
+</body>
+</html>

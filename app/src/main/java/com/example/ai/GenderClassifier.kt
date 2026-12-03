@@ -1,0 +1,232 @@
+package com.example.ai
+
+import android.content.Context
+import android.graphics.Bitmap
+import com.example.domain.model.DetectedGender
+import com.google.ai.edge.litert.Accelerator
+import com.google.ai.edge.litert.CompiledModel
+import com.google.ai.edge.litert.Environment
+import com.google.ai.edge.litert.LiteRtException
+import com.google.ai.edge.litert.TensorBuffer
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.Executors
+
+data class GenderPrediction(
+    val gender: DetectedGender,
+    val femaleConfidence: Float
+)
+
+interface GenderClassifier : AutoCloseable {
+    suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction
+}
+
+/**
+ * Real on-device gender classifier backed by LiteRT 2.3.0 [CompiledModel] and the bundled
+ * quantized model `assets/model_gender_q.tflite` (input [1, 128, 128, 3] RGB float32 [0..1],
+ * output [1, 2] where index 0 = Male, index 1 = Female).
+ *
+ * Strictly confines model creation, inference, and closing to a single-thread background executor.
+ */
+class LiteRtGenderClassifier(context: Context) : GenderClassifier {
+
+    private val appContext = context.applicationContext
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "GhaddLiteRtGenderThread").apply { isDaemon = true }
+    }
+    private val litertDispatcher = executor.asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + litertDispatcher)
+
+    private var compiledModel: CompiledModel? = null
+    private val inputs = mutableListOf<TensorBuffer>()
+    private val outputs = mutableListOf<TensorBuffer>()
+    private var initAttempted = false
+    private var modelAvailable = false
+
+    private val pixelBuffer = IntArray(INPUT_WIDTH * INPUT_HEIGHT)
+    private val floatInput = FloatArray(INPUT_ELEMS)
+
+    override suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction =
+        withContext(litertDispatcher) {
+            if (faceCrop.width < 12 || faceCrop.height < 12) {
+                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+            }
+            if (!initAttempted) {
+                initModelOnExecutor()
+            }
+            val model = compiledModel
+            if (!modelAvailable || model == null || inputs.isEmpty() || outputs.isEmpty()) {
+                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+            }
+
+            try {
+                preprocessFaceBitmap(faceCrop, floatInput)
+                inputs[0].writeFloat(floatInput)
+                model.run(inputs, outputs)
+                val rawScores = outputs[0].readFloat()
+                if (rawScores.size < 2) {
+                    return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+                }
+                val maleRaw = rawScores[0].coerceAtLeast(0f)
+                val femaleRaw = rawScores[1].coerceAtLeast(0f)
+                val sum = maleRaw + femaleRaw
+                val femaleProb = if (sum > 1e-5f) {
+                    (femaleRaw / sum).coerceIn(0f, 1f)
+                } else {
+                    0.5f
+                }
+                val gender = when {
+                    femaleProb >= 0.52f -> DetectedGender.FEMALE
+                    femaleProb <= 0.48f -> DetectedGender.MALE
+                    else -> DetectedGender.UNKNOWN
+                }
+                GenderPrediction(gender = gender, femaleConfidence = femaleProb)
+            } catch (_: Throwable) {
+                GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+            }
+        }
+
+    private fun initModelOnExecutor() {
+        initAttempted = true
+        try {
+            val modelFile = stageModelAsset(appContext, MODEL_ASSET_NAME, MODEL_VERSION)
+            val env = sharedEnvironment ?: Environment.create().also { sharedEnvironment = it }
+
+            val loaded = try {
+                createAndWarmUp(
+                    modelFile = modelFile,
+                    accelerator = Accelerator.GPU,
+                    env = env
+                )
+            } catch (_: LiteRtException) {
+                createAndWarmUp(
+                    modelFile = modelFile,
+                    accelerator = Accelerator.CPU,
+                    env = env
+                )
+            }
+
+            compiledModel = loaded
+            modelAvailable = loaded != null
+        } catch (_: Throwable) {
+            // Safe fallback when native LiteRT .so is unavailable (e.g., JVM Robolectric host)
+            closeBuffersAndModel()
+            modelAvailable = false
+        }
+    }
+
+    private fun createAndWarmUp(
+        modelFile: File,
+        accelerator: Accelerator,
+        env: Environment
+    ): CompiledModel? {
+        val options = CompiledModel.Options(accelerator).apply {
+            if (accelerator == Accelerator.CPU) {
+                val prefix = "$MODEL_ASSET_NAME-"
+                val cache = File(appContext.codeCacheDir, "$prefix$MODEL_VERSION.xnnpack_cache")
+                appContext.codeCacheDir.listFiles()?.forEach { file ->
+                    if (file.name.startsWith(prefix) && file.name.endsWith(".xnnpack_cache") && file != cache) {
+                        file.delete()
+                    }
+                }
+                cpuOptions = CompiledModel.CpuOptions(
+                    numThreads = 2,
+                    xnnPackFlags = 0x23,
+                    xnnPackWeightCachePath = cache.path
+                )
+            }
+        }
+
+        val model = CompiledModel.create(modelFile.path, options, env)
+        return try {
+            inputs.clear()
+            outputs.clear()
+            inputs += model.createInputBuffers()
+            outputs += model.createOutputBuffers()
+            if (inputs.isNotEmpty() && outputs.isNotEmpty()) {
+                inputs[0].writeFloat(FloatArray(INPUT_ELEMS))
+                model.run(inputs, outputs)
+                outputs[0].readFloat()
+            }
+            model
+        } catch (t: Throwable) {
+            closeBuffersAndModel(model)
+            throw t
+        }
+    }
+
+    private fun preprocessFaceBitmap(source: Bitmap, out: FloatArray) {
+        val scaled = Bitmap.createScaledBitmap(source, INPUT_WIDTH, INPUT_HEIGHT, true)
+        val argb = if (scaled.config == Bitmap.Config.ARGB_8888) {
+            scaled
+        } else {
+            scaled.copy(Bitmap.Config.ARGB_8888, false).also {
+                if (scaled !== source) scaled.recycle()
+            }
+        }
+        try {
+            argb.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
+            var outIdx = 0
+            for (i in pixelBuffer.indices) {
+                val p = pixelBuffer[i]
+                out[outIdx++] = ((p ushr 16) and 0xFF) / 255f
+                out[outIdx++] = ((p ushr 8) and 0xFF) / 255f
+                out[outIdx++] = (p and 0xFF) / 255f
+            }
+        } finally {
+            if (argb !== source) argb.recycle()
+        }
+    }
+
+    private fun stageModelAsset(context: Context, assetName: String, version: String): File {
+        val dir = context.noBackupFilesDir ?: context.filesDir
+        return File(dir, "$version-$assetName").also { file ->
+            if (!file.isFile || file.length() == 0L) {
+                dir.listFiles()?.forEach { existing ->
+                    if (existing.name.endsWith("-$assetName")) {
+                        existing.delete()
+                    }
+                }
+                val tmp = File("${file.path}.tmp")
+                context.assets.open(assetName).use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                check(tmp.renameTo(file))
+            }
+        }
+    }
+
+    private fun closeBuffersAndModel(extraModel: CompiledModel? = null) {
+        inputs.forEach { runCatching { it.close() } }
+        outputs.forEach { runCatching { it.close() } }
+        inputs.clear()
+        outputs.clear()
+        runCatching { (extraModel ?: compiledModel)?.close() }
+        if (extraModel == null) compiledModel = null
+    }
+
+    override fun close() {
+        runCatching {
+            executor.execute {
+                closeBuffersAndModel()
+            }
+        }
+        scope.cancel()
+        runCatching { executor.shutdown() }
+    }
+
+    companion object {
+        private const val MODEL_ASSET_NAME = "model_gender_q.tflite"
+        private const val MODEL_VERSION = "v1"
+        private const val INPUT_WIDTH = 128
+        private const val INPUT_HEIGHT = 128
+        private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
+
+        @Volatile
+        private var sharedEnvironment: Environment? = null
+    }
+}

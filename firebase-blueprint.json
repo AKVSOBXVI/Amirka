@@ -1,0 +1,46 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Authenticated Google user profile for Ghadd Al-Basar (all protection features are 100% free and unlimited).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Google account email address (optional, PII isolated to owner)."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Google account display name (optional)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Account record creation timestamp (client submits FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last account metadata update timestamp (client submits FieldValue.serverTimestamp())."
+        }
+      },
+      "required": [
+        "userId",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserAccount"
+      },
+      "description": "Per-user authenticated Google profile document."
+    }
+  }
+}

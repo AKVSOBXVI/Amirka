@@ -1,0 +1,211 @@
+package com.example.domain.model
+
+import android.graphics.Bitmap
+import android.graphics.PointF
+import android.graphics.RectF
+import androidx.annotation.Keep
+import com.google.firebase.Timestamp
+import com.google.firebase.firestore.DocumentId
+import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.ServerTimestamp
+
+enum class BlurStyle(val titleAr: String, val subtitleAr: String) {
+    GAUSSIAN("ضبابي ناعم", "تمويه غاوسي سلس يحافظ على هدوء الصورة"),
+    PIXELATE("فسيفساء", "نقاط دقيقة لإخفاء الملامح"),
+    FROSTED_SOLID("تعتيم كامل", "غطاء متكامل بلون هادئ دون أي تفاصيل")
+}
+
+enum class BlurTarget(val titleAr: String, val subtitleAr: String) {
+    EYES_ONLY("العينين فقط", "ضبابية ناعمة ومتدرجة على منطقة العينين مع بقاء بقية الوجه واضحة"),
+    FULL_FACE("الوجه بالكامل", "تمويه متدرج يتبع شكل الوجه الطبيعي دون مربعات أو إطارات"),
+    PERSONS_AND_FACES("الأشخاص والوجوه", "أعلى تغطية: يجمع بين تحديد الجسم وتمويه الوجوه"),
+    FULL_PERSON("الأشخاص بالكامل", "تحديد جسم الشخص كاملاً وعزله عن الخلفية")
+}
+
+enum class PersonFilter(val titleAr: String, val shortHintAr: String) {
+    WOMEN_ONLY("النساء فقط", "تطبيق التمويه على النساء فقط حسب التقدير البصري للوجه"),
+    MEN_ONLY("الرجال فقط", "تطبيق التمويه على الرجال فقط حسب التقدير البصري للوجه"),
+    WOMEN_AND_MEN("النساء والرجال معاً", "تطبيق التمويه على جميع الأشخاص المكتشفين")
+}
+
+enum class DetectedGender {
+    FEMALE,
+    MALE,
+    UNKNOWN
+}
+
+data class DetectedFaceRegion(
+    val trackingId: Int?,
+    val bounds: RectF,
+    val faceContour: List<PointF> = emptyList(),
+    val leftEyeCenter: PointF? = null,
+    val rightEyeCenter: PointF? = null,
+    val eyeWidth: Float = 0f,
+    val eyeHeight: Float = 0f,
+    val headEulerAngleZ: Float = 0f,
+    val gender: DetectedGender = DetectedGender.UNKNOWN,
+    val femaleConfidence: Float = 0.5f
+)
+
+enum class PowerProfile(
+    val titleAr: String,
+    val subtitleAr: String,
+    val maxImageDimension: Int,
+    val videoTargetFps: Int,
+    val maxVideoDimension: Int,
+    val shieldIntervalMs: Long
+) {
+    BATTERY_SAVER(
+        titleAr = "موفر للبطارية",
+        subtitleAr = "أقل استهلاك للطاقة (دقة 1080px • 12 إطار/ث)",
+        maxImageDimension = 1080,
+        videoTargetFps = 12,
+        maxVideoDimension = 720,
+        shieldIntervalMs = 650L
+    ),
+    BALANCED(
+        titleAr = "متوازن (موصى به)",
+        subtitleAr = "توازن مثالي بين السرعة والدقة (1440px • 18 إطار/ث)",
+        maxImageDimension = 1440,
+        videoTargetFps = 18,
+        maxVideoDimension = 960,
+        shieldIntervalMs = 420L
+    ),
+    HIGH_PRECISION(
+        titleAr = "دقة عالية",
+        subtitleAr = "أقصى وضوح واكتشاف للوجوه البعيدة (1920px • 24 إطار/ث)",
+        maxImageDimension = 1920,
+        videoTargetFps = 24,
+        maxVideoDimension = 1080,
+        shieldIntervalMs = 260L
+    )
+}
+
+enum class ThemePreference(val titleAr: String) {
+    SYSTEM("تلقائي حسب النظام"),
+    LIGHT("الوضع الفاتح"),
+    DARK("الوضع الداكن")
+}
+
+data class AppSettings(
+    val blurStyle: BlurStyle = BlurStyle.GAUSSIAN,
+    val blurTarget: BlurTarget = BlurTarget.FULL_FACE,
+    val personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN,
+    val blurIntensity: Float = 0.78f,
+    val powerProfile: PowerProfile = PowerProfile.BALANCED,
+    val themePreference: ThemePreference = ThemePreference.DARK,
+    val autoScanBrowser: Boolean = true,
+    val nonPersonalizedAdsOnly: Boolean = false,
+    val enabledProtectedApps: Set<String> = DEFAULT_PROTECTED_IDS
+) {
+    companion object {
+        val DEFAULT_PROTECTED_IDS = setOf(
+            "tiktok", "instagram", "youtube", "telegram",
+            "facebook", "snapchat", "whatsapp", "x"
+        )
+    }
+}
+
+enum class ProtectedAppCategory(val titleAr: String) {
+    SHORT_VIDEO("منصات الفيديو والمقاطع القصيرة"),
+    SOCIAL_CHAT("التواصل والمراسلة"),
+    BROWSER("المتصفحات المثبتة")
+}
+
+data class ProtectedAppEntry(
+    val id: String,
+    val displayNameAr: String,
+    val category: ProtectedAppCategory,
+    val installedPackage: String?,
+    val installedLabel: String?,
+    val isEnabled: Boolean,
+    val supportsContinuousReels: Boolean,
+    val caveatNoteAr: String? = null
+) {
+    val isInstalled: Boolean get() = installedPackage != null
+}
+
+data class ProcessingStats(
+    val photosProtected: Int = 0,
+    val videosProtected: Int = 0,
+    val browserScansProtected: Int = 0,
+    val peopleBlurredTotal: Int = 0
+)
+
+data class DetectionMaskResult(
+    val maskBitmap: Bitmap?,
+    val faceBounds: List<RectF>,
+    val personCoveragePercent: Int,
+    val detectedFacesCount: Int,
+    val processingTimeMs: Long,
+    val faceRegions: List<DetectedFaceRegion> = emptyList()
+) {
+    val hasDetectedPeople: Boolean
+        get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || personCoveragePercent >= 2
+}
+
+sealed interface ImageStudioState {
+    data object Empty : ImageStudioState
+    data object Loading : ImageStudioState
+    data class Ready(
+        val sourceUriString: String,
+        val originalBitmap: Bitmap,
+        val blurredBitmap: Bitmap,
+        val detection: DetectionMaskResult,
+        val savedSuccessfully: Boolean = false
+    ) : ImageStudioState
+    data class Error(val messageAr: String) : ImageStudioState
+}
+
+sealed interface VideoStudioState {
+    data object Empty : VideoStudioState
+    data class Selected(
+        val sourceUriString: String,
+        val durationMs: Long,
+        val width: Int,
+        val height: Int
+    ) : VideoStudioState
+    data class Processing(
+        val sourceUriString: String,
+        val progress: Float,
+        val currentFrame: Int,
+        val totalFrames: Int,
+        val detectedPeopleFrames: Int
+    ) : VideoStudioState
+    data class Completed(
+        val sourceUriString: String,
+        val outputFilePath: String,
+        val durationMs: Long,
+        val detectedPeopleFrames: Int,
+        val totalFrames: Int,
+        val savedToGallery: Boolean = false
+    ) : VideoStudioState
+    data class Error(val messageAr: String, val sourceUriString: String? = null) : VideoStudioState
+}
+
+sealed interface ScreenShieldStatus {
+    data object Inactive : ScreenShieldStatus
+    data class Active(
+        val isPaused: Boolean,
+        val detectedRegions: Int,
+        val lastScanMs: Long
+    ) : ScreenShieldStatus
+    data class Error(val messageAr: String) : ScreenShieldStatus
+}
+
+@Keep
+@IgnoreExtraProperties
+data class UserAccountProfile(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val email: String? = null,
+    val displayName: String? = null,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+sealed interface AccountUiState {
+    data object Loading : AccountUiState
+    data class Ready(val profile: UserAccountProfile) : AccountUiState
+    data class Error(val messageAr: String) : AccountUiState
+}

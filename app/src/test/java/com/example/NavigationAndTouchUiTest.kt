@@ -1,0 +1,238 @@
+package com.example
+
+import android.app.Application
+import android.content.Context
+import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
+import androidx.compose.material3.windowsizeclass.WindowSizeClass
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.test.core.app.ApplicationProvider
+import com.example.ads.AdMobManager
+import com.example.data.AccountRepository
+import com.example.domain.model.UserAccountProfile
+import com.example.ui.GhaddAlBasarApp
+import com.example.ui.GhaddViewModel
+import com.example.ui.theme.GhaddAlBasarTheme
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+private class InMemoryAccountRepository(
+    initialProfile: UserAccountProfile = UserAccountProfile(
+        id = "test_uid",
+        userId = "test_uid",
+        email = "user@example.com",
+        displayName = "مستخدم تجريبي"
+    )
+) : AccountRepository {
+    private val state = MutableStateFlow<UserAccountProfile?>(initialProfile)
+
+    override fun observeAccount(userId: String): Flow<UserAccountProfile?> = state
+
+    override suspend fun ensureAccountInitialized(user: FirebaseUser) = Unit
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = [36])
+class NavigationAndTouchUiTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
+    private fun launchAuthenticatedApp(
+        onSignOut: () -> Unit = {}
+    ): GhaddViewModel {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = context as Application
+        val repo = InMemoryAccountRepository(
+            UserAccountProfile(
+                id = "test_uid",
+                userId = "test_uid",
+                email = "user@example.com",
+                displayName = "مستخدم غضّ البصر"
+            )
+        )
+        val viewModel = GhaddViewModel(
+            application = app,
+            currentUserId = "test_uid",
+            accountRepository = repo,
+            adMobManager = AdMobManager(app)
+        )
+        val windowSizeClass = WindowSizeClass.calculateFromSize(DpSize(412.dp, 892.dp))
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                GhaddAlBasarTheme(darkTheme = true) {
+                    GhaddAlBasarApp(
+                        viewModel = viewModel,
+                        windowSizeClass = windowSizeClass,
+                        onSignOut = onSignOut,
+                        showSplashInitially = false
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        return viewModel
+    }
+
+    @Test
+    fun bottomNavigationBar_switchesBetweenAllFourPages_andReturnsHome() {
+        launchAuthenticatedApp()
+        composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_shield").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protection_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_apps").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protected_apps_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("top_back_to_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+    }
+
+    @Test
+    fun horizontalSwipeGesture_navigatesForwardAndBackInRtl() {
+        launchAuthenticatedApp()
+        composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protection_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protected_apps_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeRight()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeLeft()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protected_apps_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeLeft()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protection_screen").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("main_horizontal_pager").performTouchInput {
+            swipeLeft()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+    }
+
+    @Test
+    fun homeActionButtons_andPersonAndBlurControls_respondToClicks() {
+        launchAuthenticatedApp()
+
+        composeRule.onNodeWithTag("hero_start_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protection_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("pick_photo_button").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("person_filter_women_only"))
+        composeRule.onNodeWithTag("person_filter_women_only").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("person_filter_men_only").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("person_filter_women_and_men").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("blur_target_eyes_only"))
+        composeRule.onNodeWithTag("blur_target_eyes_only").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("blur_target_full_face").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("nav_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").performScrollToNode(hasTestTag("home_action_video"))
+        composeRule.onNodeWithTag("home_action_video").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pick_video_button").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("nav_home").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home_screen").performScrollToNode(hasTestTag("home_action_apps"))
+        composeRule.onNodeWithTag("home_action_apps").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protected_apps_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("protected_apps_screen")
+            .performScrollToNode(hasTestTag("protected_app_card_tiktok"))
+        composeRule.onNodeWithText("TikTok").assertIsDisplayed()
+    }
+
+    @Test
+    fun adSettingsVisibleWithoutSubscriptionUi_andSignOutButtonTriggersCallback() {
+        var signedOut = false
+        launchAuthenticatedApp(onSignOut = { signedOut = true })
+
+        // Confirm no quota pill, paywall, or on-device APK install button exists
+        assertTrue(composeRule.onAllNodesWithTag("top_quota_pill").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("download_apk_button").fetchSemanticsNodes().isEmpty())
+
+        // Verify Ad Settings card & switch, no APK install card, and Sign-out button inside Settings
+        composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("ad_non_personalized_switch"))
+        composeRule.onNodeWithTag("ad_non_personalized_switch").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue(composeRule.onAllNodesWithTag("settings_download_apk_button").fetchSemanticsNodes().isEmpty())
+
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("sign_out_button"))
+        composeRule.onNodeWithTag("sign_out_button").performClick()
+        composeRule.waitForIdle()
+        assertTrue(signedOut)
+    }
+}

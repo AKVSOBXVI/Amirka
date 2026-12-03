@@ -1,0 +1,84 @@
+<resources>
+    <string name="app_name">غضّ البصر</string>
+    <string name="app_subtitle">حماية بصرية ذكية بخصوصية محلية كاملة</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_shield">الحماية</string>
+    <string name="nav_apps">التطبيقات</string>
+    <string name="nav_settings">الإعدادات</string>
+    <string name="nav_studio">المعالج</string>
+
+    <!-- Home -->
+    <string name="hero_badge">معالجة محلية 100% دون إنترنت</string>
+    <string name="hero_title">درع ذكي لخصوصيتك البصرية</string>
+    <string name="hero_desc">اكتشاف وتمويه الأشخاص في الصور والفيديوهات محلياً على جهازك بأعلى سرعة وأقل استهلاك للبطارية.</string>
+    <string name="quick_actions_title">ابدأ الحماية الآن</string>
+    <string name="action_blur_photo">تمويه صورة</string>
+    <string name="action_blur_photo_desc">اختر صورة من المعرض أو التقط بالكاميرا</string>
+    <string name="action_blur_video">تمويه فيديو</string>
+    <string name="action_blur_video_desc">عالج الفيديو واحفظه محلياً بصيغة MP4</string>
+    <string name="action_safe_browser">المتصفح المحمي</string>
+    <string name="action_safe_browser_desc">تصفح المواقع مجاناً بلا حدود مع مسح وتمويه فوري</string>
+    <string name="action_screen_shield">خيار الوسيط (درع الشاشة)</string>
+    <string name="action_screen_shield_desc">تمويه تلقائي فوق التطبيقات المدعومة مجاناً وبلا حدود</string>
+
+    <!-- Stats -->
+    <string name="stats_photos_label">صور محمية</string>
+    <string name="stats_videos_label">فيديوهات محمية</string>
+    <string name="stats_people_label">عناصر مموّهة</string>
+
+    <!-- Studio -->
+    <string name="studio_title">معالج الصور والفيديو</string>
+    <string name="tab_photo">الصور</string>
+    <string name="tab_video">الفيديو</string>
+    <string name="pick_photo_btn">اختيار صورة</string>
+    <string name="take_photo_btn">التقاط صورة</string>
+    <string name="pick_video_btn">اختيار فيديو</string>
+    <string name="save_result_btn">حفظ في المعرض</string>
+    <string name="share_result_btn">مشاركة</string>
+    <string name="process_video_btn">بدء تمويه الفيديو</string>
+    <string name="cancel_processing_btn">إلغاء المعالجة</string>
+    <string name="compare_hold_hint">اضغط مطولاً للمقارنة قبل التمويه</string>
+
+    <!-- Blur Styles & Targets -->
+    <string name="blur_style_title">نمط التمويه</string>
+    <string name="blur_style_gaussian">ضبابي ناعم</string>
+    <string name="blur_style_pixelate">فسيفساء</string>
+    <string name="blur_style_frosted">تعتيم متكامل</string>
+    <string name="blur_target_title">نطاق الاكتشاف</string>
+    <string name="blur_target_both">الأشخاص والوجوه</string>
+    <string name="blur_target_person">الأشخاص بالكامل</string>
+    <string name="blur_target_faces">الوجوه فقط</string>
+    <string name="blur_intensity_title">شدة التمويه</string>
+
+    <!-- Shield & Browser -->
+    <string name="shield_title">الحماية النشطة</string>
+    <string name="mode_protected_browser">المتصفح المحمي</string>
+    <string name="mode_screen_overlay">خيار الوسيط (Android)</string>
+
+    <!-- Foreground Service Notification -->
+    <string name="shield_notif_channel_name">درع غضّ البصر</string>
+    <string name="shield_notif_channel_desc">إشعار تشغيل درع التمويه المحلي فوق الشاشة</string>
+    <string name="shield_notif_title">درع غضّ البصر نشط</string>
+    <string name="shield_notif_text">يتم فحص الشاشة محلياً دون رفع أي بيانات</string>
+    <string name="shield_notif_stop">إيقاف الدرع</string>
+    <string name="shield_notif_pause">إيقاف مؤقت</string>
+    <string name="shield_notif_resume">استئناف</string>
+
+    <!-- Person Filter & Accuracy Disclaimer -->
+    <string name="person_filter_title">اختيار الأشخاص</string>
+    <string name="gender_accuracy_disclaimer">تنبيه دقة التصنيف: يعتمد التمييز بين النساء والرجال على نموذج رؤية حاسوبية محلي احتمالي، وقد تتأثر دقته بالإضاءة أو الزاوية أو الحجاب، ولا يُعد تحديداً قطعياً.</string>
+
+    <!-- Auth -->
+    <string name="sign_in_with_google">تسجيل الدخول بحساب Google</string>
+    <string name="sign_out">تسجيل الخروج</string>
+
+    <!-- Google AdMob Official Sample Test IDs (replace with your live AdMob IDs before Play Store release) -->
+    <string name="admob_app_id" translatable="false">ca-app-pub-3940256099942544~3347511713</string>
+    <string name="admob_interstitial_unit_id" translatable="false">ca-app-pub-3940256099942544/1033173712</string>
+
+    <!-- Ad Settings -->
+    <string name="ad_settings_title">إعدادات الإعلانات والخصوصية</string>
+    <string name="ad_settings_subtitle">جميع الميزات مجانية بلا حدود، وتُعرض الإعلانات فقط بعد إيقاف الحماية وعند توفرها.</string>
+</resources>
