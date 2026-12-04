@@ -245,7 +245,8 @@ object BlurRenderer {
 
         // Fallback/coasting motion-tracked ovals (soft feathered gradient, NEVER rectangles)
         if (trackedNormalizedRegions.isNotEmpty() &&
-            ((!includePersonMask || detection.maskBitmap == null) && regionsToRender.isEmpty())
+            regionsToRender.isEmpty() &&
+            (!includePersonMask || detection.maskBitmap == null || detection.personCoveragePercent < 2)
         ) {
             for (normRect in trackedNormalizedRegions) {
                 val pixelRect = RectF(

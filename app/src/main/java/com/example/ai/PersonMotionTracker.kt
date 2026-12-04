@@ -35,12 +35,12 @@ data class TrackedPersonRegion(
 
 /**
  * IoU + velocity-based tracker with Exponential Moving Average (EMA) anti-jitter filtering
- * and a configurable Hold / Grace Period (default 520ms) so momentary missed detections in
+ * and a configurable Hold / Grace Period (default 1000ms) so momentary missed detections in
  * fast-moving video never cause the blur overlay to vanish or flicker.
  */
 class PersonMotionTracker(
-    private val maxMissedFrames: Int = 7,
-    private val holdGracePeriodMs: Long = 900L
+    private val maxMissedFrames: Int = 10,
+    private val holdGracePeriodMs: Long = 1000L
 ) {
     private var nextTrackId = 1
     private val activeTracks = mutableListOf<TrackedPersonRegion>()

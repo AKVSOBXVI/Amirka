@@ -4,8 +4,12 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.Rect
 import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.BlurRenderer
@@ -21,6 +25,7 @@ import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
 import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.PersonFilter
+import com.example.service.ShieldOverlayRenderer
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,7 +87,7 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun motionTrackerContinuouslyFollowsFastMovingWomanAcrossScreenWithoutDropping() {
-        val tracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+        val tracker = PersonMotionTracker(maxMissedFrames = 10, holdGracePeriodMs = 1000L)
         val start = tracker.update(listOf(RectF(0.10f, 0.20f, 0.30f, 0.65f)), nowElapsedMs = 1000L)
         val trackId = start.first().trackId
 
@@ -102,6 +107,90 @@ class PersonTrackingAndBlurTest {
         assertEquals(1, step2.size)
         assertEquals(trackId, step2.first().trackId)
         assertEquals(0.56f, step2.first().bounds.left, 0.001f)
+    }
+
+    @Test
+    fun motionTrackerDefaultHoldsSingleFaceAcrossFullOneSecondDrop() {
+        val tracker = PersonMotionTracker()
+        val seen = tracker.update(listOf(RectF(0.35f, 0.25f, 0.65f, 0.65f)), nowElapsedMs = 5000L)
+        assertEquals(1, seen.size)
+        val id = seen.first().trackId
+
+        // Temporary drops up to 950ms must keep the single face continuously locked
+        val heldAt500ms = tracker.update(emptyList(), nowElapsedMs = 5500L)
+        assertEquals(1, heldAt500ms.size)
+        assertEquals(id, heldAt500ms.first().trackId)
+
+        val heldAt950ms = tracker.update(emptyList(), nowElapsedMs = 5950L)
+        assertEquals(1, heldAt950ms.size)
+        assertEquals(id, heldAt950ms.first().trackId)
+    }
+
+    @Test
+    fun shieldOverlayRendererProducesFeatheredOvalWithZeroSquareCorners() {
+        val w = 200
+        val h = 200
+        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val blurredBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(40, 120, 95))
+        }
+        val rect = RectF(40f, 40f, 160f, 160f)
+
+        ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = rect,
+            viewW = w.toFloat(),
+            viewH = h.toFloat(),
+            blurredBmp = blurredBmp,
+            baseColor = Color.rgb(18, 28, 30),
+            centerAlpha = 236,
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            },
+            fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG),
+            srcRect = Rect(),
+            gradMatrix = Matrix()
+        )
+
+        // Center of oval must be fully opaque blur
+        val centerAlpha = Color.alpha(output.getPixel(100, 100))
+        assertTrue("Center blur should be opaque, alpha=$centerAlpha", centerAlpha >= 245)
+
+        // All 4 corners inside rect MUST be 100% transparent (no square corner artifacts!)
+        assertEquals(0, Color.alpha(output.getPixel(41, 41)))
+        assertEquals(0, Color.alpha(output.getPixel(159, 41)))
+        assertEquals(0, Color.alpha(output.getPixel(41, 159)))
+        assertEquals(0, Color.alpha(output.getPixel(159, 159)))
+        // Outer rect mid-edges must also be transparent
+        assertEquals(0, Color.alpha(output.getPixel(40, 100)))
+        assertEquals(0, Color.alpha(output.getPixel(160, 100)))
+    }
+
+    @Test
+    fun frameSceneAnalyzerOutsideRegionsIgnoresBlurMaskAndDetectsExteriorCuts() {
+        val analyzer = FrameSceneAnalyzer(staticThreshold = 1.3f, sceneCutThreshold = 34.0f)
+        val base = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(120, 120, 120))
+        }
+        val maskRegions = listOf(RectF(0.30f, 0.30f, 0.70f, 0.70f))
+
+        // First call seeds outside signature
+        assertEquals(SceneChangeType.MOTION, analyzer.analyzeOutsideRegions(base, maskRegions))
+        // Identical frame stays STATIC
+        assertEquals(SceneChangeType.STATIC, analyzer.analyzeOutsideRegions(base, maskRegions))
+
+        // Change strictly INSIDE the masked region -> background outside remains STATIC
+        val insideOnlyChange = base.copy(Bitmap.Config.ARGB_8888, true)
+        Canvas(insideOnlyChange).drawRect(46f, 46f, 82f, 82f, Paint().apply { color = Color.BLACK })
+        assertEquals(SceneChangeType.STATIC, analyzer.analyzeOutsideRegions(insideOnlyChange, maskRegions))
+
+        // Sudden brightness cut outside the mask triggers SCENE_CUT immediately
+        val exteriorCut = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(245, 245, 245))
+        }
+        assertEquals(SceneChangeType.SCENE_CUT, analyzer.analyzeOutsideRegions(exteriorCut, maskRegions))
     }
 
     @Test

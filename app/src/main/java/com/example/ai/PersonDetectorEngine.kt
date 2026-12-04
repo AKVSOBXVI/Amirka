@@ -170,9 +170,9 @@ class PersonDetectorEngine(
         // while keeping returned face/eye/contour coordinates mapped back to the caller's bitmap size.
         val maxInferSide = when {
             !streamMode -> bitmap.width.coerceAtLeast(bitmap.height)
-            powerProfile == PowerProfile.BATTERY_SAVER -> 480
-            powerProfile == PowerProfile.BALANCED -> 640
-            else -> 800
+            powerProfile == PowerProfile.BATTERY_SAVER -> 540
+            powerProfile == PowerProfile.BALANCED -> 768
+            else -> 960
         }
 
         val srcMax = max(bitmap.width, bitmap.height)

@@ -525,9 +525,9 @@ class GhaddViewModel(
     val liveVideoOverlayBitmap: StateFlow<Bitmap?> = _liveVideoOverlayBitmap.asStateFlow()
 
     private var isLiveVideoScanning = false
-    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 10, holdGracePeriodMs = 1000L)
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
-    private val browserTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+    private val browserTracker = PersonMotionTracker(maxMissedFrames = 10, holdGracePeriodMs = 1000L)
     private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 42.0f)
 
     fun resetLiveVideoTracking() {
@@ -593,7 +593,12 @@ class GhaddViewModel(
                             padRatio = 0.16f
                         )
                         for (blob in blobs) {
-                            val headHeight = minOf(blob.height() * 0.42f, blob.width() * 1.15f)
+                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
+                            val headHeight = if (isCloseUpOrBust) {
+                                minOf(blob.height() * 0.78f, blob.width() * 1.25f)
+                            } else {
+                                minOf(blob.height() * 0.40f, blob.width() * 1.20f)
+                            }
                             normalized.add(
                                 RectF(
                                     blob.left,

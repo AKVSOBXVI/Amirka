@@ -69,6 +69,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -135,11 +136,25 @@ class ScreenShieldService : Service() {
     private var captureHandler: Handler? = null
     private var scanJob: Job? = null
 
+    private val probeImageRef = AtomicReference<Image?>(null)
+
     @Volatile
     private var frameSignal: CompletableDeferred<Unit>? = null
 
     @Volatile
+    private var probeSignal: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var probeCommitNs: Long = Long.MAX_VALUE
+
+    @Volatile
+    private var isProbeWaitingForPostHideFrame: Boolean = false
+
+    @Volatile
     private var hasActiveDetections: Boolean = false
+
+    @Volatile
+    private var activeNormalizedRegions: List<RectF> = emptyList()
 
     private var screenWidth = 1080
     private var screenHeight = 1920
@@ -184,8 +199,12 @@ class ScreenShieldService : Service() {
                     overlayView?.visibility = if (isPaused) View.GONE else View.VISIBLE
                 }
                 if (isPaused) {
+                    hasActiveDetections = false
+                    activeNormalizedRegions = emptyList()
+                    lastCleanProbeTimestampMs = 0L
                     motionTracker.reset()
                     sceneAnalyzer.reset()
+                    passiveOutsideAnalyzer.reset()
                 }
                 val current = _status.value
                 if (current is ScreenShieldStatus.Active) {
@@ -288,8 +307,30 @@ class ScreenShieldService : Service() {
         captureHandler = handler
 
         val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
-        reader.setOnImageAvailableListener({ _ ->
-            frameSignal?.complete(Unit)
+        reader.setOnImageAvailableListener({ r ->
+            if (isProbeWaitingForPostHideFrame) {
+                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                val commitNs = probeCommitNs
+                val sinceCommitMs = if (commitNs == Long.MAX_VALUE) {
+                    -1L
+                } else {
+                    (System.nanoTime() - commitNs) / 1_000_000L
+                }
+                if (commitNs == Long.MAX_VALUE || sinceCommitMs < 4L) {
+                    // Discard any in-flight pre-hide blurred frame so ML Kit never sees self-occlusion
+                    img.close()
+                    return@setOnImageAvailableListener
+                }
+                // Clean post-hide frame arrived: immediately re-enable blur drawing on Main thread
+                isProbeWaitingForPostHideFrame = false
+                mainHandler.postAtFrontOfQueue {
+                    if (!isPaused) overlayView?.setProbeHidden(false)
+                }
+                probeImageRef.getAndSet(img)?.close()
+                probeSignal?.complete(Unit)
+            } else {
+                frameSignal?.complete(Unit)
+            }
         }, handler)
         imageReader = reader
 
@@ -323,7 +364,11 @@ class ScreenShieldService : Service() {
                 }
                 val scanDurationMs = SystemClock.elapsedRealtime() - loopStartMs
                 val targetPeriodMs = if (hasActiveDetections) {
-                    settingsSnapshot.powerProfile.shieldIntervalMs
+                    when (settingsSnapshot.powerProfile) {
+                        PowerProfile.BATTERY_SAVER -> 90L
+                        PowerProfile.BALANCED -> 60L
+                        PowerProfile.HIGH_PRECISION -> 45L
+                    }
                 } else {
                     when (settingsSnapshot.powerProfile) {
                         PowerProfile.BATTERY_SAVER -> 75L
@@ -337,46 +382,71 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private val motionTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+    private val motionTracker = PersonMotionTracker(maxMissedFrames = 12, holdGracePeriodMs = 1000L)
     private val sceneAnalyzer = FrameSceneAnalyzer(
         staticThreshold = 1.6f,
         sceneCutThreshold = 42.0f
     )
-    private var lastFullScanTimestampMs = 0L
+    private val passiveOutsideAnalyzer = FrameSceneAnalyzer(
+        staticThreshold = 1.3f,
+        sceneCutThreshold = 34.0f
+    )
+    private var lastCleanProbeTimestampMs = 0L
 
     private suspend fun runSingleScreenScan() {
         val reader = imageReader ?: return
         val activeOverlay = overlayView
         val hadActiveOverlay = activeOverlay?.hasActiveContent() == true
+        val nowCheckMs = SystemClock.elapsedRealtime()
+        val activeSettings = currentSettings
+
+        if (hadActiveOverlay) {
+            val activeProbeMinIntervalMs = when (activeSettings.powerProfile) {
+                PowerProfile.BATTERY_SAVER -> 210L
+                PowerProfile.BALANCED -> 135L
+                PowerProfile.HIGH_PRECISION -> 95L
+            }
+            val staticReprobeMs = when (activeSettings.powerProfile) {
+                PowerProfile.BATTERY_SAVER -> 480L
+                PowerProfile.BALANCED -> 400L
+                PowerProfile.HIGH_PRECISION -> 320L
+            }
+            val sinceLastProbeMs = (nowCheckMs - lastCleanProbeTimestampMs).coerceAtLeast(0L)
+
+            // Grab passive frame WITHOUT hiding the overlay to see if background/video is static or cut
+            val passiveImage = runCatching { reader.acquireLatestImage() }.getOrNull()
+            val passiveChange = if (passiveImage != null) {
+                val passiveBmp = try {
+                    imageToBitmap(passiveImage)
+                } finally {
+                    passiveImage.close()
+                }
+                if (passiveBmp != null) {
+                    try {
+                        passiveOutsideAnalyzer.analyzeOutsideRegions(passiveBmp, activeNormalizedRegions)
+                    } finally {
+                        passiveBmp.recycle()
+                    }
+                } else {
+                    SceneChangeType.MOTION
+                }
+            } else {
+                // No new frame rendered since last cycle (e.g. paused video)
+                SceneChangeType.STATIC
+            }
+
+            val shouldSkipHideProbe = when (passiveChange) {
+                SceneChangeType.SCENE_CUT -> false
+                SceneChangeType.STATIC -> sinceLastProbeMs < staticReprobeMs
+                SceneChangeType.MOTION -> sinceLastProbeMs < activeProbeMinIntervalMs
+            }
+            if (shouldSkipHideProbe) {
+                return
+            }
+        }
 
         val image: Image? = if (hadActiveOverlay) {
-            try {
-                val hideCommitted = CompletableDeferred<Unit>()
-                mainHandler.postAtFrontOfQueue {
-                    val view = overlayView
-                    if (view != null) {
-                        view.setProbeHidden(true)
-                        Choreographer.getInstance().postFrameCallback {
-                            // Runs right after TraversalRunnable submits the INVISIBLE layer state
-                            mainHandler.post { hideCommitted.complete(Unit) }
-                        }
-                    } else {
-                        hideCommitted.complete(Unit)
-                    }
-                }
-                withTimeoutOrNull(36L) { hideCommitted.await() }
-                // Drain stale buffers that still had the overlay visible BEFORE waiting for a clean frame
-                runCatching { reader.acquireLatestImage()?.close() }
-                val signal = CompletableDeferred<Unit>()
-                frameSignal = signal
-                withTimeoutOrNull(45L) { signal.await() }
-                runCatching { reader.acquireLatestImage() }.getOrNull()
-            } finally {
-                frameSignal = null
-                mainHandler.postAtFrontOfQueue {
-                    if (!isPaused) overlayView?.setProbeHidden(false)
-                }
-            }
+            captureCleanPostHideFrame(reader)
         } else {
             val existing = runCatching { reader.acquireLatestImage() }.getOrNull()
             if (existing != null) {
@@ -384,7 +454,7 @@ class ScreenShieldService : Service() {
             } else {
                 val signal = CompletableDeferred<Unit>()
                 frameSignal = signal
-                withTimeoutOrNull(45L) { signal.await() }
+                withTimeoutOrNull(36L) { signal.await() }
                 frameSignal = null
                 runCatching { reader.acquireLatestImage() }.getOrNull()
             }
@@ -403,15 +473,8 @@ class ScreenShieldService : Service() {
         var blurredFrameForOverlay: Bitmap? = null
         var bodyOverlayBitmap: Bitmap? = null
         try {
-            val activeSettings = currentSettings
             val sceneChange = sceneAnalyzer.analyze(bitmap)
-            if (
-                sceneChange == SceneChangeType.STATIC &&
-                hadActiveOverlay &&
-                (nowMs - lastFullScanTimestampMs) < 45L
-            ) {
-                return
-            }
+            lastCleanProbeTimestampMs = nowMs
 
             val result = detector.detect(
                 bitmap = bitmap,
@@ -421,7 +484,6 @@ class ScreenShieldService : Service() {
                 personFilter = activeSettings.personFilter,
                 silhouetteFallbackWhenNoFaces = hadActiveOverlay
             )
-            lastFullScanTimestampMs = SystemClock.elapsedRealtime()
 
             val normalizedDetections = mutableListOf<RectF>()
             when (activeSettings.blurTarget) {
@@ -499,7 +561,12 @@ class ScreenShieldService : Service() {
                             padRatio = 0.16f
                         )
                         for (blob in blobs) {
-                            val headHeight = min(blob.height() * 0.42f, blob.width() * 1.15f)
+                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
+                            val headHeight = if (isCloseUpOrBust) {
+                                min(blob.height() * 0.78f, blob.width() * 1.25f)
+                            } else {
+                                min(blob.height() * 0.40f, blob.width() * 1.20f)
+                            }
                             normalizedDetections.add(
                                 RectF(
                                     blob.left,
@@ -584,6 +651,7 @@ class ScreenShieldService : Service() {
             result.maskBitmap?.recycle()
 
             hasActiveDetections = regions.isNotEmpty() || result.hasDetectedPeople
+            activeNormalizedRegions = predictedNorm
             val elapsed = SystemClock.elapsedRealtime() - nowMs
             val frameForUi = blurredFrameForOverlay
             val bodyForUi = bodyOverlayBitmap
@@ -619,6 +687,57 @@ class ScreenShieldService : Service() {
         }
     }
 
+    private suspend fun captureCleanPostHideFrame(reader: ImageReader): Image? {
+        // Drain stale queued buffers BEFORE hiding so we never delete our own post-hide frame
+        runCatching { reader.acquireLatestImage()?.close() }
+        probeImageRef.getAndSet(null)?.close()
+
+        val committed = CompletableDeferred<Unit>()
+        val signal = CompletableDeferred<Unit>()
+        probeCommitNs = Long.MAX_VALUE
+        probeSignal = signal
+        isProbeWaitingForPostHideFrame = true
+
+        var capturedImage: Image? = null
+        try {
+            mainHandler.postAtFrontOfQueue {
+                val view = overlayView
+                if (view != null) {
+                    view.setProbeHidden(true)
+                    Choreographer.getInstance().postFrameCallback {
+                        mainHandler.post {
+                            probeCommitNs = System.nanoTime()
+                            committed.complete(Unit)
+                        }
+                    }
+                } else {
+                    probeCommitNs = System.nanoTime()
+                    committed.complete(Unit)
+                }
+            }
+
+            withTimeoutOrNull(26L) { committed.await() }
+            if (probeCommitNs == Long.MAX_VALUE) {
+                probeCommitNs = System.nanoTime()
+            }
+
+            withTimeoutOrNull(34L) { signal.await() }
+            isProbeWaitingForPostHideFrame = false
+            capturedImage = probeImageRef.getAndSet(null)
+                ?: runCatching { reader.acquireLatestImage() }.getOrNull()
+            return capturedImage
+        } finally {
+            isProbeWaitingForPostHideFrame = false
+            probeSignal = null
+            if (capturedImage == null) {
+                probeImageRef.getAndSet(null)?.close()
+            }
+            mainHandler.postAtFrontOfQueue {
+                if (!isPaused) overlayView?.setProbeHidden(false)
+            }
+        }
+    }
+
     private fun imageToBitmap(image: Image): Bitmap? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
@@ -639,8 +758,17 @@ class ScreenShieldService : Service() {
     private fun stopShieldInternal() {
         scanJob?.cancel()
         scanJob = null
+        isProbeWaitingForPostHideFrame = false
+        probeSignal?.cancel()
+        probeSignal = null
+        probeImageRef.getAndSet(null)?.close()
         frameSignal?.cancel()
         frameSignal = null
+        hasActiveDetections = false
+        activeNormalizedRegions = emptyList()
+        motionTracker.reset()
+        sceneAnalyzer.reset()
+        passiveOutsideAnalyzer.reset()
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -746,6 +874,7 @@ class ScreenShieldService : Service() {
         private var centerAlpha: Int = 236
         private var lastAppliedRenderEffectKey: Int = -1
         private var isInterpolating: Boolean = false
+        private var isProbeHidden: Boolean = false
 
         private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -803,23 +932,45 @@ class ScreenShieldService : Service() {
         }
 
         fun setProbeHidden(hidden: Boolean) {
-            visibility = if (hidden) INVISIBLE else VISIBLE
+            if (isProbeHidden == hidden) return
+            isProbeHidden = hidden
+            invalidate()
+        }
+
+        private fun recycleSafelyAfterDraw(bitmap: Bitmap?) {
+            if (bitmap == null || bitmap.isRecycled) return
+            postDelayed({
+                runCatching {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            }, 120L)
         }
 
         fun clearOverlay() {
             isInterpolating = false
+            isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
             interpolatedRegions.clear()
-            blurredFrameBitmap?.recycle()
+            val oldBlurred = blurredFrameBitmap
             blurredFrameBitmap = null
-            bodyOverlayBitmap?.recycle()
+            val oldBody = bodyOverlayBitmap
             bodyOverlayBitmap = null
+            recycleSafelyAfterDraw(oldBlurred)
+            recycleSafelyAfterDraw(oldBody)
             invalidate()
         }
 
         fun release() {
-            clearOverlay()
+            isInterpolating = false
+            isProbeHidden = false
+            removeCallbacks(interpolationRunnable)
+            targetRegions = emptyList()
+            interpolatedRegions.clear()
+            blurredFrameBitmap?.let { if (!it.isRecycled) it.recycle() }
+            blurredFrameBitmap = null
+            bodyOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
+            bodyOverlayBitmap = null
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 setRenderEffect(null)
             }
@@ -837,14 +988,16 @@ class ScreenShieldService : Service() {
             currentTarget = target
             currentIntensity = intensity.coerceIn(0.25f, 1.0f)
 
-            // Replace bitmaps safely on main thread
+            // Defer recycling replaced bitmaps until RenderThread finishes any pending frame draw
             if (blurredFrame !== blurredFrameBitmap) {
-                blurredFrameBitmap?.recycle()
+                val old = blurredFrameBitmap
                 blurredFrameBitmap = blurredFrame
+                recycleSafelyAfterDraw(old)
             }
             if (bodyMaskOverlay !== bodyOverlayBitmap) {
-                bodyOverlayBitmap?.recycle()
+                val oldBody = bodyOverlayBitmap
                 bodyOverlayBitmap = bodyMaskOverlay
+                recycleSafelyAfterDraw(oldBody)
             }
 
             when (style) {
@@ -950,6 +1103,7 @@ class ScreenShieldService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            if (isProbeHidden) return
             val viewW = width.toFloat()
             val viewH = height.toFloat()
             if (viewW <= 0f || viewH <= 0f) return
@@ -962,73 +1116,104 @@ class ScreenShieldService : Service() {
             }
 
             val blurredBmp = blurredFrameBitmap
-            val canDrawBlurred = blurredBmp != null && !blurredBmp.isRecycled && blurredBmp.width > 0 && blurredBmp.height > 0
+            for (rect in interpolatedRegions) {
+                ShieldOverlayRenderer.drawBlurredRegion(
+                    canvas = canvas,
+                    rect = rect,
+                    viewW = viewW,
+                    viewH = viewH,
+                    blurredBmp = blurredBmp,
+                    baseColor = baseColor,
+                    centerAlpha = centerAlpha,
+                    bitmapPaint = bitmapPaint,
+                    maskDstInPaint = maskDstInPaint,
+                    fallbackPaint = fallbackPaint,
+                    srcRect = srcRect,
+                    gradMatrix = gradMatrix
+                )
+            }
+        }
+    }
+}
 
+internal object ShieldOverlayRenderer {
+    fun drawBlurredRegion(
+        canvas: Canvas,
+        rect: RectF,
+        viewW: Float,
+        viewH: Float,
+        blurredBmp: Bitmap?,
+        baseColor: Int,
+        centerAlpha: Int,
+        bitmapPaint: Paint,
+        maskDstInPaint: Paint,
+        fallbackPaint: Paint,
+        srcRect: Rect,
+        gradMatrix: Matrix
+    ) {
+        if (rect.width() <= 2f || rect.height() <= 2f) return
+        val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
+        val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
+
+        if (blurredBmp != null && !blurredBmp.isRecycled && blurredBmp.width > 0 && blurredBmp.height > 0) {
+            val scaleX = blurredBmp.width.toFloat() / viewW
+            val scaleY = blurredBmp.height.toFloat() / viewH
+            val srcLeft = (rect.left * scaleX).roundToInt().coerceIn(0, blurredBmp.width - 1)
+            val srcTop = (rect.top * scaleY).roundToInt().coerceIn(0, blurredBmp.height - 1)
+            val srcRight = (rect.right * scaleX).roundToInt().coerceIn(srcLeft + 1, blurredBmp.width)
+            val srcBottom = (rect.bottom * scaleY).roundToInt().coerceIn(srcTop + 1, blurredBmp.height)
+            srcRect.set(srcLeft, srcTop, srcRight, srcBottom)
+
+            val layerBounds = RectF(rect.left - 2f, rect.top - 2f, rect.right + 2f, rect.bottom + 2f)
+            val layerId = canvas.saveLayer(layerBounds, null)
+            canvas.drawBitmap(blurredBmp, srcRect, rect, bitmapPaint)
+
+            val featherMask = RadialGradient(
+                0f,
+                0f,
+                1f,
+                intArrayOf(
+                    Color.BLACK,
+                    Color.BLACK,
+                    Color.argb(215, 0, 0, 0),
+                    Color.argb(80, 0, 0, 0),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.50f, 0.74f, 0.90f, 0.98f),
+                Shader.TileMode.CLAMP
+            )
+            gradMatrix.reset()
+            gradMatrix.postScale(rx, ry)
+            gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+            featherMask.setLocalMatrix(gradMatrix)
+            maskDstInPaint.shader = featherMask
+            // Mask across the FULL layerBounds rectangle so all 4 corners outside the oval
+            // become completely TRANSPARENT instead of leaving opaque square corner artifacts.
+            canvas.drawRect(layerBounds, maskDstInPaint)
+            canvas.restoreToCount(layerId)
+        } else {
             val r = Color.red(baseColor)
             val g = Color.green(baseColor)
             val b = Color.blue(baseColor)
-
-            for (rect in interpolatedRegions) {
-                if (rect.width() <= 2f || rect.height() <= 2f) continue
-
-                if (canDrawBlurred && blurredBmp != null) {
-                    val scaleX = blurredBmp.width.toFloat() / viewW
-                    val scaleY = blurredBmp.height.toFloat() / viewH
-                    val srcLeft = (rect.left * scaleX).roundToInt().coerceIn(0, blurredBmp.width - 1)
-                    val srcTop = (rect.top * scaleY).roundToInt().coerceIn(0, blurredBmp.height - 1)
-                    val srcRight = (rect.right * scaleX).roundToInt().coerceIn(srcLeft + 1, blurredBmp.width)
-                    val srcBottom = (rect.bottom * scaleY).roundToInt().coerceIn(srcTop + 1, blurredBmp.height)
-                    srcRect.set(srcLeft, srcTop, srcRight, srcBottom)
-
-                    val layerId = canvas.saveLayer(rect, null)
-                    canvas.drawBitmap(blurredBmp, srcRect, rect, bitmapPaint)
-
-                    val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
-                    val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
-                    val featherMask = RadialGradient(
-                        0f,
-                        0f,
-                        1f,
-                        intArrayOf(
-                            Color.BLACK,
-                            Color.BLACK,
-                            Color.argb(200, 0, 0, 0),
-                            Color.TRANSPARENT
-                        ),
-                        floatArrayOf(0f, 0.62f, 0.85f, 1f),
-                        Shader.TileMode.CLAMP
-                    )
-                    gradMatrix.reset()
-                    gradMatrix.postScale(rx, ry)
-                    gradMatrix.postTranslate(rect.centerX(), rect.centerY())
-                    featherMask.setLocalMatrix(gradMatrix)
-                    maskDstInPaint.shader = featherMask
-                    canvas.drawOval(rect, maskDstInPaint)
-                    canvas.restoreToCount(layerId)
-                } else {
-                    val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
-                    val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
-                    val grad = RadialGradient(
-                        0f,
-                        0f,
-                        1f,
-                        intArrayOf(
-                            Color.argb(centerAlpha, r, g, b),
-                            Color.argb((centerAlpha * 0.92f).toInt(), r, g, b),
-                            Color.argb((centerAlpha * 0.45f).toInt(), r, g, b),
-                            Color.TRANSPARENT
-                        ),
-                        floatArrayOf(0f, 0.58f, 0.84f, 1f),
-                        Shader.TileMode.CLAMP
-                    )
-                    gradMatrix.reset()
-                    gradMatrix.postScale(rx, ry)
-                    gradMatrix.postTranslate(rect.centerX(), rect.centerY())
-                    grad.setLocalMatrix(gradMatrix)
-                    fallbackPaint.shader = grad
-                    canvas.drawOval(rect, fallbackPaint)
-                }
-            }
+            val grad = RadialGradient(
+                0f,
+                0f,
+                1f,
+                intArrayOf(
+                    Color.argb(centerAlpha, r, g, b),
+                    Color.argb((centerAlpha * 0.92f).toInt(), r, g, b),
+                    Color.argb((centerAlpha * 0.45f).toInt(), r, g, b),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.54f, 0.80f, 0.98f),
+                Shader.TileMode.CLAMP
+            )
+            gradMatrix.reset()
+            gradMatrix.postScale(rx, ry)
+            gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+            grad.setLocalMatrix(gradMatrix)
+            fallbackPaint.shader = grad
+            canvas.drawOval(rect, fallbackPaint)
         }
     }
 }
