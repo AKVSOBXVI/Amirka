@@ -80,8 +80,8 @@ object VideoProcessor {
         if (outFile.exists()) outFile.delete()
 
         val retriever = MediaMetadataRetriever()
-        val motionTracker = PersonMotionTracker(maxMissedFrames = 2)
-        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.8f, sceneCutThreshold = 24.0f)
+        val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.8f, sceneCutThreshold = 25.0f)
         var lastDetection: com.example.domain.model.DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
         var encoder: MediaCodec? = null
@@ -204,21 +204,34 @@ object VideoProcessor {
                             settings.blurTarget != com.example.domain.model.BlurTarget.FULL_FACE
                         ) {
                             normalizedDetections.addAll(
-                                PersonMotionTracker.extractNormalizedPersonBlobs(detection.maskBitmap)
-                            )
-                        }
-                        for (face in detection.faceBounds) {
-                            normalizedDetections.add(
-                                RectF(
-                                    (face.left / encWidth).coerceIn(0f, 1f),
-                                    (face.top / encHeight).coerceIn(0f, 1f),
-                                    (face.right / encWidth).coerceIn(0f, 1f),
-                                    (face.bottom / encHeight).coerceIn(0f, 1f)
+                                PersonMotionTracker.extractNormalizedPersonBlobs(
+                                    maskBitmap = detection.maskBitmap,
+                                    padRatio = 0.20f
                                 )
                             )
                         }
-                        val trackedRegions = motionTracker.update(normalizedDetections)
-                        predictedRects = trackedRegions.map { it.predictedBounds() }
+                        if (settings.blurTarget != com.example.domain.model.BlurTarget.FULL_PERSON ||
+                            detection.maskBitmap == null
+                        ) {
+                            for (face in detection.faceBounds) {
+                                val padW = face.width() * 0.22f
+                                val padTop = face.height() * 0.34f
+                                val padBottom = face.height() * 0.20f
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((face.left - padW) / encWidth).coerceIn(0f, 1f),
+                                        ((face.top - padTop) / encHeight).coerceIn(0f, 1f),
+                                        ((face.right + padW) / encWidth).coerceIn(0f, 1f),
+                                        ((face.bottom + padBottom) / encHeight).coerceIn(0f, 1f)
+                                    )
+                                )
+                            }
+                        }
+                        val trackedRegions = motionTracker.update(
+                            detectedNormalizedBounds = normalizedDetections,
+                            nowElapsedMs = frameIdx * frameStepMs
+                        )
+                        predictedRects = trackedRegions.map { it.predictedBounds(leadScale = 0.65f, padRatio = 0.14f) }
                         lastDetection = detection
                         lastPredictedRects = predictedRects
                     }

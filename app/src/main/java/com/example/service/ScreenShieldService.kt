@@ -10,12 +10,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
-import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.Image
@@ -37,12 +43,17 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.IntentCompat
 import com.example.MainActivity
 import com.example.R
+import com.example.ai.BlurRenderer
+import com.example.ai.FrameSceneAnalyzer
 import com.example.ai.PersonDetectorEngine
+import com.example.ai.PersonMotionTracker
+import com.example.ai.SceneChangeType
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.ScreenShieldStatus
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -54,6 +65,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -117,11 +131,14 @@ class ScreenShieldService : Service() {
     private var captureHandler: Handler? = null
     private var scanJob: Job? = null
 
+    @Volatile
+    private var frameSignal: CompletableDeferred<Unit>? = null
+
     private var screenWidth = 1080
     private var screenHeight = 1920
     private var screenDensity = DisplayMetrics.DENSITY_DEFAULT
-    private var captureWidth = 360
-    private var captureHeight = 640
+    private var captureWidth = 480
+    private var captureHeight = 853
     private var isPaused = false
 
     private val projectionCallback = object : MediaProjection.Callback() {
@@ -154,8 +171,14 @@ class ScreenShieldService : Service() {
             ACTION_TOGGLE_PAUSE -> {
                 isPaused = !isPaused
                 mainHandler.post {
-                    overlayView?.updateRegions(emptyList(), currentSettings.blurStyle)
+                    if (isPaused) {
+                        overlayView?.clearOverlay()
+                    }
                     overlayView?.visibility = if (isPaused) View.GONE else View.VISIBLE
+                }
+                if (isPaused) {
+                    motionTracker.reset()
+                    sceneAnalyzer.reset()
                 }
                 val current = _status.value
                 if (current is ScreenShieldStatus.Active) {
@@ -206,9 +229,9 @@ class ScreenShieldService : Service() {
         screenHeight = metrics.heightPixels.coerceAtLeast(640)
         screenDensity = metrics.densityDpi
 
-        val scale = 360f / max(1, minOf(screenWidth, screenHeight))
-        captureWidth = max(180, (screenWidth * scale).roundToInt())
-        captureHeight = max(320, (screenHeight * scale).roundToInt())
+        val scale = 480f / max(1, minOf(screenWidth, screenHeight))
+        captureWidth = max(240, (screenWidth * scale).roundToInt())
+        captureHeight = max(420, (screenHeight * scale).roundToInt())
     }
 
     private fun attachOverlayWindow() {
@@ -254,9 +277,13 @@ class ScreenShieldService : Service() {
 
         val thread = HandlerThread("GhaddCaptureThread").apply { start() }
         captureThread = thread
-        captureHandler = Handler(thread.looper)
+        val handler = Handler(thread.looper)
+        captureHandler = handler
 
-        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ _ ->
+            frameSignal?.complete(Unit)
+        }, handler)
         imageReader = reader
 
         virtualDisplay = projection.createVirtualDisplay(
@@ -267,7 +294,7 @@ class ScreenShieldService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
-            captureHandler
+            handler
         )
 
         _status.value = ScreenShieldStatus.Active(isPaused = false, detectedRegions = 0, lastScanMs = 0L)
@@ -287,22 +314,47 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private val motionTracker = com.example.ai.PersonMotionTracker(maxMissedFrames = 1)
-    private val sceneAnalyzer = com.example.ai.FrameSceneAnalyzer(
-        staticThreshold = 3.5f,
-        sceneCutThreshold = 25.0f
+    private val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+    private val sceneAnalyzer = FrameSceneAnalyzer(
+        staticThreshold = 1.8f,
+        sceneCutThreshold = 26.0f
     )
     private var lastFullScanTimestampMs = 0L
 
     private suspend fun runSingleScreenScan() {
         val reader = imageReader ?: return
-        // Briefly hide overlay for 18ms so MediaProjection sees clean underlying screen content
-        mainHandler.post { overlayView?.visibility = View.INVISIBLE }
-        delay(20L)
+        val activeOverlay = overlayView
+        val hadActiveOverlay = activeOverlay?.hasActiveContent() == true
 
-        val image: Image? = runCatching { reader.acquireLatestImage() }.getOrNull()
-        mainHandler.post { if (!isPaused) overlayView?.visibility = View.VISIBLE }
+        val image: Image? = if (hadActiveOverlay) {
+            try {
+                val signal = CompletableDeferred<Unit>()
+                // Drain any pre-existing buffered frame that contains the active overlay
+                runCatching { reader.acquireLatestImage()?.close() }
+                frameSignal = signal
+                mainHandler.post { overlayView?.setProbeHidden(true) }
+                withTimeoutOrNull(45L) { signal.await() }
+                runCatching { reader.acquireLatestImage() }.getOrNull()
+            } finally {
+                frameSignal = null
+                mainHandler.post {
+                    if (!isPaused) overlayView?.setProbeHidden(false)
+                }
+            }
+        } else {
+            val existing = runCatching { reader.acquireLatestImage() }.getOrNull()
+            if (existing != null) {
+                existing
+            } else {
+                val signal = CompletableDeferred<Unit>()
+                frameSignal = signal
+                withTimeoutOrNull(45L) { signal.await() }
+                frameSignal = null
+                runCatching { reader.acquireLatestImage() }.getOrNull()
+            }
+        }
 
+        // Never drop held regions/overlay when SurfaceFlinger has not emitted a fresh frame yet
         if (image == null) return
 
         val nowMs = SystemClock.elapsedRealtime()
@@ -312,108 +364,136 @@ class ScreenShieldService : Service() {
             image.close()
         } ?: return
 
+        var blurredFrameForOverlay: Bitmap? = null
+        var bodyOverlayBitmap: Bitmap? = null
         try {
+            val activeSettings = currentSettings
             val sceneChange = sceneAnalyzer.analyze(bitmap)
-            if (sceneChange == com.example.ai.SceneChangeType.SCENE_CUT) {
-                // User swiped to a new TikTok / Reel / Short: clear stale blur immediately
-                motionTracker.reset()
-                mainHandler.post {
-                    overlayView?.updateRegions(emptyList(), currentSettings.blurStyle)
-                }
-            } else if (
-                sceneChange == com.example.ai.SceneChangeType.STATIC &&
-                (nowMs - lastFullScanTimestampMs) < 1200L
+            if (
+                sceneChange == SceneChangeType.STATIC &&
+                hadActiveOverlay &&
+                (nowMs - lastFullScanTimestampMs) < 900L
             ) {
-                // Frame hasn't changed meaningfully; skip redundant ML Kit inference to save battery
+                // Underlying scene has not changed meaningfully; keep existing held blur undisturbed
                 return
             }
 
             val result = detector.detect(
                 bitmap = bitmap,
-                target = currentSettings.blurTarget,
-                powerProfile = currentSettings.powerProfile,
+                target = activeSettings.blurTarget,
+                powerProfile = activeSettings.powerProfile,
                 streamMode = true,
-                personFilter = currentSettings.personFilter
+                personFilter = activeSettings.personFilter
             )
             lastFullScanTimestampMs = SystemClock.elapsedRealtime()
 
+            // Reset stale velocities only AFTER the new scene's detection completes so blur never flashes blank
+            if (sceneChange == SceneChangeType.SCENE_CUT) {
+                motionTracker.reset()
+            }
+
             val normalizedDetections = mutableListOf<RectF>()
-            val isEyesOnly = currentSettings.blurTarget == BlurTarget.EYES_ONLY
-            if (isEyesOnly) {
-                for (region in result.faceRegions) {
-                    val left = region.leftEyeCenter
-                    val right = region.rightEyeCenter
-                    if (left != null && right != null) {
-                        val dist = kotlin.math.hypot((right.x - left.x).toDouble(), (right.y - left.y).toDouble()).toFloat()
-                            .coerceAtLeast(region.bounds.width() * 0.28f)
-                        val rx = max(dist * 0.42f, region.eyeWidth * 1.15f)
-                        val ry = max(dist * 0.26f, region.eyeHeight * 1.35f)
-                        normalizedDetections.add(
-                            RectF(
-                                ((left.x - rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((left.y - ry) / bitmap.height).coerceIn(0f, 1f),
-                                ((left.x + rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((left.y + ry) / bitmap.height).coerceIn(0f, 1f)
+            when (activeSettings.blurTarget) {
+                BlurTarget.EYES_ONLY -> {
+                    for (region in result.faceRegions) {
+                        val left = region.leftEyeCenter
+                        val right = region.rightEyeCenter
+                        if (left != null && right != null) {
+                            val dist = hypot((right.x - left.x).toDouble(), (right.y - left.y).toDouble()).toFloat()
+                                .coerceAtLeast(region.bounds.width() * 0.28f)
+                            val rx = max(dist * 0.48f, region.eyeWidth * 1.25f)
+                            val ry = max(dist * 0.30f, region.eyeHeight * 1.45f)
+                            normalizedDetections.add(
+                                RectF(
+                                    ((left.x - rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((left.y - ry) / bitmap.height).coerceIn(0f, 1f),
+                                    ((left.x + rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((left.y + ry) / bitmap.height).coerceIn(0f, 1f)
+                                )
                             )
-                        )
-                        normalizedDetections.add(
-                            RectF(
-                                ((right.x - rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((right.y - ry) / bitmap.height).coerceIn(0f, 1f),
-                                ((right.x + rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((right.y + ry) / bitmap.height).coerceIn(0f, 1f)
+                            normalizedDetections.add(
+                                RectF(
+                                    ((right.x - rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((right.y - ry) / bitmap.height).coerceIn(0f, 1f),
+                                    ((right.x + rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((right.y + ry) / bitmap.height).coerceIn(0f, 1f)
+                                )
                             )
-                        )
-                    } else {
-                        val b = region.bounds
-                        val eyeY = b.top + b.height() * 0.39f
-                        val rx = b.width() * 0.23f
-                        val ry = b.height() * 0.16f
-                        val leftX = b.left + b.width() * 0.33f
-                        val rightX = b.left + b.width() * 0.67f
-                        normalizedDetections.add(
-                            RectF(
-                                ((leftX - rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
-                                ((leftX + rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                        } else {
+                            val b = region.bounds
+                            val eyeY = b.top + b.height() * 0.39f
+                            val rx = b.width() * 0.25f
+                            val ry = b.height() * 0.18f
+                            val leftX = b.left + b.width() * 0.33f
+                            val rightX = b.left + b.width() * 0.67f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((leftX - rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
+                                    ((leftX + rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                                )
                             )
-                        )
+                            normalizedDetections.add(
+                                RectF(
+                                    ((rightX - rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
+                                    ((rightX + rx) / bitmap.width).coerceIn(0f, 1f),
+                                    ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                                )
+                            )
+                        }
+                    }
+                }
+
+                BlurTarget.FULL_FACE -> {
+                    for (face in result.faceBounds) {
+                        val padW = face.width() * 0.22f
+                        val padTop = face.height() * 0.34f
+                        val padBottom = face.height() * 0.20f
                         normalizedDetections.add(
                             RectF(
-                                ((rightX - rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
-                                ((rightX + rx) / bitmap.width).coerceIn(0f, 1f),
-                                ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                                ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
+                                ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
+                                ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
+                                ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
                             )
                         )
                     }
                 }
-            } else {
-                for (face in result.faceBounds) {
-                    val padW = face.width() * 0.22f
-                    val padH = face.height() * 0.26f
-                    normalizedDetections.add(
-                        RectF(
-                            ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
-                            ((face.top - padH) / bitmap.height).coerceIn(0f, 1f),
-                            ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
-                            ((face.bottom + padH) / bitmap.height).coerceIn(0f, 1f)
-                        )
-                    )
-                }
 
-                if (currentSettings.blurTarget != BlurTarget.FULL_FACE && result.maskBitmap != null) {
-                    normalizedDetections.addAll(
-                        com.example.ai.PersonMotionTracker.extractNormalizedPersonBlobs(result.maskBitmap)
-                    )
+                BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> {
+                    if (result.maskBitmap != null) {
+                        normalizedDetections.addAll(
+                            PersonMotionTracker.extractNormalizedPersonBlobs(
+                                maskBitmap = result.maskBitmap,
+                                padRatio = 0.20f
+                            )
+                        )
+                    }
+                    if (activeSettings.blurTarget == BlurTarget.PERSONS_AND_FACES || result.maskBitmap == null) {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
+                                    ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
+                                )
+                            )
+                        }
+                    }
                 }
             }
-            result.maskBitmap?.recycle()
 
-            val tracked = motionTracker.update(normalizedDetections)
-            val regions = tracked.map { track ->
-                val pred = track.predictedBounds(leadScale = 0.65f, padRatio = 0.04f)
+            val tracked = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
+            val predictedNorm = tracked.map { track ->
+                track.predictedBounds(leadScale = 0.65f, padRatio = 0.16f)
+            }
+            val regions = predictedNorm.map { pred ->
                 RectF(
                     pred.left * screenWidth,
                     pred.top * screenHeight,
@@ -422,10 +502,53 @@ class ScreenShieldService : Service() {
                 )
             }
 
+            val shouldRenderBlurLayer = regions.isNotEmpty() || result.hasDetectedPeople
+            if (shouldRenderBlurLayer) {
+                val styledLayer = BlurRenderer.createStyledBackgroundLayer(
+                    source = bitmap,
+                    style = activeSettings.blurStyle,
+                    intensity = activeSettings.blurIntensity
+                )
+                blurredFrameForOverlay = styledLayer
+
+                if (activeSettings.blurTarget == BlurTarget.FULL_PERSON ||
+                    activeSettings.blurTarget == BlurTarget.PERSONS_AND_FACES
+                ) {
+                    bodyOverlayBitmap = BlurRenderer.renderSelectiveOverlayOnly(
+                        source = bitmap,
+                        detection = result,
+                        style = activeSettings.blurStyle,
+                        target = activeSettings.blurTarget,
+                        intensity = activeSettings.blurIntensity,
+                        trackedNormalizedRegions = predictedNorm,
+                        precomputedStyledLayer = styledLayer
+                    )
+                }
+            }
+
+            result.maskBitmap?.recycle()
+
             val elapsed = SystemClock.elapsedRealtime() - nowMs
+            val frameForUi = blurredFrameForOverlay
+            val bodyForUi = bodyOverlayBitmap
+            // Ownership transfers to ShieldOverlayView on the main thread
+            blurredFrameForOverlay = null
+            bodyOverlayBitmap = null
+
             mainHandler.post {
-                if (!isPaused) {
-                    overlayView?.updateRegions(regions, currentSettings.blurStyle)
+                val view = overlayView
+                if (!isPaused && view != null) {
+                    view.updateOverlayFrame(
+                        newRegions = regions,
+                        style = activeSettings.blurStyle,
+                        target = activeSettings.blurTarget,
+                        intensity = activeSettings.blurIntensity,
+                        blurredFrame = frameForUi,
+                        bodyMaskOverlay = bodyForUi
+                    )
+                } else {
+                    frameForUi?.recycle()
+                    bodyForUi?.recycle()
                 }
             }
             _status.value = ScreenShieldStatus.Active(
@@ -434,6 +557,8 @@ class ScreenShieldService : Service() {
                 lastScanMs = elapsed
             )
         } finally {
+            blurredFrameForOverlay?.recycle()
+            bodyOverlayBitmap?.recycle()
             bitmap.recycle()
         }
     }
@@ -455,37 +580,11 @@ class ScreenShieldService : Service() {
         return cropped
     }
 
-    private fun extractMaskBoundingBox(mask: Bitmap): RectF? {
-        val w = mask.width
-        val h = mask.height
-        val pixels = IntArray(w * h)
-        mask.getPixels(pixels, 0, w, 0, 0, w, h)
-        var minX = w
-        var minY = h
-        var maxX = -1
-        var maxY = -1
-        for (y in 0 until h step 2) {
-            val rowOffset = y * w
-            for (x in 0 until w step 2) {
-                val alpha = (pixels[rowOffset + x] ushr 24) and 0xFF
-                if (alpha > 85) {
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
-                }
-            }
-        }
-        return if (maxX > minX && maxY > minY) {
-            RectF(minX.toFloat(), minY.toFloat(), maxX.toFloat(), maxY.toFloat())
-        } else {
-            null
-        }
-    }
-
     private fun stopShieldInternal() {
         scanJob?.cancel()
         scanJob = null
+        frameSignal?.cancel()
+        frameSignal = null
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
         runCatching { imageReader?.close() }
@@ -501,6 +600,7 @@ class ScreenShieldService : Service() {
 
         mainHandler.post {
             overlayView?.let { view ->
+                view.release()
                 runCatching { windowManager?.removeView(view) }
             }
             overlayView = null
@@ -578,68 +678,281 @@ class ScreenShieldService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private class ShieldOverlayView(context: Context) : View(context) {
-        private var regions: List<RectF> = emptyList()
-        private var baseColor: Int = Color.rgb(12, 46, 41)
-        private var centerAlpha: Int = 242
+        private var targetRegions: List<RectF> = emptyList()
+        private var interpolatedRegions: MutableList<RectF> = mutableListOf()
+        private var blurredFrameBitmap: Bitmap? = null
+        private var bodyOverlayBitmap: Bitmap? = null
+        private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
+        private var currentTarget: BlurTarget = BlurTarget.FULL_FACE
+        private var currentIntensity: Float = AppSettings().blurIntensity
 
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private var baseColor: Int = Color.rgb(18, 28, 30)
+        private var centerAlpha: Int = 236
+        private var lastAppliedRenderEffectKey: Int = -1
+        private var isInterpolating: Boolean = false
+
+        private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
-            maskFilter = BlurMaskFilter(26f, BlurMaskFilter.Blur.NORMAL)
+        }
+        private val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        private val srcRect = Rect()
+        private val gradMatrix = Matrix()
+
+        private val interpolationRunnable = object : Runnable {
+            override fun run() {
+                if (!isInterpolating) return
+                val targets = targetRegions
+                if (targets.isEmpty() || interpolatedRegions.size != targets.size) {
+                    isInterpolating = false
+                    invalidate()
+                    return
+                }
+
+                var needsAnotherFrame = false
+                val lerpFactor = 0.38f
+                for (i in targets.indices) {
+                    val current = interpolatedRegions[i]
+                    val target = targets[i]
+                    val dl = target.left - current.left
+                    val dt = target.top - current.top
+                    val dr = target.right - current.right
+                    val db = target.bottom - current.bottom
+                    val maxDelta = max(max(abs(dl), abs(dt)), max(abs(dr), abs(db)))
+                    if (maxDelta > 0.75f) {
+                        current.set(
+                            current.left + dl * lerpFactor,
+                            current.top + dt * lerpFactor,
+                            current.right + dr * lerpFactor,
+                            current.bottom + db * lerpFactor
+                        )
+                        needsAnotherFrame = true
+                    } else {
+                        current.set(target)
+                    }
+                }
+                invalidate()
+                if (needsAnotherFrame) {
+                    postOnAnimation(this)
+                } else {
+                    isInterpolating = false
+                }
+            }
         }
 
-        init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
+        fun hasActiveContent(): Boolean {
+            return targetRegions.isNotEmpty() || interpolatedRegions.isNotEmpty() || bodyOverlayBitmap != null
         }
 
-        fun updateRegions(newRegions: List<RectF>, style: BlurStyle) {
-            regions = newRegions
+        fun setProbeHidden(hidden: Boolean) {
+            visibility = if (hidden) INVISIBLE else VISIBLE
+        }
+
+        fun clearOverlay() {
+            isInterpolating = false
+            removeCallbacks(interpolationRunnable)
+            targetRegions = emptyList()
+            interpolatedRegions.clear()
+            blurredFrameBitmap?.recycle()
+            blurredFrameBitmap = null
+            bodyOverlayBitmap?.recycle()
+            bodyOverlayBitmap = null
+            invalidate()
+        }
+
+        fun release() {
+            clearOverlay()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                setRenderEffect(null)
+            }
+        }
+
+        fun updateOverlayFrame(
+            newRegions: List<RectF>,
+            style: BlurStyle,
+            target: BlurTarget,
+            intensity: Float,
+            blurredFrame: Bitmap?,
+            bodyMaskOverlay: Bitmap?
+        ) {
+            currentStyle = style
+            currentTarget = target
+            currentIntensity = intensity.coerceIn(0.25f, 1.0f)
+
+            // Replace bitmaps safely on main thread
+            if (blurredFrame !== blurredFrameBitmap) {
+                blurredFrameBitmap?.recycle()
+                blurredFrameBitmap = blurredFrame
+            }
+            if (bodyMaskOverlay !== bodyOverlayBitmap) {
+                bodyOverlayBitmap?.recycle()
+                bodyOverlayBitmap = bodyMaskOverlay
+            }
+
             when (style) {
                 BlurStyle.GAUSSIAN -> {
-                    baseColor = Color.rgb(20, 44, 41)
-                    centerAlpha = 232
+                    baseColor = Color.rgb(18, 28, 30)
+                    centerAlpha = (195 + (currentIntensity * 55f)).roundToInt().coerceIn(195, 252)
                 }
                 BlurStyle.PIXELATE -> {
-                    baseColor = Color.rgb(16, 34, 32)
-                    centerAlpha = 240
+                    baseColor = Color.rgb(16, 30, 28)
+                    centerAlpha = (210 + (currentIntensity * 42f)).roundToInt().coerceIn(210, 252)
                 }
                 BlurStyle.FROSTED_SOLID -> {
                     baseColor = Color.rgb(10, 40, 36)
-                    centerAlpha = 248
+                    centerAlpha = (225 + (currentIntensity * 30f)).roundToInt().coerceIn(225, 255)
                 }
             }
+
+            applyHardwareRenderEffectIfSupported()
+            updateTargetsWithInterpolation(newRegions)
             invalidate()
+        }
+
+        private fun applyHardwareRenderEffectIfSupported() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+            val norm = ((currentIntensity - 0.25f) / 0.75f).coerceIn(0f, 1f)
+            val edgeBlurPx = when (currentTarget) {
+                BlurTarget.EYES_ONLY -> 5f + norm * 6f
+                else -> 10f + norm * 14f
+            }
+            val key = (edgeBlurPx.roundToInt() * 31) + currentTarget.ordinal
+            if (key == lastAppliedRenderEffectKey) return
+            lastAppliedRenderEffectKey = key
+            setRenderEffect(
+                RenderEffect.createBlurEffect(
+                    edgeBlurPx,
+                    edgeBlurPx,
+                    Shader.TileMode.DECAL
+                )
+            )
+        }
+
+        private fun updateTargetsWithInterpolation(newRegions: List<RectF>) {
+            val nextTargets = newRegions.map { RectF(it) }
+            if (nextTargets.isEmpty()) {
+                targetRegions = emptyList()
+                interpolatedRegions.clear()
+                isInterpolating = false
+                removeCallbacks(interpolationRunnable)
+                return
+            }
+
+            val previous = interpolatedRegions.toMutableList()
+            val matchedStarts = mutableListOf<RectF>()
+            val maxMatchDist = max(width, height).coerceAtLeast(1080) * 0.45f
+
+            for (target in nextTargets) {
+                var bestIdx = -1
+                var bestDist = maxMatchDist
+                for (i in previous.indices) {
+                    val candidate = previous[i]
+                    val dist = hypot(
+                        (candidate.centerX() - target.centerX()).toDouble(),
+                        (candidate.centerY() - target.centerY()).toDouble()
+                    ).toFloat()
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        bestIdx = i
+                    }
+                }
+                if (bestIdx >= 0) {
+                    matchedStarts.add(RectF(previous.removeAt(bestIdx)))
+                } else {
+                    matchedStarts.add(RectF(target))
+                }
+            }
+
+            targetRegions = nextTargets
+            interpolatedRegions = matchedStarts
+            if (!isInterpolating) {
+                isInterpolating = true
+                postOnAnimation(interpolationRunnable)
+            }
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
+            val viewW = width.toFloat()
+            val viewH = height.toFloat()
+            if (viewW <= 0f || viewH <= 0f) return
+
+            val bodyBmp = bodyOverlayBitmap
+            val showBodyMask = (currentTarget == BlurTarget.FULL_PERSON || currentTarget == BlurTarget.PERSONS_AND_FACES)
+            if (showBodyMask && bodyBmp != null && !bodyBmp.isRecycled) {
+                val dst = RectF(0f, 0f, viewW, viewH)
+                canvas.drawBitmap(bodyBmp, null, dst, bitmapPaint)
+            }
+
+            val blurredBmp = blurredFrameBitmap
+            val canDrawBlurred = blurredBmp != null && !blurredBmp.isRecycled && blurredBmp.width > 0 && blurredBmp.height > 0
+
             val r = Color.red(baseColor)
             val g = Color.green(baseColor)
             val b = Color.blue(baseColor)
-            for (rect in regions) {
-                val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
-                val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
-                val cx = rect.centerX()
-                val cy = rect.centerY()
-                val grad = android.graphics.RadialGradient(
-                    0f,
-                    0f,
-                    1f,
-                    intArrayOf(
-                        Color.argb(centerAlpha, r, g, b),
-                        Color.argb((centerAlpha * 0.85f).toInt(), r, g, b),
-                        Color.argb((centerAlpha * 0.35f).toInt(), r, g, b),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.52f, 0.80f, 1f),
-                    android.graphics.Shader.TileMode.CLAMP
-                )
-                val matrix = android.graphics.Matrix().apply {
-                    postScale(rx, ry)
-                    postTranslate(cx, cy)
+
+            for (rect in interpolatedRegions) {
+                if (rect.width() <= 2f || rect.height() <= 2f) continue
+
+                if (canDrawBlurred && blurredBmp != null) {
+                    val scaleX = blurredBmp.width.toFloat() / viewW
+                    val scaleY = blurredBmp.height.toFloat() / viewH
+                    val srcLeft = (rect.left * scaleX).roundToInt().coerceIn(0, blurredBmp.width - 1)
+                    val srcTop = (rect.top * scaleY).roundToInt().coerceIn(0, blurredBmp.height - 1)
+                    val srcRight = (rect.right * scaleX).roundToInt().coerceIn(srcLeft + 1, blurredBmp.width)
+                    val srcBottom = (rect.bottom * scaleY).roundToInt().coerceIn(srcTop + 1, blurredBmp.height)
+                    srcRect.set(srcLeft, srcTop, srcRight, srcBottom)
+
+                    val layerId = canvas.saveLayer(rect, null)
+                    canvas.drawBitmap(blurredBmp, srcRect, rect, bitmapPaint)
+
+                    val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
+                    val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
+                    val featherMask = RadialGradient(
+                        0f,
+                        0f,
+                        1f,
+                        intArrayOf(
+                            Color.BLACK,
+                            Color.BLACK,
+                            Color.argb(200, 0, 0, 0),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.62f, 0.85f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    gradMatrix.reset()
+                    gradMatrix.postScale(rx, ry)
+                    gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+                    featherMask.setLocalMatrix(gradMatrix)
+                    maskDstInPaint.shader = featherMask
+                    canvas.drawOval(rect, maskDstInPaint)
+                    canvas.restoreToCount(layerId)
+                } else {
+                    val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
+                    val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
+                    val grad = RadialGradient(
+                        0f,
+                        0f,
+                        1f,
+                        intArrayOf(
+                            Color.argb(centerAlpha, r, g, b),
+                            Color.argb((centerAlpha * 0.92f).toInt(), r, g, b),
+                            Color.argb((centerAlpha * 0.45f).toInt(), r, g, b),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.58f, 0.84f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    gradMatrix.reset()
+                    gradMatrix.postScale(rx, ry)
+                    gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+                    grad.setLocalMatrix(gradMatrix)
+                    fallbackPaint.shader = grad
+                    canvas.drawOval(rect, fallbackPaint)
                 }
-                grad.setLocalMatrix(matrix)
-                fillPaint.shader = grad
-                canvas.drawOval(rect, fillPaint)
             }
         }
     }

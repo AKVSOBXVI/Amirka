@@ -22,6 +22,30 @@ import kotlin.math.roundToInt
 
 object BlurRenderer {
 
+    fun computeBlurRadiusPx(intensity: Float): Float {
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        return 28f + norm * 92f
+    }
+
+    fun createStyledBackgroundLayer(
+        source: Bitmap,
+        style: BlurStyle,
+        intensity: Float
+    ): Bitmap {
+        val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
+            source
+        } else {
+            source.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        val layer = when (style) {
+            BlurStyle.GAUSSIAN -> createHeavyGaussianBlur(safeSource, intensity)
+            BlurStyle.PIXELATE -> createPixelatedBitmap(safeSource, intensity)
+            BlurStyle.FROSTED_SOLID -> createFrostedShieldLayer(safeSource.width, safeSource.height, intensity)
+        }
+        if (safeSource !== source) safeSource.recycle()
+        return layer
+    }
+
     /**
      * Renders smooth, box-free selective blur ONLY over targeted eye/face/person regions
      * with radial feathering and natural face contours while preserving the rest of the image.
@@ -48,12 +72,8 @@ object BlurRenderer {
         val width = safeSource.width
         val height = safeSource.height
 
-        // 1. Build blurred/shielded layer
-        val styledLayer = when (style) {
-            BlurStyle.GAUSSIAN -> createFastGaussianBlur(safeSource, intensity)
-            BlurStyle.PIXELATE -> createPixelatedBitmap(safeSource, intensity)
-            BlurStyle.FROSTED_SOLID -> createFrostedShieldLayer(width, height, intensity)
-        }
+        // 1. Build heavy blurred/shielded layer
+        val styledLayer = createStyledBackgroundLayer(safeSource, style, intensity)
 
         // 2. Build combined smooth feathered alpha mask (no rectangles or hard frames)
         val combinedMask = buildSoftAlphaMask(
@@ -108,7 +128,7 @@ object BlurRenderer {
 
     /**
      * Renders an ARGB_8888 overlay bitmap whose background is 100% transparent and whose
-     * detected eye/face/person regions have soft feathered blur/frosting (never rectangular boxes).
+     * detected eye/face/person regions have soft feathered heavy blur/frosting (never rectangular boxes).
      */
     fun renderSelectiveOverlayOnly(
         source: Bitmap,
@@ -116,24 +136,17 @@ object BlurRenderer {
         style: BlurStyle,
         target: BlurTarget,
         intensity: Float,
-        trackedNormalizedRegions: List<RectF> = emptyList()
+        trackedNormalizedRegions: List<RectF> = emptyList(),
+        precomputedStyledLayer: Bitmap? = null
     ): Bitmap? {
         val hasAnyRegion = detection.hasDetectedPeople || trackedNormalizedRegions.isNotEmpty()
         if (!hasAnyRegion) return null
 
-        val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
-            source
-        } else {
-            source.copy(Bitmap.Config.ARGB_8888, false)
-        }
-        val width = safeSource.width
-        val height = safeSource.height
+        val width = source.width
+        val height = source.height
 
-        val styledLayer = when (style) {
-            BlurStyle.GAUSSIAN -> createFastGaussianBlur(safeSource, intensity)
-            BlurStyle.PIXELATE -> createPixelatedBitmap(safeSource, intensity)
-            BlurStyle.FROSTED_SOLID -> createFrostedShieldLayer(width, height, intensity)
-        }
+        val ownStyledLayer = precomputedStyledLayer == null
+        val styledLayer = precomputedStyledLayer ?: createStyledBackgroundLayer(source, style, intensity)
 
         val combinedMask = buildSoftAlphaMask(
             width = width,
@@ -164,9 +177,8 @@ object BlurRenderer {
         val overlay = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         overlay.setPixels(styledPixels, 0, width, 0, 0, width, height)
 
-        styledLayer.recycle()
+        if (ownStyledLayer) styledLayer.recycle()
         combinedMask.recycle()
-        if (safeSource !== source) safeSource.recycle()
 
         return overlay
     }
@@ -184,21 +196,25 @@ object BlurRenderer {
 
         val includePersonMask = target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES
         if (includePersonMask && detection.maskBitmap != null) {
-            val edgeExpand = max(2f, width * 0.008f)
-            val dest = RectF(0f, 0f, width.toFloat(), height.toFloat())
-            maskCanvas.drawBitmap(detection.maskBitmap, null, dest, maskPaint)
-            maskCanvas.drawBitmap(
-                detection.maskBitmap,
-                null,
-                RectF(-edgeExpand, 0f, width - edgeExpand, height.toFloat()),
-                maskPaint
+            val edgeX = max(3f, width * 0.018f)
+            val edgeY = max(3f, height * 0.015f)
+            val offsets = arrayOf(
+                0f to 0f,
+                -edgeX to 0f,
+                edgeX to 0f,
+                0f to -edgeY,
+                0f to edgeY,
+                -edgeX * 0.7f to -edgeY * 0.7f,
+                edgeX * 0.7f to edgeY * 0.7f
             )
-            maskCanvas.drawBitmap(
-                detection.maskBitmap,
-                null,
-                RectF(edgeExpand, 0f, width + edgeExpand, height.toFloat()),
-                maskPaint
-            )
+            for ((dx, dy) in offsets) {
+                maskCanvas.drawBitmap(
+                    detection.maskBitmap,
+                    null,
+                    RectF(dx, dy, width + dx, height + dy),
+                    maskPaint
+                )
+            }
         }
 
         val regionsToRender: List<DetectedFaceRegion> = if (detection.faceRegions.isNotEmpty()) {
@@ -218,13 +234,18 @@ object BlurRenderer {
                     drawNaturalFaceContourMask(maskCanvas, region)
                 }
             }
-            BlurTarget.FULL_PERSON -> Unit
+            BlurTarget.FULL_PERSON -> {
+                if (detection.maskBitmap == null) {
+                    for (region in regionsToRender) {
+                        drawNaturalFaceContourMask(maskCanvas, region)
+                    }
+                }
+            }
         }
 
         // Fallback/coasting motion-tracked ovals (soft feathered gradient, NEVER rectangles)
         if (trackedNormalizedRegions.isNotEmpty() &&
-            detection.maskBitmap == null &&
-            regionsToRender.isEmpty()
+            ((!includePersonMask || detection.maskBitmap == null) && regionsToRender.isEmpty())
         ) {
             for (normRect in trackedNormalizedRegions) {
                 val pixelRect = RectF(
@@ -240,8 +261,8 @@ object BlurRenderer {
                         canvas = maskCanvas,
                         cx = pixelRect.centerX(),
                         cy = pixelRect.centerY(),
-                        rx = pixelRect.width() * 0.56f,
-                        ry = pixelRect.height() * 0.58f
+                        rx = pixelRect.width() * 0.58f,
+                        ry = pixelRect.height() * 0.60f
                     )
                 }
             }
@@ -282,13 +303,13 @@ object BlurRenderer {
     private fun drawNaturalFaceContourMask(canvas: Canvas, region: DetectedFaceRegion) {
         val contour = region.faceContour
         if (contour.size >= 6) {
-            // Build closed smooth quadratic Bezier contour expanded slightly around centroid
+            // Build closed smooth quadratic Bezier contour expanded by ~22% around centroid (+top head coverage)
             val cx = contour.map { it.x }.average().toFloat()
-            val cy = contour.map { it.y }.average().toFloat()
+            val cy = contour.map { it.y }.average().toFloat() - region.bounds.height() * 0.04f
             val expanded = contour.map { pt ->
                 PointF(
-                    cx + (pt.x - cx) * 1.14f,
-                    cy + (pt.y - cy) * 1.14f
+                    cx + (pt.x - cx) * 1.22f,
+                    cy + (pt.y - cy) * 1.24f
                 )
             }
             val path = Path()
@@ -305,7 +326,7 @@ object BlurRenderer {
             }
             path.close()
 
-            val featherPx = (max(region.bounds.width(), region.bounds.height()) * 0.14f).coerceIn(6f, 36f)
+            val featherPx = (max(region.bounds.width(), region.bounds.height()) * 0.16f).coerceIn(6f, 40f)
             val contourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 style = Paint.Style.FILL
@@ -313,14 +334,14 @@ object BlurRenderer {
             }
             canvas.drawPath(path, contourPaint)
         } else {
-            // Soft radial oval following natural head tilt (never a square/rectangle)
+            // Soft radial oval following natural head tilt with ~20% head/jaw margin
             val bounds = region.bounds
             drawFeatheredRadialOval(
                 canvas = canvas,
                 cx = bounds.centerX(),
-                cy = bounds.centerY() - bounds.height() * 0.02f,
-                rx = (bounds.width() * 0.58f).coerceAtLeast(10f),
-                ry = (bounds.height() * 0.64f).coerceAtLeast(12f),
+                cy = bounds.centerY() - bounds.height() * 0.06f,
+                rx = (bounds.width() * 0.64f).coerceAtLeast(10f),
+                ry = (bounds.height() * 0.70f).coerceAtLeast(12f),
                 angleDeg = region.headEulerAngleZ
             )
         }
@@ -342,12 +363,12 @@ object BlurRenderer {
             1f,
             intArrayOf(
                 Color.WHITE,
-                Color.argb(245, 255, 255, 255),
-                Color.argb(175, 255, 255, 255),
-                Color.argb(65, 255, 255, 255),
+                Color.argb(252, 255, 255, 255),
+                Color.argb(215, 255, 255, 255),
+                Color.argb(90, 255, 255, 255),
                 Color.TRANSPARENT
             ),
-            floatArrayOf(0f, 0.48f, 0.72f, 0.88f, 1f),
+            floatArrayOf(0f, 0.56f, 0.76f, 0.90f, 1f),
             Shader.TileMode.CLAMP
         )
         val matrix = Matrix().apply {
@@ -369,27 +390,54 @@ object BlurRenderer {
         canvas.restore()
     }
 
-    private fun createFastGaussianBlur(source: Bitmap, intensity: Float): Bitmap {
-        val factor = (0.28f - (intensity.coerceIn(0.2f, 1f) * 0.18f)).coerceIn(0.08f, 0.28f)
-        val smallW = max(16, (source.width * factor).roundToInt())
-        val smallH = max(16, (source.height * factor).roundToInt())
-        val small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
-        val radius = (5 + (intensity * 10f)).roundToInt().coerceIn(4, 16)
-        val blurredSmall = stackBlur(small, radius)
-        if (blurredSmall !== small) {
-            small.recycle()
+    private fun createHeavyGaussianBlur(source: Bitmap, intensity: Float): Bitmap {
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+
+        // Stage 1: bilinear pre-filter pass prevents grid artifacts when scaling down
+        val preScaleW = max(24, (source.width * 0.45f).roundToInt())
+        val preScaleH = max(24, (source.height * 0.45f).roundToInt())
+        val stage1 = if (max(source.width, source.height) > 120) {
+            Bitmap.createScaledBitmap(source, preScaleW, preScaleH, true)
+        } else {
+            source
         }
-        val upscaled = Bitmap.createScaledBitmap(blurredSmall, source.width, source.height, true)
-        if (upscaled !== blurredSmall) {
-            blurredSmall.recycle()
+
+        // Stage 2: heavy resolution reduction proportional to blur strength (reaching 120px effective radius at MAX)
+        val finalFactor = (0.20f - norm * 0.145f).coerceIn(0.05f, 0.20f)
+        val smallW = max(14, (source.width * finalFactor).roundToInt())
+        val smallH = max(14, (source.height * finalFactor).roundToInt())
+        val small = Bitmap.createScaledBitmap(stage1, smallW, smallH, true)
+        if (stage1 !== source && stage1 !== small) {
+            stage1.recycle()
         }
-        return upscaled
+
+        // Stage 3: dual-pass StackBlur approximates a wide smooth Gaussian kernel (80..120px at MAX)
+        val passRadius = (6f + norm * 12f).roundToInt().coerceIn(6, 18)
+        val pass1 = stackBlur(small, passRadius)
+        if (pass1 !== small) small.recycle()
+        val pass2 = stackBlur(pass1, max(4, passRadius - 2))
+        if (pass2 !== pass1) pass1.recycle()
+
+        // Stage 4: smooth bilinear upscale + subtle soft privacy veil so features never read through at MAX
+        val upscaled = Bitmap.createScaledBitmap(pass2, source.width, source.height, true)
+        if (upscaled !== pass2) {
+            pass2.recycle()
+        }
+
+        val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
+            upscaled.recycle()
+        }
+        val veilAlpha = (16f + norm * 86f).roundToInt().coerceIn(16, 102)
+        val veilCanvas = Canvas(mutableResult)
+        veilCanvas.drawColor(Color.argb(veilAlpha, 14, 24, 22))
+        return mutableResult
     }
 
     private fun createPixelatedBitmap(source: Bitmap, intensity: Float): Bitmap {
-        val blockDivisor = (12f + intensity * 28f).roundToInt().coerceIn(10, 42)
-        val smallW = max(8, source.width / blockDivisor)
-        val smallH = max(8, source.height / blockDivisor)
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val blockDivisor = (12f + norm * 38f).roundToInt().coerceIn(12, 50)
+        val smallW = max(6, source.width / blockDivisor)
+        val smallH = max(6, source.height / blockDivisor)
         val tiny = Bitmap.createScaledBitmap(source, smallW, smallH, true)
         val pixelated = Bitmap.createScaledBitmap(tiny, source.width, source.height, false)
         if (pixelated !== tiny) {
@@ -399,7 +447,8 @@ object BlurRenderer {
     }
 
     private fun createFrostedShieldLayer(width: Int, height: Int, intensity: Float): Bitmap {
-        val alpha = (210 + (intensity * 45f)).roundToInt().coerceIn(190, 255)
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val alpha = (210f + norm * 45f).roundToInt().coerceIn(210, 255)
         val layer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(layer)
         canvas.drawColor(Color.argb(alpha, 15, 58, 52))

@@ -2,6 +2,7 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.graphics.RectF
+import android.os.SystemClock
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -11,9 +12,10 @@ data class TrackedPersonRegion(
     val bounds: RectF,
     val velocityX: Float,
     val velocityY: Float,
-    val framesMissed: Int = 0
+    val framesMissed: Int = 0,
+    val lastSeenElapsedMs: Long = 0L
 ) {
-    fun predictedBounds(leadScale: Float = 0.65f, padRatio: Float = 0.10f): RectF {
+    fun predictedBounds(leadScale: Float = 0.65f, padRatio: Float = 0.18f): RectF {
         val padW = bounds.width() * padRatio
         val padH = bounds.height() * padRatio
         val shiftX = velocityX * leadScale
@@ -32,11 +34,13 @@ data class TrackedPersonRegion(
 }
 
 /**
- * Lightweight IoU + velocity-based tracker with Exponential Moving Average (EMA) anti-jitter
- * filtering so moving faces, eyes, and bodies stay smoothly covered without trembling or lag.
+ * IoU + velocity-based tracker with Exponential Moving Average (EMA) anti-jitter filtering
+ * and a configurable Hold / Grace Period (default 520ms) so momentary missed detections in
+ * fast-moving video never cause the blur overlay to vanish or flicker.
  */
 class PersonMotionTracker(
-    private val maxMissedFrames: Int = 3
+    private val maxMissedFrames: Int = 4,
+    private val holdGracePeriodMs: Long = 520L
 ) {
     private var nextTrackId = 1
     private val activeTracks = mutableListOf<TrackedPersonRegion>()
@@ -48,15 +52,19 @@ class PersonMotionTracker(
 
     /**
      * Updates active tracks with newly detected normalized [0..1] bounding boxes.
-     * Applies adaptive EMA smoothing (tight dampening for tiny jitter, fast snap for larger motion).
+     * Applies adaptive EMA smoothing and retains missed tracks within [holdGracePeriodMs]
+     * or [maxMissedFrames] to keep blur continuous across transient detection drops.
      */
-    fun update(detectedNormalizedBounds: List<RectF>): List<TrackedPersonRegion> {
+    fun update(
+        detectedNormalizedBounds: List<RectF>,
+        nowElapsedMs: Long = safeElapsedRealtime()
+    ): List<TrackedPersonRegion> {
         val unmatchedDetections = detectedNormalizedBounds.toMutableList()
         val updatedTracks = mutableListOf<TrackedPersonRegion>()
 
         for (existing in activeTracks) {
             var bestIdx = -1
-            var bestScore = 0.12f
+            var bestScore = 0.10f
 
             for (i in unmatchedDetections.indices) {
                 val candidate = unmatchedDetections[i]
@@ -75,11 +83,11 @@ class PersonMotionTracker(
                 val dh = abs(matched.height() - existing.bounds.height())
                 val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
 
-                // Adaptive EMA alpha: suppress micro-jitter (< 1.5% frame), follow real motion quickly
+                // Adaptive EMA alpha: suppress micro-jitter (< 1.5% frame), track real motion smoothly
                 val alpha = when {
-                    displacement < 0.012f -> 0.42f
-                    displacement < 0.045f -> 0.72f
-                    else -> 0.90f
+                    displacement < 0.014f -> 0.36f
+                    displacement < 0.050f -> 0.68f
+                    else -> 0.88f
                 }
 
                 val smoothedBounds = RectF(
@@ -95,23 +103,34 @@ class PersonMotionTracker(
                     TrackedPersonRegion(
                         trackId = existing.trackId,
                         bounds = smoothedBounds,
-                        velocityX = smoothVx.coerceIn(-0.18f, 0.18f),
-                        velocityY = smoothVy.coerceIn(-0.18f, 0.18f),
-                        framesMissed = 0
+                        velocityX = smoothVx.coerceIn(-0.16f, 0.16f),
+                        velocityY = smoothVy.coerceIn(-0.16f, 0.16f),
+                        framesMissed = 0,
+                        lastSeenElapsedMs = nowElapsedMs
                     )
                 )
-            } else if (existing.framesMissed < maxMissedFrames) {
-                // Coast briefly using last velocity to avoid sudden unblurred flashes during fast motion
-                val coasted = RectF(
-                    (existing.bounds.left + existing.velocityX).coerceIn(0f, 1f),
-                    (existing.bounds.top + existing.velocityY).coerceIn(0f, 1f),
-                    (existing.bounds.right + existing.velocityX).coerceIn(0f, 1f),
-                    (existing.bounds.bottom + existing.velocityY).coerceIn(0f, 1f)
-                )
-                if (coasted.width() > 0.02f && coasted.height() > 0.02f) {
+            } else {
+                val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
+                val withinFrameBudget = existing.framesMissed < maxMissedFrames
+                val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs
+                if (withinFrameBudget || withinTimeGrace) {
+                    // Gently damp velocity while holding in last detected region so blur stays locked on target
+                    val dampedVx = existing.velocityX * 0.60f
+                    val dampedVy = existing.velocityY * 0.60f
+                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
+                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
+                    val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
+                    val heldBottom = (existing.bounds.bottom + dampedVy).coerceIn(0f, 1f)
+                    val coasted = if (heldRight - heldLeft > 0.02f && heldBottom - heldTop > 0.02f) {
+                        RectF(heldLeft, heldTop, heldRight, heldBottom)
+                    } else {
+                        existing.bounds
+                    }
                     updatedTracks.add(
                         existing.copy(
                             bounds = coasted,
+                            velocityX = dampedVx,
+                            velocityY = dampedVy,
                             framesMissed = existing.framesMissed + 1
                         )
                     )
@@ -127,7 +146,8 @@ class PersonMotionTracker(
                     bounds = newRect,
                     velocityX = 0f,
                     velocityY = 0f,
-                    framesMissed = 0
+                    framesMissed = 0,
+                    lastSeenElapsedMs = nowElapsedMs
                 )
             )
         }
@@ -151,17 +171,25 @@ class PersonMotionTracker(
         val dx = a.centerX() - b.centerX()
         val dy = a.centerY() - b.centerY()
         val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-        val proximity = (1f - (dist / 0.35f)).coerceIn(0f, 1f)
+        val proximity = (1f - (dist / 0.42f)).coerceIn(0f, 1f)
 
-        return iou * 0.7f + proximity * 0.3f
+        return iou * 0.65f + proximity * 0.35f
     }
 
     companion object {
+        private fun safeElapsedRealtime(): Long =
+            try {
+                SystemClock.elapsedRealtime()
+            } catch (_: Throwable) {
+                System.nanoTime() / 1_000_000L
+            }
+
         /**
          * Extracts separate normalized [0..1] person bounding regions from a segmentation alpha mask
-         * by scanning vertical column activity so multiple people in a frame are tracked independently.
+         * by scanning vertical column activity so multiple people in a frame are tracked independently,
+         * with expanded 18% bounding margins so fast body/limb motion stays covered.
          */
-        fun extractNormalizedPersonBlobs(maskBitmap: Bitmap?): List<RectF> {
+        fun extractNormalizedPersonBlobs(maskBitmap: Bitmap?, padRatio: Float = 0.18f): List<RectF> {
             if (maskBitmap == null) return emptyList()
             val w = maskBitmap.width
             val h = maskBitmap.height
@@ -178,7 +206,7 @@ class PersonMotionTracker(
                 var activePixels = 0
                 for (y in 0 until h step 2) {
                     val alpha = (pixels[y * w + x] ushr 24) and 0xFF
-                    if (alpha > 80) {
+                    if (alpha > 55) {
                         activePixels++
                         if (y < colMinY[x]) colMinY[x] = y
                         if (y > colMaxY[x]) colMaxY[x] = y
@@ -196,7 +224,7 @@ class PersonMotionTracker(
 
             val blobs = mutableListOf<RectF>()
             var x = 0
-            val gapTolerance = max(4, w / 28)
+            val gapTolerance = max(5, w / 22)
             while (x < w) {
                 if (!colActive[x]) {
                     x++
@@ -221,13 +249,19 @@ class PersonMotionTracker(
                 }
                 val boxW = endX - startX
                 val boxH = maxY - minY
-                if (boxW >= max(4, w / 30) && boxH >= max(6, h / 20)) {
+                if (boxW >= max(3, w / 36) && boxH >= max(5, h / 24)) {
+                    val leftN = startX.toFloat() / w
+                    val topN = minY.toFloat() / h
+                    val rightN = (endX + 1).toFloat() / w
+                    val bottomN = (maxY + 1).toFloat() / h
+                    val padW = (rightN - leftN) * padRatio
+                    val padH = (bottomN - topN) * padRatio
                     blobs.add(
                         RectF(
-                            (startX.toFloat() / w).coerceIn(0f, 1f),
-                            (minY.toFloat() / h).coerceIn(0f, 1f),
-                            ((endX + 1).toFloat() / w).coerceIn(0f, 1f),
-                            ((maxY + 1).toFloat() / h).coerceIn(0f, 1f)
+                            (leftN - padW).coerceIn(0f, 1f),
+                            (topN - padH).coerceIn(0f, 1f),
+                            (rightN + padW).coerceIn(0f, 1f),
+                            (bottomN + padH).coerceIn(0f, 1f)
                         )
                     )
                 }

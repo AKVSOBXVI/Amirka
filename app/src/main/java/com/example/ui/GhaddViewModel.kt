@@ -525,10 +525,10 @@ class GhaddViewModel(
     val liveVideoOverlayBitmap: StateFlow<Bitmap?> = _liveVideoOverlayBitmap.asStateFlow()
 
     private var isLiveVideoScanning = false
-    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 2)
-    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.5f, sceneCutThreshold = 24.0f)
-    private val browserTracker = PersonMotionTracker(maxMissedFrames = 1)
-    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 3.0f, sceneCutThreshold = 24.0f)
+    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.8f, sceneCutThreshold = 25.0f)
+    private val browserTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.5f, sceneCutThreshold = 25.0f)
 
     fun resetLiveVideoTracking() {
         liveVideoTracker.reset()
@@ -546,11 +546,7 @@ class GhaddViewModel(
         viewModelScope.launch {
             try {
                 val sceneChange = liveVideoSceneAnalyzer.analyze(frameBitmap)
-                if (sceneChange == SceneChangeType.SCENE_CUT) {
-                    liveVideoTracker.reset()
-                    _liveVideoRegions.value = emptyList()
-                    _liveVideoOverlayBitmap.value = null
-                } else if (sceneChange == SceneChangeType.STATIC && _liveVideoOverlayBitmap.value != null) {
+                if (sceneChange == SceneChangeType.STATIC && _liveVideoOverlayBitmap.value != null) {
                     return@launch
                 }
 
@@ -562,30 +558,38 @@ class GhaddViewModel(
                     streamMode = true,
                     personFilter = activeSettings.personFilter
                 )
+                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    liveVideoTracker.reset()
+                }
+
                 val normalized = mutableListOf<RectF>()
                 if (activeSettings.blurTarget == BlurTarget.FULL_PERSON ||
                     activeSettings.blurTarget == BlurTarget.PERSONS_AND_FACES
                 ) {
                     normalized.addAll(
-                        PersonMotionTracker.extractNormalizedPersonBlobs(result.maskBitmap)
+                        PersonMotionTracker.extractNormalizedPersonBlobs(
+                            maskBitmap = result.maskBitmap,
+                            padRatio = 0.20f
+                        )
                     )
                 }
-                if (activeSettings.blurTarget != BlurTarget.FULL_PERSON) {
+                if (activeSettings.blurTarget != BlurTarget.FULL_PERSON || result.maskBitmap == null) {
                     for (face in result.faceBounds) {
                         val padW = face.width() * 0.22f
-                        val padH = face.height() * 0.26f
+                        val padTop = face.height() * 0.34f
+                        val padBottom = face.height() * 0.20f
                         normalized.add(
                             RectF(
                                 ((face.left - padW) / frameBitmap.width).coerceIn(0f, 1f),
-                                ((face.top - padH) / frameBitmap.height).coerceIn(0f, 1f),
+                                ((face.top - padTop) / frameBitmap.height).coerceIn(0f, 1f),
                                 ((face.right + padW) / frameBitmap.width).coerceIn(0f, 1f),
-                                ((face.bottom + padH) / frameBitmap.height).coerceIn(0f, 1f)
+                                ((face.bottom + padBottom) / frameBitmap.height).coerceIn(0f, 1f)
                             )
                         )
                     }
                 }
                 val tracked = liveVideoTracker.update(normalized)
-                val predicted = tracked.map { it.predictedBounds(leadScale = 0.7f, padRatio = 0.08f) }
+                val predicted = tracked.map { it.predictedBounds(leadScale = 0.65f, padRatio = 0.16f) }
 
                 val overlay = withContext(Dispatchers.Default) {
                     BlurRenderer.renderSelectiveOverlayOnly(
@@ -617,11 +621,7 @@ class GhaddViewModel(
             _browserIsScanning.value = true
             try {
                 val sceneChange = browserSceneAnalyzer.analyze(snapshotBitmap)
-                if (sceneChange == SceneChangeType.SCENE_CUT) {
-                    browserTracker.reset()
-                    _browserRegions.value = emptyList()
-                    _browserOverlayBitmap.value = null
-                } else if (sceneChange == SceneChangeType.STATIC && _browserOverlayBitmap.value != null) {
+                if (sceneChange == SceneChangeType.STATIC && _browserOverlayBitmap.value != null) {
                     return@launch
                 }
 
@@ -633,30 +633,39 @@ class GhaddViewModel(
                     streamMode = true,
                     personFilter = activeSettings.personFilter
                 )
+                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    browserTracker.reset()
+                }
 
                 val normalized = mutableListOf<RectF>()
-                for (face in result.faceBounds) {
-                    val padW = face.width() * 0.22f
-                    val padH = face.height() * 0.26f
-                    normalized.add(
-                        RectF(
-                            ((face.left - padW) / snapshotBitmap.width).coerceIn(0f, 1f),
-                            ((face.top - padH) / snapshotBitmap.height).coerceIn(0f, 1f),
-                            ((face.right + padW) / snapshotBitmap.width).coerceIn(0f, 1f),
-                            ((face.bottom + padH) / snapshotBitmap.height).coerceIn(0f, 1f)
+                if (activeSettings.blurTarget != BlurTarget.FULL_PERSON || result.maskBitmap == null) {
+                    for (face in result.faceBounds) {
+                        val padW = face.width() * 0.22f
+                        val padTop = face.height() * 0.34f
+                        val padBottom = face.height() * 0.20f
+                        normalized.add(
+                            RectF(
+                                ((face.left - padW) / snapshotBitmap.width).coerceIn(0f, 1f),
+                                ((face.top - padTop) / snapshotBitmap.height).coerceIn(0f, 1f),
+                                ((face.right + padW) / snapshotBitmap.width).coerceIn(0f, 1f),
+                                ((face.bottom + padBottom) / snapshotBitmap.height).coerceIn(0f, 1f)
+                            )
                         )
-                    )
+                    }
                 }
                 if ((activeSettings.blurTarget == BlurTarget.FULL_PERSON ||
                         activeSettings.blurTarget == BlurTarget.PERSONS_AND_FACES) &&
                     result.maskBitmap != null
                 ) {
                     normalized.addAll(
-                        PersonMotionTracker.extractNormalizedPersonBlobs(result.maskBitmap)
+                        PersonMotionTracker.extractNormalizedPersonBlobs(
+                            maskBitmap = result.maskBitmap,
+                            padRatio = 0.20f
+                        )
                     )
                 }
                 val tracked = browserTracker.update(normalized)
-                val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.4f, padRatio = 0.05f) }
+                val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.45f, padRatio = 0.14f) }
                 val rects = predictedNorm.map { pred ->
                     RectF(
                         pred.left * viewWidth,

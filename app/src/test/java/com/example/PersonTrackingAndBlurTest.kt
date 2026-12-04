@@ -40,23 +40,83 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun motionTrackerTracksMovingPersonAndPredictsLeadBounds() {
-        val tracker = PersonMotionTracker(maxMissedFrames = 2)
+        val tracker = PersonMotionTracker(maxMissedFrames = 2, holdGracePeriodMs = 520L)
 
-        val frame1 = tracker.update(listOf(RectF(0.20f, 0.20f, 0.40f, 0.70f)))
+        val frame1 = tracker.update(listOf(RectF(0.20f, 0.20f, 0.40f, 0.70f)), nowElapsedMs = 1000L)
         assertEquals(1, frame1.size)
         val initialId = frame1.first().trackId
 
         // Person moves right by +0.10
-        val frame2 = tracker.update(listOf(RectF(0.30f, 0.20f, 0.50f, 0.70f)))
+        val frame2 = tracker.update(listOf(RectF(0.30f, 0.20f, 0.50f, 0.70f)), nowElapsedMs = 1120L)
         assertEquals(1, frame2.size)
         assertEquals(initialId, frame2.first().trackId)
         assertTrue(frame2.first().velocityX > 0f)
-        assertTrue(frame2.first().predictedBounds().right > 0.50f)
+        val predicted = frame2.first().predictedBounds()
+        assertTrue(predicted.right > 0.50f)
+        // Expanded 18% pad keeps left edge padded as well
+        assertTrue(predicted.left < 0.30f)
 
-        // Brief occlusion/miss for 1 frame should still maintain predicted track
-        val frame3 = tracker.update(emptyList())
+        // Brief occlusion/miss within holdGracePeriodMs should keep track alive
+        val frame3 = tracker.update(emptyList(), nowElapsedMs = 1520L)
         assertEquals(1, frame3.size)
         assertEquals(initialId, frame3.first().trackId)
+    }
+
+    @Test
+    fun motionTrackerHoldsRegionFor520msGracePeriodEvenAfterSingleFrameDrop() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 1, holdGracePeriodMs = 520L)
+        val seen = tracker.update(listOf(RectF(0.30f, 0.25f, 0.60f, 0.75f)), nowElapsedMs = 2000L)
+        assertEquals(1, seen.size)
+
+        // Two missed detections inside 520ms window (< 2520ms) remain locked via hold grace period
+        val miss1 = tracker.update(emptyList(), nowElapsedMs = 2150L)
+        assertEquals(1, miss1.size)
+
+        val miss2 = tracker.update(emptyList(), nowElapsedMs = 2400L)
+        assertEquals(1, miss2.size)
+
+        // Once both maxMissedFrames AND 520ms grace period expire, track is cleanly dropped
+        val expired = tracker.update(emptyList(), nowElapsedMs = 2600L)
+        assertEquals(0, expired.size)
+    }
+
+    @Test
+    fun heavyGaussianBlurRadiusScalesUpTo120PxAndObscuresHighContrastFeatures() {
+        assertEquals(28f, BlurRenderer.computeBlurRadiusPx(0.25f), 0.1f)
+        assertEquals(120f, BlurRenderer.computeBlurRadiusPx(1.0f), 0.1f)
+        assertTrue(BlurRenderer.computeBlurRadiusPx(0.8f) > BlurRenderer.computeBlurRadiusPx(0.4f))
+
+        val width = 180
+        val height = 180
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        canvas.drawColor(Color.rgb(235, 200, 175))
+        // Draw crisp dark eyes/features inside face box [45..135, 35..145]
+        canvas.drawCircle(72f, 75f, 8f, Paint().apply { color = Color.BLACK })
+        canvas.drawCircle(108f, 75f, 8f, Paint().apply { color = Color.BLACK })
+        canvas.drawRect(75f, 110f, 105f, 118f, Paint().apply { color = Color.rgb(120, 20, 20) })
+
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(RectF(45f, 35f, 135f, 145f)),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L
+        )
+
+        val output = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 1.0f
+        )
+
+        // High contrast between dark pupil and adjacent bright cheek must be heavily crushed
+        val blurredEye = output.getPixel(72, 75)
+        val blurredCheek = output.getPixel(72, 92)
+        val lumaDiff = kotlin.math.abs(Color.red(blurredEye) - Color.red(blurredCheek))
+        assertTrue("Expected heavy Gaussian blur to crush eye contrast, diff=$lumaDiff", lumaDiff < 35)
     }
 
     @Test

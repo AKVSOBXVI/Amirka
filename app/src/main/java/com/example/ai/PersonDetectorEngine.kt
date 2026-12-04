@@ -75,7 +75,8 @@ class PersonDetectorEngine(
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setMinFaceSize(0.05f)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .setMinFaceSize(0.04f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -87,6 +88,7 @@ class PersonDetectorEngine(
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
             .setMinFaceSize(0.03f)
             .enableTracking()
             .build()
@@ -129,10 +131,7 @@ class PersonDetectorEngine(
         val inputImage = InputImage.fromBitmap(inferBitmap, 0)
 
         val runSegmentation = target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES
-        val runFaces = target == BlurTarget.EYES_ONLY ||
-            target == BlurTarget.FULL_FACE ||
-            target == BlurTarget.PERSONS_AND_FACES ||
-            personFilter != PersonFilter.WOMEN_AND_MEN
+        val runFaces = true
 
         try {
             coroutineScope {
@@ -148,7 +147,7 @@ class PersonDetectorEngine(
 
                 val faceDeferred = if (runFaces) {
                     async {
-                        val detector = if (!streamMode && powerProfile == PowerProfile.HIGH_PRECISION) {
+                        val detector = if (powerProfile == PowerProfile.HIGH_PRECISION) {
                             accurateFaceDetector
                         } else {
                             streamFaceDetector
@@ -190,7 +189,7 @@ class PersonDetectorEngine(
                 }
 
                 val elapsed = SystemClock.elapsedRealtime() - start
-                val showFaces = target != BlurTarget.FULL_PERSON
+                val showFaces = target != BlurTarget.FULL_PERSON || finalMaskPair?.first == null
                 val exposedFaceRegions = if (showFaces) filteredFaces else emptyList()
 
                 DetectionMaskResult(
@@ -429,9 +428,9 @@ class PersonDetectorEngine(
 
         for (i in 0 until pixelCount) {
             val confidence = buffer.float
-            if (confidence > 0.30f) {
+            if (confidence > 0.24f) {
                 detectedCount++
-                val normalized = ((confidence - 0.30f) / 0.32f).coerceIn(0f, 1f)
+                val normalized = ((confidence - 0.24f) / 0.28f).coerceIn(0f, 1f)
                 val alpha = (normalized * 255f).toInt()
                 pixels[i] = Color.argb(alpha, 255, 255, 255)
             } else {
