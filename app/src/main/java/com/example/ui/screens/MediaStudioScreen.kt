@@ -772,7 +772,7 @@ private fun VideoStudioContent(
                                 uri = Uri.parse(videoState.sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
-                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 2L).coerceIn(110L, 280L),
+                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 2L).coerceIn(45L, 110L),
                                 onScanFrame = onScanLiveVideoFrame
                             )
 
@@ -1034,7 +1034,7 @@ private fun LiveTrackedVideoPreviewBox(
         val tv = textureViewRef ?: return@LaunchedEffect
         while (isActive && liveTrackingEnabled && isPlaying) {
             if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                val frame = runCatching { tv.getBitmap(360, 240) }.getOrNull()
+                val frame = runCatching { tv.getBitmap(480, 320) }.getOrNull()
                 if (frame != null) {
                     onScanFrame(frame)
                 }

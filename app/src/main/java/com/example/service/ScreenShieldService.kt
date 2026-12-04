@@ -73,7 +73,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -488,162 +487,15 @@ class ScreenShieldService : Service() {
                 silhouetteFallbackWhenNoFaces = hadActiveOverlay
             )
 
-            val normalizedDetections = mutableListOf<RectF>()
-            val detectedAnglesDeg = mutableListOf<Float>()
-            when (activeSettings.blurTarget) {
-                BlurTarget.EYES_ONLY -> {
-                    if (result.faceRegions.isNotEmpty()) {
-                        for (region in result.faceRegions) {
-                            val left = region.leftEyeCenter
-                            val right = region.rightEyeCenter
-                            val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
-                            if (left != null && right != null) {
-                                val dx = right.x - left.x
-                                val dy = right.y - left.y
-                                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                                    .coerceAtLeast(region.bounds.width() * 0.34f)
-                                val midX = (left.x + right.x) * 0.5f
-                                val midY = (left.y + right.y) * 0.5f
-                                val halfW = max(dist * 1.05f, region.bounds.width() * 0.46f) * yawScale
-                                val halfH = max(
-                                    dist * 0.38f,
-                                    max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
-                                )
-                                val angle = if (abs(dx) > 4f) {
-                                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                                        .coerceIn(-35f, 35f)
-                                } else {
-                                    region.headEulerAngleZ.coerceIn(-35f, 35f)
-                                }
-                                normalizedDetections.add(
-                                    RectF(
-                                        ((midX - halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((midY - halfH) / bitmap.height).coerceIn(0f, 1f),
-                                        ((midX + halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((midY + halfH) / bitmap.height).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(angle)
-                            } else if (left != null || right != null) {
-                                val visibleEye = left ?: right!!
-                                val halfW = region.bounds.width() * 0.46f * yawScale
-                                val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
-                                val shift = if (left != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
-                                val midX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
-                                normalizedDetections.add(
-                                    RectF(
-                                        ((midX - halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((visibleEye.y - halfH) / bitmap.height).coerceIn(0f, 1f),
-                                        ((midX + halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((visibleEye.y + halfH) / bitmap.height).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
-                            } else {
-                                val b = region.bounds
-                                val eyeY = b.top + b.height() * 0.39f
-                                val halfW = b.width() * 0.46f * yawScale
-                                val halfH = b.height() * 0.145f
-                                normalizedDetections.add(
-                                    RectF(
-                                        ((b.centerX() - halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((eyeY - halfH) / bitmap.height).coerceIn(0f, 1f),
-                                        ((b.centerX() + halfW) / bitmap.width).coerceIn(0f, 1f),
-                                        ((eyeY + halfH) / bitmap.height).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
-                            }
-                        }
-                    } else if (hadActiveOverlay && result.maskBitmap != null) {
-                        // Track upper head eye-strip if the person turns sideways temporarily
-                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(
-                            maskBitmap = result.maskBitmap,
-                            padRatio = 0.08f
-                        )
-                        for (blob in blobs) {
-                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
-                            val headHeight = if (isCloseUpOrBust) {
-                                min(blob.height() * 0.78f, blob.width() * 1.25f)
-                            } else {
-                                min(blob.height() * 0.40f, blob.width() * 1.20f)
-                            }
-                            val eyeTop = (blob.top + headHeight * 0.22f).coerceIn(0f, 1f)
-                            val eyeBottom = (blob.top + headHeight * 0.50f).coerceIn(eyeTop + 0.03f, 1f)
-                            normalizedDetections.add(
-                                RectF(blob.left, eyeTop, blob.right, eyeBottom)
-                            )
-                            detectedAnglesDeg.add(0f)
-                        }
-                    }
-                }
-
-                BlurTarget.FULL_FACE -> {
-                    if (result.faceBounds.isNotEmpty()) {
-                        for (face in result.faceBounds) {
-                            val padW = face.width() * 0.22f
-                            val padTop = face.height() * 0.34f
-                            val padBottom = face.height() * 0.20f
-                            normalizedDetections.add(
-                                RectF(
-                                    ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
-                                    ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
-                                    ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
-                                    ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
-                                )
-                            )
-                        }
-                    } else if (hadActiveOverlay && result.maskBitmap != null) {
-                        // Track head/upper silhouette if the person turns sideways temporarily
-                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(
-                            maskBitmap = result.maskBitmap,
-                            padRatio = 0.16f
-                        )
-                        for (blob in blobs) {
-                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
-                            val headHeight = if (isCloseUpOrBust) {
-                                min(blob.height() * 0.78f, blob.width() * 1.25f)
-                            } else {
-                                min(blob.height() * 0.40f, blob.width() * 1.20f)
-                            }
-                            normalizedDetections.add(
-                                RectF(
-                                    blob.left,
-                                    blob.top,
-                                    blob.right,
-                                    (blob.top + headHeight).coerceIn(blob.top + 0.04f, blob.bottom)
-                                )
-                            )
-                        }
-                    }
-                }
-
-                BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> {
-                    if (result.maskBitmap != null) {
-                        normalizedDetections.addAll(
-                            PersonMotionTracker.extractNormalizedPersonBlobs(
-                                maskBitmap = result.maskBitmap,
-                                padRatio = 0.20f
-                            )
-                        )
-                    }
-                    if (activeSettings.blurTarget == BlurTarget.PERSONS_AND_FACES || result.maskBitmap == null) {
-                        for (face in result.faceBounds) {
-                            val padW = face.width() * 0.22f
-                            val padTop = face.height() * 0.34f
-                            val padBottom = face.height() * 0.20f
-                            normalizedDetections.add(
-                                RectF(
-                                    ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
-                                    ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
-                                    ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
-                                    ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
-                                )
-                            )
-                        }
-                    }
-                }
-            }
+            val extracted = PersonMotionTracker.extractTargetBounds(
+                result = result,
+                target = activeSettings.blurTarget,
+                frameWidth = bitmap.width,
+                frameHeight = bitmap.height,
+                allowSilhouetteFallback = hadActiveOverlay
+            )
+            val normalizedDetections = extracted.normalizedBounds
+            val detectedAnglesDeg = extracted.eyeAnglesDeg
 
             // Only reset stale tracks on a hard scene cut when new detections replace them cleanly
             if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
@@ -651,6 +503,7 @@ class ScreenShieldService : Service() {
             }
 
             val tracked = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
+            val trackIds = tracked.map { it.trackId }
             val predPadRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
             val predLeadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
             val predictedNorm = tracked.map { track ->
@@ -725,6 +578,7 @@ class ScreenShieldService : Service() {
                 if (!isPaused && view != null) {
                     view.updateOverlayFrame(
                         newRegions = regions,
+                        newTrackIds = trackIds,
                         newAnglesDeg = regionAngles,
                         style = activeSettings.blurStyle,
                         target = activeSettings.blurTarget,
@@ -925,8 +779,10 @@ class ScreenShieldService : Service() {
 
     private class ShieldOverlayView(context: Context) : View(context) {
         private var targetRegions: List<RectF> = emptyList()
+        private var targetTrackIds: List<Int> = emptyList()
         private var targetAngles: List<Float> = emptyList()
         private var interpolatedRegions: MutableList<RectF> = mutableListOf()
+        private var interpolatedTrackIds: MutableList<Int> = mutableListOf()
         private var interpolatedAngles: MutableList<Float> = mutableListOf()
         private var blurredFrameBitmap: Bitmap? = null
         private var bodyOverlayBitmap: Bitmap? = null
@@ -961,7 +817,7 @@ class ScreenShieldService : Service() {
                 }
 
                 var needsAnotherFrame = false
-                val lerpFactor = 0.58f
+                val lerpFactor = 0.62f
                 for (i in targets.indices) {
                     val current = interpolatedRegions[i]
                     val target = targets[i]
@@ -1024,8 +880,10 @@ class ScreenShieldService : Service() {
             isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
+            targetTrackIds = emptyList()
             targetAngles = emptyList()
             interpolatedRegions.clear()
+            interpolatedTrackIds.clear()
             interpolatedAngles.clear()
             val oldBlurred = blurredFrameBitmap
             blurredFrameBitmap = null
@@ -1041,8 +899,10 @@ class ScreenShieldService : Service() {
             isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
+            targetTrackIds = emptyList()
             targetAngles = emptyList()
             interpolatedRegions.clear()
+            interpolatedTrackIds.clear()
             interpolatedAngles.clear()
             blurredFrameBitmap?.let { if (!it.isRecycled) it.recycle() }
             blurredFrameBitmap = null
@@ -1055,6 +915,7 @@ class ScreenShieldService : Service() {
 
         fun updateOverlayFrame(
             newRegions: List<RectF>,
+            newTrackIds: List<Int>,
             newAnglesDeg: List<Float>,
             style: BlurStyle,
             target: BlurTarget,
@@ -1094,7 +955,7 @@ class ScreenShieldService : Service() {
             }
 
             applyHardwareRenderEffectIfSupported()
-            updateTargetsWithInterpolation(newRegions, newAnglesDeg)
+            updateTargetsWithInterpolation(newRegions, newTrackIds, newAnglesDeg)
             if ((newRegions.isNotEmpty() || bodyOverlayBitmap != null) && visibility != VISIBLE) {
                 visibility = VISIBLE
             }
@@ -1122,14 +983,18 @@ class ScreenShieldService : Service() {
 
         private fun updateTargetsWithInterpolation(
             newRegions: List<RectF>,
+            newTrackIds: List<Int>,
             newAnglesDeg: List<Float>
         ) {
             val nextTargets = newRegions.map { RectF(it) }
+            val nextIds = nextTargets.indices.map { idx -> newTrackIds.getOrElse(idx) { -1 - idx } }
             val nextAngles = nextTargets.indices.map { idx -> newAnglesDeg.getOrElse(idx) { 0f } }
             if (nextTargets.isEmpty()) {
                 targetRegions = emptyList()
+                targetTrackIds = emptyList()
                 targetAngles = emptyList()
                 interpolatedRegions.clear()
+                interpolatedTrackIds.clear()
                 interpolatedAngles.clear()
                 isInterpolating = false
                 removeCallbacks(interpolationRunnable)
@@ -1137,16 +1002,28 @@ class ScreenShieldService : Service() {
             }
 
             val previous = interpolatedRegions.toMutableList()
+            val prevIds = interpolatedTrackIds.toMutableList()
             val prevAngles = interpolatedAngles.toMutableList()
             val matchedStarts = mutableListOf<RectF>()
             val matchedStartAngles = mutableListOf<Float>()
             val refDim = min(width, height).coerceAtLeast(720)
-            val maxMatchDist = refDim * 0.40f
-            val snapJumpDist = refDim * 0.22f
+            val maxMatchDist = refDim * 0.45f
+            val snapJumpDist = refDim * 0.28f
 
             for (targetIdx in nextTargets.indices) {
                 val target = nextTargets[targetIdx]
+                val targetId = nextIds[targetIdx]
                 val targetAngle = nextAngles[targetIdx]
+
+                // Prefer exact persistent trackId lock so L/R video motion stays glued to the same person
+                val idMatchIdx = if (targetId >= 0) prevIds.indexOf(targetId) else -1
+                if (idMatchIdx >= 0) {
+                    matchedStarts.add(RectF(previous.removeAt(idMatchIdx)))
+                    prevIds.removeAt(idMatchIdx)
+                    matchedStartAngles.add(prevAngles.removeAt(idMatchIdx))
+                    continue
+                }
+
                 var bestIdx = -1
                 var bestDist = maxMatchDist
                 for (i in previous.indices) {
@@ -1163,10 +1040,12 @@ class ScreenShieldService : Service() {
                 }
                 if (bestIdx >= 0 && bestDist <= snapJumpDist) {
                     matchedStarts.add(RectF(previous.removeAt(bestIdx)))
+                    prevIds.removeAt(bestIdx)
                     matchedStartAngles.add(prevAngles.removeAt(bestIdx))
                 } else {
                     if (bestIdx >= 0) {
                         previous.removeAt(bestIdx)
+                        prevIds.removeAt(bestIdx)
                         prevAngles.removeAt(bestIdx)
                     }
                     // Brand-new entrant or large jump: render immediately at target with zero lerp delay
@@ -1176,8 +1055,10 @@ class ScreenShieldService : Service() {
             }
 
             targetRegions = nextTargets
+            targetTrackIds = nextIds
             targetAngles = nextAngles
             interpolatedRegions = matchedStarts
+            interpolatedTrackIds = nextIds.toMutableList()
             interpolatedAngles = matchedStartAngles
             val needsSmoothing = targetRegions.indices.any { i ->
                 val c = interpolatedRegions[i]

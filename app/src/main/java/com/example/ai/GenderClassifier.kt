@@ -24,7 +24,8 @@ import java.util.concurrent.Executors
 
 data class GenderPrediction(
     val gender: DetectedGender,
-    val femaleConfidence: Float
+    val femaleConfidence: Float,
+    val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f
 )
 
 interface GenderClassifier : AutoCloseable {
@@ -72,14 +73,14 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     override suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction =
         withContext(litertDispatcher) {
             if (faceCrop.width < 12 || faceCrop.height < 12) {
-                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
             }
             if (!initAttempted) {
                 initModelOnExecutor()
             }
             val model = compiledModel
             if (!modelAvailable || model == null || inputs.isEmpty() || outputs.isEmpty()) {
-                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
             }
 
             try {
@@ -88,7 +89,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 model.run(inputs, outputs)
                 val rawScores = outputs[0].readFloat()
                 if (rawScores.size < 2) {
-                    return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+                    return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
                 }
                 val rawMale = rawScores[0]
                 val rawFemale = rawScores[1]
@@ -108,13 +109,13 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     if (expSum > 1e-6f) (expFemale / expSum).coerceIn(0f, 1f) else 0.5f
                 }
                 val gender = when {
-                    femaleProb >= 0.56f -> DetectedGender.FEMALE
-                    femaleProb <= 0.44f -> DetectedGender.MALE
+                    femaleProb >= 0.53f -> DetectedGender.FEMALE
+                    femaleProb <= 0.47f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
-                GenderPrediction(gender = gender, femaleConfidence = femaleProb)
+                GenderPrediction(gender = gender, femaleConfidence = femaleProb, hasModelScore = true)
             } catch (_: Throwable) {
-                GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
+                GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
             }
         }
 

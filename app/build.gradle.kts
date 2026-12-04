@@ -125,6 +125,7 @@ dependencies {
   // implementation(libs.retrofit)
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
+  implementation(libs.mlkit.image.labeling)
   implementation(libs.litert)
   implementation(libs.litert.gpu)
   // implementation(libs.play.billing.ktx)

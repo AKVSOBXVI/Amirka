@@ -12,11 +12,14 @@ import android.graphics.PorterDuffXfermode
 import android.graphics.Rect
 import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
+import com.example.ai.AnimalExclusionFilter
 import com.example.ai.BlurRenderer
 import com.example.ai.FrameSceneAnalyzer
+import com.example.ai.GenderPrediction
 import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
 import com.example.ai.SceneChangeType
+import com.example.ai.SubjectLabelScore
 import com.example.data.ProtectedAppsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -413,6 +416,113 @@ class PersonTrackingAndBlurTest {
 
         val womenAndMen = PersonDetectorEngine.filterFacesByPersonFilter(both, PersonFilter.WOMEN_AND_MEN)
         assertEquals(2, womenAndMen.size)
+    }
+
+    @Test
+    fun genderClassificationHysteresisPreventsFlickeringBetweenMenAndWomen() {
+        val frame1 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.84f, hasModelScore = true)
+        )
+        assertEquals(DetectedGender.FEMALE, frame1.latchedGender)
+
+        // Momentary borderline angled frame (0.49f) must NOT flip latched FEMALE to MALE or UNKNOWN
+        val frame2 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = frame1,
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.49f, hasModelScore = true)
+        )
+        assertEquals(DetectedGender.FEMALE, frame2.latchedGender)
+
+        // Failed single crop must preserve the previous track gender lock
+        val frame3 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = frame2,
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.50f, hasModelScore = false)
+        )
+        assertEquals(DetectedGender.FEMALE, frame3.latchedGender)
+
+        // Subtle male-leaning score (0.48f) must NOT pass WOMEN_ONLY filter
+        val subtleMan = DetectedFaceRegion(10, RectF(0f, 0f, 40f, 40f), gender = DetectedGender.UNKNOWN, femaleConfidence = 0.48f)
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleMan, PersonFilter.WOMEN_ONLY))
+        assertTrue(PersonDetectorEngine.shouldBlurRegion(subtleMan, PersonFilter.MEN_ONLY))
+    }
+
+    @Test
+    fun animalExclusionFilterRejectsAnimalsAndPetsWhilePreservingHumans() {
+        assertTrue(
+            AnimalExclusionFilter.isAnimalOrNonHumanLabels(
+                listOf(SubjectLabelScore("Dog", 0.88f), SubjectLabelScore("Pet", 0.81f), SubjectLabelScore("Mammal", 0.72f))
+            )
+        )
+        assertTrue(
+            AnimalExclusionFilter.isAnimalOrNonHumanLabels(
+                listOf(SubjectLabelScore("Cat", 0.79f), SubjectLabelScore("Animal", 0.70f))
+            )
+        )
+        assertTrue(
+            AnimalExclusionFilter.isAnimalOrNonHumanLabels(
+                listOf(SubjectLabelScore("Wildlife", 0.65f), SubjectLabelScore("Mammal", 0.61f))
+            )
+        )
+
+        // Humans wearing coats/fashion or with "cat"-containing non-animal context must NEVER be rejected
+        assertFalse(
+            AnimalExclusionFilter.isAnimalOrNonHumanLabels(
+                listOf(SubjectLabelScore("Person", 0.91f), SubjectLabelScore("Face", 0.85f), SubjectLabelScore("Clothing", 0.76f))
+            )
+        )
+        assertFalse(
+            AnimalExclusionFilter.isAnimalOrNonHumanLabels(
+                listOf(SubjectLabelScore("Education", 0.82f), SubjectLabelScore("Smile", 0.74f))
+            )
+        )
+    }
+
+    @Test
+    fun sharedTargetExtractorProducesHorizontalEyeStripAndRespectsEmptyAnimalClearedFrames() {
+        val emptyDetection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = emptyList(),
+            personCoveragePercent = 0,
+            detectedFacesCount = 0,
+            processingTimeMs = 5L
+        )
+        val none = PersonMotionTracker.extractTargetBounds(
+            result = emptyDetection,
+            target = BlurTarget.FULL_PERSON,
+            frameWidth = 480,
+            frameHeight = 320,
+            allowSilhouetteFallback = true
+        )
+        assertTrue(none.normalizedBounds.isEmpty())
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 9,
+            bounds = RectF(180f, 80f, 280f, 180f),
+            leftEyeCenter = PointF(208f, 118f),
+            rightEyeCenter = PointF(252f, 122f),
+            eyeWidth = 22f,
+            eyeHeight = 12f,
+            headEulerAngleZ = 4f,
+            headEulerAngleY = 24f
+        )
+        val eyeResult = PersonMotionTracker.extractTargetBounds(
+            result = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(faceRegion.bounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 4L,
+                faceRegions = listOf(faceRegion)
+            ),
+            target = BlurTarget.EYES_ONLY,
+            frameWidth = 480,
+            frameHeight = 320,
+            allowSilhouetteFallback = false
+        )
+        assertEquals(1, eyeResult.normalizedBounds.size)
+        assertEquals(1, eyeResult.eyeAnglesDeg.size)
+        assertTrue("Eye strip should be wider than tall", eyeResult.normalizedBounds[0].width() > eyeResult.normalizedBounds[0].height())
+        assertTrue("Eye angle should follow slight inter-eye tilt", eyeResult.eyeAnglesDeg[0] > 0f)
     }
 
     @Test

@@ -3,9 +3,18 @@ package com.example.ai
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.os.SystemClock
+import com.example.domain.model.BlurTarget
+import com.example.domain.model.DetectionMaskResult
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+
+data class TargetExtractionResult(
+    val normalizedBounds: List<RectF>,
+    val eyeAnglesDeg: List<Float>
+)
 
 data class TrackedPersonRegion(
     val trackId: Int,
@@ -189,10 +198,13 @@ class PersonMotionTracker(
         if (iou <= 0f && dist > maxDist) return 0f
 
         val proximity = (1f - (dist / (maxDist + 0.08f))).coerceIn(0f, 1f)
+        val areaA = max(1e-5f, a.width() * a.height())
+        val areaB = max(1e-5f, b.width() * b.height())
+        val sizeRatio = min(areaA, areaB) / max(areaA, areaB)
         return if (iou > 0f) {
-            iou * 0.52f + proximity * 0.48f
+            iou * 0.48f + proximity * 0.44f + sizeRatio * 0.08f
         } else {
-            proximity * 0.48f
+            proximity * 0.44f + sizeRatio * 0.06f
         }
     }
 
@@ -287,6 +299,173 @@ class PersonMotionTracker(
                 }
             }
             return blobs
+        }
+
+        /**
+         * Extracts normalized [0..1] target regions (horizontal eye strip, padded face, or full person)
+         * identically across live Screen Shield, live video preview, browser scan, and video export.
+         */
+        fun extractTargetBounds(
+            result: DetectionMaskResult,
+            target: BlurTarget,
+            frameWidth: Int,
+            frameHeight: Int,
+            allowSilhouetteFallback: Boolean
+        ): TargetExtractionResult {
+            val w = frameWidth.coerceAtLeast(1).toFloat()
+            val h = frameHeight.coerceAtLeast(1).toFloat()
+            val normalizedDetections = mutableListOf<RectF>()
+            val detectedAnglesDeg = mutableListOf<Float>()
+
+            when (target) {
+                BlurTarget.EYES_ONLY -> {
+                    if (result.faceRegions.isNotEmpty()) {
+                        for (region in result.faceRegions) {
+                            val left = region.leftEyeCenter
+                            val right = region.rightEyeCenter
+                            val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
+                            if (left != null && right != null) {
+                                val dx = right.x - left.x
+                                val dy = right.y - left.y
+                                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                    .coerceAtLeast(region.bounds.width() * 0.34f)
+                                val midX = (left.x + right.x) * 0.5f
+                                val midY = (left.y + right.y) * 0.5f
+                                val halfW = max(dist * 1.05f, region.bounds.width() * 0.46f) * yawScale
+                                val halfH = max(
+                                    dist * 0.38f,
+                                    max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
+                                )
+                                val angle = if (abs(dx) > 4f) {
+                                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                                        .coerceIn(-35f, 35f)
+                                } else {
+                                    region.headEulerAngleZ.coerceIn(-35f, 35f)
+                                }
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((midX - halfW) / w).coerceIn(0f, 1f),
+                                        ((midY - halfH) / h).coerceIn(0f, 1f),
+                                        ((midX + halfW) / w).coerceIn(0f, 1f),
+                                        ((midY + halfH) / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(angle)
+                            } else if (left != null || right != null) {
+                                val visibleEye = left ?: right!!
+                                val halfW = region.bounds.width() * 0.46f * yawScale
+                                val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
+                                val shift = if (left != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
+                                val midX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((midX - halfW) / w).coerceIn(0f, 1f),
+                                        ((visibleEye.y - halfH) / h).coerceIn(0f, 1f),
+                                        ((midX + halfW) / w).coerceIn(0f, 1f),
+                                        ((visibleEye.y + halfH) / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                            } else {
+                                val b = region.bounds
+                                val eyeY = b.top + b.height() * 0.39f
+                                val halfW = b.width() * 0.46f * yawScale
+                                val halfH = b.height() * 0.145f
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((b.centerX() - halfW) / w).coerceIn(0f, 1f),
+                                        ((eyeY - halfH) / h).coerceIn(0f, 1f),
+                                        ((b.centerX() + halfW) / w).coerceIn(0f, 1f),
+                                        ((eyeY + halfH) / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                            }
+                        }
+                    } else if (allowSilhouetteFallback && result.maskBitmap != null) {
+                        val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.08f)
+                        for (blob in blobs) {
+                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
+                            val headHeight = if (isCloseUpOrBust) {
+                                min(blob.height() * 0.78f, blob.width() * 1.25f)
+                            } else {
+                                min(blob.height() * 0.40f, blob.width() * 1.20f)
+                            }
+                            val eyeTop = (blob.top + headHeight * 0.22f).coerceIn(0f, 1f)
+                            val eyeBottom = (blob.top + headHeight * 0.50f).coerceIn(eyeTop + 0.03f, 1f)
+                            normalizedDetections.add(RectF(blob.left, eyeTop, blob.right, eyeBottom))
+                            detectedAnglesDeg.add(0f)
+                        }
+                    }
+                }
+
+                BlurTarget.FULL_FACE -> {
+                    if (result.faceBounds.isNotEmpty()) {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((face.left - padW) / w).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                    ((face.right + padW) / w).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                )
+                            )
+                            detectedAnglesDeg.add(0f)
+                        }
+                    } else if (allowSilhouetteFallback && result.maskBitmap != null) {
+                        val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.16f)
+                        for (blob in blobs) {
+                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
+                            val headHeight = if (isCloseUpOrBust) {
+                                min(blob.height() * 0.78f, blob.width() * 1.25f)
+                            } else {
+                                min(blob.height() * 0.40f, blob.width() * 1.20f)
+                            }
+                            normalizedDetections.add(
+                                RectF(
+                                    blob.left,
+                                    blob.top,
+                                    blob.right,
+                                    (blob.top + headHeight).coerceIn(blob.top + 0.04f, blob.bottom)
+                                )
+                            )
+                            detectedAnglesDeg.add(0f)
+                        }
+                    }
+                }
+
+                BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> {
+                    if (result.maskBitmap != null) {
+                        val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.20f)
+                        normalizedDetections.addAll(blobs)
+                        repeat(blobs.size) { detectedAnglesDeg.add(0f) }
+                    }
+                    if (target == BlurTarget.PERSONS_AND_FACES || result.maskBitmap == null) {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((face.left - padW) / w).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                    ((face.right + padW) / w).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                )
+                            )
+                            detectedAnglesDeg.add(0f)
+                        }
+                    }
+                }
+            }
+
+            return TargetExtractionResult(
+                normalizedBounds = normalizedDetections,
+                eyeAnglesDeg = detectedAnglesDeg
+            )
         }
     }
 }
