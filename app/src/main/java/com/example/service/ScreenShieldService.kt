@@ -52,6 +52,7 @@ import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
+import com.example.domain.model.PowerProfile
 import com.example.domain.model.ScreenShieldStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -65,10 +66,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 class ScreenShieldService : Service() {
@@ -133,6 +136,9 @@ class ScreenShieldService : Service() {
 
     @Volatile
     private var frameSignal: CompletableDeferred<Unit>? = null
+
+    @Volatile
+    private var hasActiveDetections: Boolean = false
 
     private var screenWidth = 1080
     private var screenHeight = 1920
@@ -298,6 +304,10 @@ class ScreenShieldService : Service() {
         )
 
         _status.value = ScreenShieldStatus.Active(isPaused = false, detectedRegions = 0, lastScanMs = 0L)
+        serviceScope.launch {
+            val s = currentSettings
+            detector.warmUp(s.blurTarget, s.powerProfile, s.personFilter)
+        }
         startScanLoop()
     }
 
@@ -305,19 +315,31 @@ class ScreenShieldService : Service() {
         scanJob?.cancel()
         scanJob = serviceScope.launch {
             while (isActive) {
-                val interval = currentSettings.powerProfile.shieldIntervalMs
+                val loopStartMs = SystemClock.elapsedRealtime()
+                val settingsSnapshot = currentSettings
                 if (!isPaused) {
                     runSingleScreenScan()
                 }
-                delay(interval)
+                val scanDurationMs = SystemClock.elapsedRealtime() - loopStartMs
+                val targetPeriodMs = if (hasActiveDetections) {
+                    settingsSnapshot.powerProfile.shieldIntervalMs
+                } else {
+                    when (settingsSnapshot.powerProfile) {
+                        PowerProfile.BATTERY_SAVER -> 75L
+                        PowerProfile.BALANCED -> 38L
+                        PowerProfile.HIGH_PRECISION -> 22L
+                    }
+                }
+                val sleepMs = (targetPeriodMs - scanDurationMs).coerceAtLeast(14L)
+                delay(sleepMs)
             }
         }
     }
 
     private val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
     private val sceneAnalyzer = FrameSceneAnalyzer(
-        staticThreshold = 1.8f,
-        sceneCutThreshold = 26.0f
+        staticThreshold = 1.6f,
+        sceneCutThreshold = 25.0f
     )
     private var lastFullScanTimestampMs = 0L
 
@@ -372,9 +394,9 @@ class ScreenShieldService : Service() {
             if (
                 sceneChange == SceneChangeType.STATIC &&
                 hadActiveOverlay &&
-                (nowMs - lastFullScanTimestampMs) < 900L
+                (nowMs - lastFullScanTimestampMs) < 240L
             ) {
-                // Underlying scene has not changed meaningfully; keep existing held blur undisturbed
+                // Underlying scene has not changed meaningfully; keep existing held blur undisturbed briefly
                 return
             }
 
@@ -528,6 +550,7 @@ class ScreenShieldService : Service() {
 
             result.maskBitmap?.recycle()
 
+            hasActiveDetections = regions.isNotEmpty() || result.hasDetectedPeople
             val elapsed = SystemClock.elapsedRealtime() - nowMs
             val frameForUi = blurredFrameForOverlay
             val bodyForUi = bodyOverlayBitmap
@@ -535,7 +558,7 @@ class ScreenShieldService : Service() {
             blurredFrameForOverlay = null
             bodyOverlayBitmap = null
 
-            mainHandler.post {
+            withContext(Dispatchers.Main) {
                 val view = overlayView
                 if (!isPaused && view != null) {
                     view.updateOverlayFrame(
@@ -808,6 +831,9 @@ class ScreenShieldService : Service() {
 
             applyHardwareRenderEffectIfSupported()
             updateTargetsWithInterpolation(newRegions)
+            if ((newRegions.isNotEmpty() || bodyOverlayBitmap != null) && visibility != VISIBLE) {
+                visibility = VISIBLE
+            }
             invalidate()
         }
 
@@ -842,7 +868,9 @@ class ScreenShieldService : Service() {
 
             val previous = interpolatedRegions.toMutableList()
             val matchedStarts = mutableListOf<RectF>()
-            val maxMatchDist = max(width, height).coerceAtLeast(1080) * 0.45f
+            val refDim = min(width, height).coerceAtLeast(720)
+            val maxMatchDist = refDim * 0.24f
+            val snapJumpDist = refDim * 0.14f
 
             for (target in nextTargets) {
                 var bestIdx = -1
@@ -853,23 +881,37 @@ class ScreenShieldService : Service() {
                         (candidate.centerX() - target.centerX()).toDouble(),
                         (candidate.centerY() - target.centerY()).toDouble()
                     ).toFloat()
-                    if (dist < bestDist) {
+                    val overlaps = RectF.intersects(candidate, target)
+                    if ((overlaps || dist < maxMatchDist) && dist < bestDist) {
                         bestDist = dist
                         bestIdx = i
                     }
                 }
-                if (bestIdx >= 0) {
+                if (bestIdx >= 0 && bestDist <= snapJumpDist) {
                     matchedStarts.add(RectF(previous.removeAt(bestIdx)))
                 } else {
+                    if (bestIdx >= 0) previous.removeAt(bestIdx)
+                    // Brand-new entrant or large jump: render immediately at target with zero lerp delay
                     matchedStarts.add(RectF(target))
                 }
             }
 
             targetRegions = nextTargets
             interpolatedRegions = matchedStarts
-            if (!isInterpolating) {
+            val needsSmoothing = targetRegions.indices.any { i ->
+                val c = interpolatedRegions[i]
+                val t = targetRegions[i]
+                abs(t.left - c.left) > 0.75f ||
+                    abs(t.top - c.top) > 0.75f ||
+                    abs(t.right - c.right) > 0.75f ||
+                    abs(t.bottom - c.bottom) > 0.75f
+            }
+            if (needsSmoothing && !isInterpolating) {
                 isInterpolating = true
                 postOnAnimation(interpolationRunnable)
+            } else if (!needsSmoothing) {
+                isInterpolating = false
+                removeCallbacks(interpolationRunnable)
             }
         }
 

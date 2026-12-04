@@ -22,6 +22,7 @@ data class GenderPrediction(
 )
 
 interface GenderClassifier : AutoCloseable {
+    suspend fun warmUp() {}
     suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction
 }
 
@@ -49,6 +50,14 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
     private val pixelBuffer = IntArray(INPUT_WIDTH * INPUT_HEIGHT)
     private val floatInput = FloatArray(INPUT_ELEMS)
+
+    override suspend fun warmUp() {
+        withContext(litertDispatcher) {
+            if (!initAttempted) {
+                initModelOnExecutor()
+            }
+        }
+    }
 
     override suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction =
         withContext(litertDispatcher) {

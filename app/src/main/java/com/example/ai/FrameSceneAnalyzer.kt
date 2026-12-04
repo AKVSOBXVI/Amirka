@@ -33,14 +33,20 @@ class FrameSceneAnalyzer(
         if (prev == null) return SceneChangeType.SCENE_CUT
 
         var totalDiff = 0
+        var maxCellDiff = 0
         for (i in 0 until 64) {
-            totalDiff += abs(signature[i] - prev[i])
+            val diff = abs(signature[i] - prev[i])
+            totalDiff += diff
+            if (diff > maxCellDiff) {
+                maxCellDiff = diff
+            }
         }
         val meanDiff = totalDiff / 64f
 
         return when {
             meanDiff >= sceneCutThreshold -> SceneChangeType.SCENE_CUT
-            meanDiff < staticThreshold -> SceneChangeType.STATIC
+            // Even if global mean change is small, a localized subject entering 1-2 blocks must trigger MOTION immediately
+            meanDiff < staticThreshold && maxCellDiff < 8 -> SceneChangeType.STATIC
             else -> SceneChangeType.MOTION
         }
     }

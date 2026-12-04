@@ -64,7 +64,7 @@ class PersonMotionTracker(
 
         for (existing in activeTracks) {
             var bestIdx = -1
-            var bestScore = 0.10f
+            var bestScore = 0.22f
 
             for (i in unmatchedDetections.indices) {
                 val candidate = unmatchedDetections[i]
@@ -83,19 +83,24 @@ class PersonMotionTracker(
                 val dh = abs(matched.height() - existing.bounds.height())
                 val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
 
-                // Adaptive EMA alpha: suppress micro-jitter (< 1.5% frame), track real motion smoothly
+                // Snap immediately on large motion / re-acquisition; apply EMA only to small steady motion
                 val alpha = when {
+                    existing.framesMissed > 0 || displacement >= 0.12f -> 1.0f
                     displacement < 0.014f -> 0.36f
-                    displacement < 0.050f -> 0.68f
-                    else -> 0.88f
+                    displacement < 0.050f -> 0.72f
+                    else -> 0.90f
                 }
 
-                val smoothedBounds = RectF(
-                    existing.bounds.left + (matched.left - existing.bounds.left) * alpha,
-                    existing.bounds.top + (matched.top - existing.bounds.top) * alpha,
-                    existing.bounds.right + (matched.right - existing.bounds.right) * alpha,
-                    existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
-                )
+                val smoothedBounds = if (alpha >= 0.99f) {
+                    RectF(matched)
+                } else {
+                    RectF(
+                        existing.bounds.left + (matched.left - existing.bounds.left) * alpha,
+                        existing.bounds.top + (matched.top - existing.bounds.top) * alpha,
+                        existing.bounds.right + (matched.right - existing.bounds.right) * alpha,
+                        existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
+                    )
+                }
                 val smoothVx = existing.velocityX * 0.45f + dx * 0.55f
                 val smoothVy = existing.velocityY * 0.45f + dy * 0.55f
 
@@ -138,7 +143,7 @@ class PersonMotionTracker(
             }
         }
 
-        // Start new tracks for remaining unmatched detections
+        // Start new tracks for remaining unmatched detections immediately at full coordinates
         for (newRect in unmatchedDetections) {
             updatedTracks.add(
                 TrackedPersonRegion(
@@ -171,8 +176,9 @@ class PersonMotionTracker(
         val dx = a.centerX() - b.centerX()
         val dy = a.centerY() - b.centerY()
         val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-        val proximity = (1f - (dist / 0.42f)).coerceIn(0f, 1f)
+        if (iou <= 0f && dist > 0.22f) return 0f
 
+        val proximity = (1f - (dist / 0.35f)).coerceIn(0f, 1f)
         return iou * 0.65f + proximity * 0.35f
     }
 

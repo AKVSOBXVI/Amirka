@@ -321,6 +321,38 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
+    fun sceneAnalyzerDetectsLocalizedNewSubjectEntryEvenOnStaticBackground() {
+        val analyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 25.0f)
+        val background = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 210, 210))
+        }
+        assertEquals(SceneChangeType.SCENE_CUT, analyzer.analyze(background))
+        assertEquals(SceneChangeType.STATIC, analyzer.analyze(background))
+
+        // A small face/person enters in just ~6% of the frame while 94% stays static
+        val personEntersCorner = background.copy(Bitmap.Config.ARGB_8888, true)
+        Canvas(personEntersCorner).drawRect(4f, 4f, 18f, 20f, Paint().apply { color = Color.rgb(30, 30, 30) })
+        assertEquals(SceneChangeType.MOTION, analyzer.analyze(personEntersCorner))
+    }
+
+    @Test
+    fun motionTrackerRendersNewEntrantOnFirstFrameWithoutDraggingOldTrack() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+        val personA = RectF(0.05f, 0.20f, 0.25f, 0.70f)
+        val frame1 = tracker.update(listOf(personA), nowElapsedMs = 1000L)
+        assertEquals(1, frame1.size)
+
+        // Person A leaves and a new person B enters far on the right on the very next frame
+        val personB = RectF(0.72f, 0.22f, 0.90f, 0.72f)
+        val frame2 = tracker.update(listOf(personB), nowElapsedMs = 1040L)
+        val newTrack = frame2.firstOrNull { it.bounds.centerX() > 0.6f }
+        assertNotNull(newTrack)
+        // Must snap directly to Person B's exact coordinates on frame 1 (no EMA drag toward Person A)
+        assertEquals(personB.left, newTrack!!.bounds.left, 0.001f)
+        assertEquals(personB.right, newTrack.bounds.right, 0.001f)
+    }
+
+    @Test
     fun protectedAppsRepositoryListsAllTargetPlatformsHonestly() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val repo = ProtectedAppsRepository(context)

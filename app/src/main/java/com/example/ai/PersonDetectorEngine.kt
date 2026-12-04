@@ -44,6 +44,7 @@ class PersonDetectorEngine(
 
     @Volatile private var singleSegInitialized = false
     @Volatile private var streamSegInitialized = false
+    @Volatile private var fastBoxFaceInitialized = false
     @Volatile private var streamFaceInitialized = false
     @Volatile private var accurateFaceInitialized = false
 
@@ -69,13 +70,30 @@ class PersonDetectorEngine(
         Segmentation.getClient(options)
     }
 
+    /**
+     * Ultra-fast multi-face box detector for real-time video/Screen Shield without contour head overhead,
+     * allowing simultaneous rapid detection of multiple faces (both men and women) on the very first frame.
+     */
+    private val fastBoxFaceDetector: FaceDetector by lazy {
+        fastBoxFaceInitialized = true
+        val options = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setMinFaceSize(0.03f)
+            .enableTracking()
+            .build()
+        FaceDetection.getClient(options)
+    }
+
     private val streamFaceDetector: FaceDetector by lazy {
         streamFaceInitialized = true
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setMinFaceSize(0.04f)
             .enableTracking()
             .build()
@@ -88,11 +106,56 @@ class PersonDetectorEngine(
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setMinFaceSize(0.03f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
+    }
+
+    suspend fun warmUp(
+        target: BlurTarget,
+        powerProfile: PowerProfile,
+        personFilter: PersonFilter
+    ) = withContext(Dispatchers.Default) {
+        val dummy = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        try {
+            val image = InputImage.fromBitmap(dummy, 0)
+            coroutineScope {
+                val faceJob = async {
+                    runCatching {
+                        selectFaceDetector(target, powerProfile, streamMode = true).process(image).awaitResult()
+                    }
+                }
+                val segJob = if (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES) {
+                    async { runCatching { streamSegmenter.process(image).awaitResult() } }
+                } else {
+                    null
+                }
+                val genderJob = if (personFilter != PersonFilter.WOMEN_AND_MEN) {
+                    async { runCatching { genderClassifier?.warmUp() } }
+                } else {
+                    null
+                }
+                faceJob.await()
+                segJob?.await()
+                genderJob?.await()
+            }
+        } finally {
+            dummy.recycle()
+        }
+    }
+
+    private fun selectFaceDetector(
+        target: BlurTarget,
+        powerProfile: PowerProfile,
+        streamMode: Boolean
+    ): FaceDetector = when {
+        !streamMode -> accurateFaceDetector
+        target == BlurTarget.EYES_ONLY && powerProfile == PowerProfile.HIGH_PRECISION -> accurateFaceDetector
+        target == BlurTarget.EYES_ONLY -> streamFaceDetector
+        powerProfile == PowerProfile.HIGH_PRECISION -> fastBoxFaceDetector
+        else -> fastBoxFaceDetector
     }
 
     suspend fun detect(
@@ -147,11 +210,7 @@ class PersonDetectorEngine(
 
                 val faceDeferred = if (runFaces) {
                     async {
-                        val detector = if (powerProfile == PowerProfile.HIGH_PRECISION) {
-                            accurateFaceDetector
-                        } else {
-                            streamFaceDetector
-                        }
+                        val detector = selectFaceDetector(target, powerProfile, streamMode)
                         val faces = detector.process(inputImage).awaitResult()
                         extractFaceRegions(
                             faces = faces,
@@ -451,6 +510,7 @@ class PersonDetectorEngine(
     fun close() {
         if (singleSegInitialized) runCatching { singleImageSegmenter.close() }
         if (streamSegInitialized) runCatching { streamSegmenter.close() }
+        if (fastBoxFaceInitialized) runCatching { fastBoxFaceDetector.close() }
         if (streamFaceInitialized) runCatching { streamFaceDetector.close() }
         if (accurateFaceInitialized) runCatching { accurateFaceDetector.close() }
         runCatching { genderClassifier?.close() }
