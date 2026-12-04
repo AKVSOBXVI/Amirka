@@ -45,6 +45,7 @@ class PersonDetectorEngine(
     @Volatile private var singleSegInitialized = false
     @Volatile private var streamSegInitialized = false
     @Volatile private var fastBoxFaceInitialized = false
+    @Volatile private var fastEyeFaceInitialized = false
     @Volatile private var streamFaceInitialized = false
     @Volatile private var accurateFaceInitialized = false
 
@@ -80,6 +81,23 @@ class PersonDetectorEngine(
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setMinFaceSize(0.03f)
+            .enableTracking()
+            .build()
+        FaceDetection.getClient(options)
+    }
+
+    /**
+     * Fast landmark-only detector for real-time EYES_ONLY strip tracking without contour overhead,
+     * keeping horizontal eye coordinates responsive on fast-moving faces.
+     */
+    private val fastEyeLandmarkDetector: FaceDetector by lazy {
+        fastEyeFaceInitialized = true
+        val options = FaceDetectorOptions.Builder()
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setMinFaceSize(0.03f)
             .enableTracking()
@@ -150,9 +168,8 @@ class PersonDetectorEngine(
         streamMode: Boolean
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
-        target == BlurTarget.EYES_ONLY && powerProfile == PowerProfile.HIGH_PRECISION -> accurateFaceDetector
-        target == BlurTarget.EYES_ONLY -> streamFaceDetector
-        powerProfile == PowerProfile.HIGH_PRECISION -> fastBoxFaceDetector
+        target == BlurTarget.EYES_ONLY && powerProfile == PowerProfile.HIGH_PRECISION -> streamFaceDetector
+        target == BlurTarget.EYES_ONLY -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
     }
 
@@ -226,12 +243,12 @@ class PersonDetectorEngine(
                 var segResult = segDeferred?.await()
                 val allFaces = faceDeferred?.await().orEmpty()
 
-                // Continuous-lock fallback: if FULL_FACE temporarily loses a sideways/fast-moving face
+                // Continuous-lock fallback: if FULL_FACE or EYES_ONLY temporarily loses a sideways/fast-moving face
                 // during live tracking, run stream segmentation on the same scaled frame to stay locked.
                 if (
                     segResult == null &&
                     silhouetteFallbackWhenNoFaces &&
-                    target == BlurTarget.FULL_FACE &&
+                    (target == BlurTarget.FULL_FACE || target == BlurTarget.EYES_ONLY) &&
                     allFaces.isEmpty()
                 ) {
                     val mask = runCatching { streamSegmenter.process(inputImage).awaitResult() }.getOrNull()
@@ -379,6 +396,7 @@ class PersonDetectorEngine(
                     eyeWidth = eyeW,
                     eyeHeight = eyeH,
                     headEulerAngleZ = face.headEulerAngleZ,
+                    headEulerAngleY = face.headEulerAngleY,
                     gender = detectedGender,
                     femaleConfidence = femaleConfidence
                 )
@@ -525,6 +543,7 @@ class PersonDetectorEngine(
         if (singleSegInitialized) runCatching { singleImageSegmenter.close() }
         if (streamSegInitialized) runCatching { streamSegmenter.close() }
         if (fastBoxFaceInitialized) runCatching { fastBoxFaceDetector.close() }
+        if (fastEyeFaceInitialized) runCatching { fastEyeLandmarkDetector.close() }
         if (streamFaceInitialized) runCatching { streamFaceDetector.close() }
         if (accurateFaceInitialized) runCatching { accurateFaceDetector.close() }
         runCatching { genderClassifier?.close() }

@@ -43,6 +43,7 @@ data class DetectedFaceRegion(
     val eyeWidth: Float = 0f,
     val eyeHeight: Float = 0f,
     val headEulerAngleZ: Float = 0f,
+    val headEulerAngleY: Float = 0f,
     val gender: DetectedGender = DetectedGender.UNKNOWN,
     val femaleConfidence: Float = 0.5f
 )

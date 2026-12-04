@@ -169,6 +169,75 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
+    fun shieldOverlayRendererHorizontalEyeStripHasSoftFeatheredEdgesAndZeroSquareCorners() {
+        val w = 200
+        val h = 200
+        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val blurredBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(40, 120, 95))
+        }
+        val rect = RectF(40f, 80f, 160f, 116f)
+
+        ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = rect,
+            viewW = w.toFloat(),
+            viewH = h.toFloat(),
+            blurredBmp = blurredBmp,
+            baseColor = Color.rgb(18, 28, 30),
+            centerAlpha = 236,
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            },
+            fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG),
+            srcRect = Rect(),
+            gradMatrix = Matrix(),
+            isHorizontalBand = true,
+            angleDeg = 12f
+        )
+
+        // Center of the horizontal eye strip (eye bridge + pupils) must be opaque blur
+        val centerAlpha = Color.alpha(output.getPixel(100, 98))
+        assertTrue("Center horizontal strip should be opaque, alpha=$centerAlpha", centerAlpha >= 245)
+
+        // Outer corners and perimeter outside the feathered band must remain completely transparent
+        assertEquals(0, Color.alpha(output.getPixel(35, 72)))
+        assertEquals(0, Color.alpha(output.getPixel(165, 72)))
+        assertEquals(0, Color.alpha(output.getPixel(35, 124)))
+        assertEquals(0, Color.alpha(output.getPixel(165, 124)))
+    }
+
+    @Test
+    fun motionTrackerFollowsRapidLeftRightHorizontalMovementWithoutDropping() {
+        val tracker = PersonMotionTracker()
+
+        // Start left -> fast move right -> brief sideways miss -> reverse back left
+        val f1 = tracker.update(listOf(RectF(0.12f, 0.34f, 0.30f, 0.44f)), nowElapsedMs = 1000L)
+        assertEquals(1, f1.size)
+        val trackId = f1.first().trackId
+
+        val f2 = tracker.update(listOf(RectF(0.38f, 0.34f, 0.56f, 0.44f)), nowElapsedMs = 1050L)
+        assertEquals(1, f2.size)
+        assertEquals(trackId, f2.first().trackId)
+        assertTrue("Moving right should produce positive velocityX", f2.first().velocityX > 0f)
+        assertEquals(0.38f, f2.first().bounds.left, 0.001f)
+
+        // Brief sideways head turn miss (within default 1200ms hold)
+        val miss = tracker.update(emptyList(), nowElapsedMs = 1250L)
+        assertEquals(1, miss.size)
+        assertEquals(trackId, miss.first().trackId)
+
+        // Person reverses back left
+        val f3 = tracker.update(listOf(RectF(0.20f, 0.35f, 0.38f, 0.45f)), nowElapsedMs = 1320L)
+        assertEquals(1, f3.size)
+        assertEquals(trackId, f3.first().trackId)
+        assertEquals(0, f3.first().framesMissed)
+        assertEquals(0.20f, f3.first().bounds.left, 0.001f)
+    }
+
+    @Test
     fun frameSceneAnalyzerOutsideRegionsIgnoresBlurMaskAndDetectsExteriorCuts() {
         val analyzer = FrameSceneAnalyzer(staticThreshold = 1.3f, sceneCutThreshold = 34.0f)
         val base = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
@@ -270,8 +339,9 @@ class PersonTrackingAndBlurTest {
             intensity = 0.95f
         )
 
-        // Eye centers must be blurred/covered
+        // Eye centers and bridge between both eyes must form one continuous horizontal strip
         assertNotEquals(Color.rgb(220, 180, 150), output.getPixel(64, 64))
+        assertNotEquals(Color.rgb(220, 180, 150), output.getPixel(80, 64))
         assertNotEquals(Color.rgb(220, 180, 150), output.getPixel(96, 64))
         // Lower chin/mouth area of the same face must stay completely clear
         assertEquals(Color.rgb(220, 180, 150), output.getPixel(80, 118))

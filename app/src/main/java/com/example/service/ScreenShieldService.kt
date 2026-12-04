@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ComposeShader
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PixelFormat
@@ -71,6 +73,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -365,9 +368,9 @@ class ScreenShieldService : Service() {
                 val scanDurationMs = SystemClock.elapsedRealtime() - loopStartMs
                 val targetPeriodMs = if (hasActiveDetections) {
                     when (settingsSnapshot.powerProfile) {
-                        PowerProfile.BATTERY_SAVER -> 90L
-                        PowerProfile.BALANCED -> 60L
-                        PowerProfile.HIGH_PRECISION -> 45L
+                        PowerProfile.BATTERY_SAVER -> 55L
+                        PowerProfile.BALANCED -> 40L
+                        PowerProfile.HIGH_PRECISION -> 32L
                     }
                 } else {
                     when (settingsSnapshot.powerProfile) {
@@ -382,7 +385,7 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private val motionTracker = PersonMotionTracker(maxMissedFrames = 12, holdGracePeriodMs = 1000L)
+    private val motionTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
     private val sceneAnalyzer = FrameSceneAnalyzer(
         staticThreshold = 1.6f,
         sceneCutThreshold = 42.0f
@@ -402,14 +405,14 @@ class ScreenShieldService : Service() {
 
         if (hadActiveOverlay) {
             val activeProbeMinIntervalMs = when (activeSettings.powerProfile) {
-                PowerProfile.BATTERY_SAVER -> 210L
-                PowerProfile.BALANCED -> 135L
-                PowerProfile.HIGH_PRECISION -> 95L
+                PowerProfile.BATTERY_SAVER -> 125L
+                PowerProfile.BALANCED -> 82L
+                PowerProfile.HIGH_PRECISION -> 60L
             }
             val staticReprobeMs = when (activeSettings.powerProfile) {
-                PowerProfile.BATTERY_SAVER -> 480L
-                PowerProfile.BALANCED -> 400L
-                PowerProfile.HIGH_PRECISION -> 320L
+                PowerProfile.BATTERY_SAVER -> 440L
+                PowerProfile.BALANCED -> 360L
+                PowerProfile.HIGH_PRECISION -> 280L
             }
             val sinceLastProbeMs = (nowCheckMs - lastCleanProbeTimestampMs).coerceAtLeast(0L)
 
@@ -486,55 +489,91 @@ class ScreenShieldService : Service() {
             )
 
             val normalizedDetections = mutableListOf<RectF>()
+            val detectedAnglesDeg = mutableListOf<Float>()
             when (activeSettings.blurTarget) {
                 BlurTarget.EYES_ONLY -> {
-                    for (region in result.faceRegions) {
-                        val left = region.leftEyeCenter
-                        val right = region.rightEyeCenter
-                        if (left != null && right != null) {
-                            val dist = hypot((right.x - left.x).toDouble(), (right.y - left.y).toDouble()).toFloat()
-                                .coerceAtLeast(region.bounds.width() * 0.28f)
-                            val rx = max(dist * 0.48f, region.eyeWidth * 1.25f)
-                            val ry = max(dist * 0.30f, region.eyeHeight * 1.45f)
-                            normalizedDetections.add(
-                                RectF(
-                                    ((left.x - rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((left.y - ry) / bitmap.height).coerceIn(0f, 1f),
-                                    ((left.x + rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((left.y + ry) / bitmap.height).coerceIn(0f, 1f)
+                    if (result.faceRegions.isNotEmpty()) {
+                        for (region in result.faceRegions) {
+                            val left = region.leftEyeCenter
+                            val right = region.rightEyeCenter
+                            val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
+                            if (left != null && right != null) {
+                                val dx = right.x - left.x
+                                val dy = right.y - left.y
+                                val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                    .coerceAtLeast(region.bounds.width() * 0.34f)
+                                val midX = (left.x + right.x) * 0.5f
+                                val midY = (left.y + right.y) * 0.5f
+                                val halfW = max(dist * 1.05f, region.bounds.width() * 0.46f) * yawScale
+                                val halfH = max(
+                                    dist * 0.38f,
+                                    max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
                                 )
-                            )
-                            normalizedDetections.add(
-                                RectF(
-                                    ((right.x - rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((right.y - ry) / bitmap.height).coerceIn(0f, 1f),
-                                    ((right.x + rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((right.y + ry) / bitmap.height).coerceIn(0f, 1f)
+                                val angle = if (abs(dx) > 4f) {
+                                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                                        .coerceIn(-35f, 35f)
+                                } else {
+                                    region.headEulerAngleZ.coerceIn(-35f, 35f)
+                                }
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((midX - halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((midY - halfH) / bitmap.height).coerceIn(0f, 1f),
+                                        ((midX + halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((midY + halfH) / bitmap.height).coerceIn(0f, 1f)
+                                    )
                                 )
-                            )
-                        } else {
-                            val b = region.bounds
-                            val eyeY = b.top + b.height() * 0.39f
-                            val rx = b.width() * 0.25f
-                            val ry = b.height() * 0.18f
-                            val leftX = b.left + b.width() * 0.33f
-                            val rightX = b.left + b.width() * 0.67f
-                            normalizedDetections.add(
-                                RectF(
-                                    ((leftX - rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
-                                    ((leftX + rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                                detectedAnglesDeg.add(angle)
+                            } else if (left != null || right != null) {
+                                val visibleEye = left ?: right!!
+                                val halfW = region.bounds.width() * 0.46f * yawScale
+                                val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
+                                val shift = if (left != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
+                                val midX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((midX - halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((visibleEye.y - halfH) / bitmap.height).coerceIn(0f, 1f),
+                                        ((midX + halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((visibleEye.y + halfH) / bitmap.height).coerceIn(0f, 1f)
+                                    )
                                 )
-                            )
-                            normalizedDetections.add(
-                                RectF(
-                                    ((rightX - rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((eyeY - ry) / bitmap.height).coerceIn(0f, 1f),
-                                    ((rightX + rx) / bitmap.width).coerceIn(0f, 1f),
-                                    ((eyeY + ry) / bitmap.height).coerceIn(0f, 1f)
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                            } else {
+                                val b = region.bounds
+                                val eyeY = b.top + b.height() * 0.39f
+                                val halfW = b.width() * 0.46f * yawScale
+                                val halfH = b.height() * 0.145f
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((b.centerX() - halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((eyeY - halfH) / bitmap.height).coerceIn(0f, 1f),
+                                        ((b.centerX() + halfW) / bitmap.width).coerceIn(0f, 1f),
+                                        ((eyeY + halfH) / bitmap.height).coerceIn(0f, 1f)
+                                    )
                                 )
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                            }
+                        }
+                    } else if (hadActiveOverlay && result.maskBitmap != null) {
+                        // Track upper head eye-strip if the person turns sideways temporarily
+                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(
+                            maskBitmap = result.maskBitmap,
+                            padRatio = 0.08f
+                        )
+                        for (blob in blobs) {
+                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
+                            val headHeight = if (isCloseUpOrBust) {
+                                min(blob.height() * 0.78f, blob.width() * 1.25f)
+                            } else {
+                                min(blob.height() * 0.40f, blob.width() * 1.20f)
+                            }
+                            val eyeTop = (blob.top + headHeight * 0.22f).coerceIn(0f, 1f)
+                            val eyeBottom = (blob.top + headHeight * 0.50f).coerceIn(eyeTop + 0.03f, 1f)
+                            normalizedDetections.add(
+                                RectF(blob.left, eyeTop, blob.right, eyeBottom)
                             )
+                            detectedAnglesDeg.add(0f)
                         }
                     }
                 }
@@ -612,8 +651,10 @@ class ScreenShieldService : Service() {
             }
 
             val tracked = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
+            val predPadRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
+            val predLeadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
             val predictedNorm = tracked.map { track ->
-                track.predictedBounds(leadScale = 0.65f, padRatio = 0.16f)
+                track.predictedBounds(leadScale = predLeadScale, padRatio = predPadRatio)
             }
             val regions = predictedNorm.map { pred ->
                 RectF(
@@ -622,6 +663,26 @@ class ScreenShieldService : Service() {
                     pred.right * screenWidth,
                     pred.bottom * screenHeight
                 )
+            }
+            val regionAngles = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY && detectedAnglesDeg.size == normalizedDetections.size) {
+                tracked.map { track ->
+                    var bestAngle = 0f
+                    var bestDist = 0.25f
+                    for (i in normalizedDetections.indices) {
+                        val det = normalizedDetections[i]
+                        val d = hypot(
+                            (det.centerX() - track.bounds.centerX()).toDouble(),
+                            (det.centerY() - track.bounds.centerY()).toDouble()
+                        ).toFloat()
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestAngle = detectedAnglesDeg[i]
+                        }
+                    }
+                    bestAngle
+                }
+            } else {
+                List(regions.size) { 0f }
             }
 
             val shouldRenderBlurLayer = regions.isNotEmpty() || result.hasDetectedPeople
@@ -664,6 +725,7 @@ class ScreenShieldService : Service() {
                 if (!isPaused && view != null) {
                     view.updateOverlayFrame(
                         newRegions = regions,
+                        newAnglesDeg = regionAngles,
                         style = activeSettings.blurStyle,
                         target = activeSettings.blurTarget,
                         intensity = activeSettings.blurIntensity,
@@ -863,7 +925,9 @@ class ScreenShieldService : Service() {
 
     private class ShieldOverlayView(context: Context) : View(context) {
         private var targetRegions: List<RectF> = emptyList()
+        private var targetAngles: List<Float> = emptyList()
         private var interpolatedRegions: MutableList<RectF> = mutableListOf()
+        private var interpolatedAngles: MutableList<Float> = mutableListOf()
         private var blurredFrameBitmap: Bitmap? = null
         private var bodyOverlayBitmap: Bitmap? = null
         private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
@@ -897,7 +961,7 @@ class ScreenShieldService : Service() {
                 }
 
                 var needsAnotherFrame = false
-                val lerpFactor = 0.48f
+                val lerpFactor = 0.58f
                 for (i in targets.indices) {
                     val current = interpolatedRegions[i]
                     val target = targets[i]
@@ -905,17 +969,26 @@ class ScreenShieldService : Service() {
                     val dt = target.top - current.top
                     val dr = target.right - current.right
                     val db = target.bottom - current.bottom
+                    val targetAng = targetAngles.getOrElse(i) { 0f }
+                    val currentAng = interpolatedAngles.getOrElse(i) { targetAng }
+                    val dAng = targetAng - currentAng
                     val maxDelta = max(max(abs(dl), abs(dt)), max(abs(dr), abs(db)))
-                    if (maxDelta > 0.75f) {
+                    if (maxDelta > 0.75f || abs(dAng) > 0.4f) {
                         current.set(
                             current.left + dl * lerpFactor,
                             current.top + dt * lerpFactor,
                             current.right + dr * lerpFactor,
                             current.bottom + db * lerpFactor
                         )
+                        if (i < interpolatedAngles.size) {
+                            interpolatedAngles[i] = currentAng + dAng * lerpFactor
+                        }
                         needsAnotherFrame = true
                     } else {
                         current.set(target)
+                        if (i < interpolatedAngles.size) {
+                            interpolatedAngles[i] = targetAng
+                        }
                     }
                 }
                 invalidate()
@@ -951,7 +1024,9 @@ class ScreenShieldService : Service() {
             isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
+            targetAngles = emptyList()
             interpolatedRegions.clear()
+            interpolatedAngles.clear()
             val oldBlurred = blurredFrameBitmap
             blurredFrameBitmap = null
             val oldBody = bodyOverlayBitmap
@@ -966,7 +1041,9 @@ class ScreenShieldService : Service() {
             isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
+            targetAngles = emptyList()
             interpolatedRegions.clear()
+            interpolatedAngles.clear()
             blurredFrameBitmap?.let { if (!it.isRecycled) it.recycle() }
             blurredFrameBitmap = null
             bodyOverlayBitmap?.let { if (!it.isRecycled) it.recycle() }
@@ -978,6 +1055,7 @@ class ScreenShieldService : Service() {
 
         fun updateOverlayFrame(
             newRegions: List<RectF>,
+            newAnglesDeg: List<Float>,
             style: BlurStyle,
             target: BlurTarget,
             intensity: Float,
@@ -1016,7 +1094,7 @@ class ScreenShieldService : Service() {
             }
 
             applyHardwareRenderEffectIfSupported()
-            updateTargetsWithInterpolation(newRegions)
+            updateTargetsWithInterpolation(newRegions, newAnglesDeg)
             if ((newRegions.isNotEmpty() || bodyOverlayBitmap != null) && visibility != VISIBLE) {
                 visibility = VISIBLE
             }
@@ -1027,7 +1105,7 @@ class ScreenShieldService : Service() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
             val norm = ((currentIntensity - 0.25f) / 0.75f).coerceIn(0f, 1f)
             val edgeBlurPx = when (currentTarget) {
-                BlurTarget.EYES_ONLY -> 5f + norm * 6f
+                BlurTarget.EYES_ONLY -> 8f + norm * 8f
                 else -> 10f + norm * 14f
             }
             val key = (edgeBlurPx.roundToInt() * 31) + currentTarget.ordinal
@@ -1042,23 +1120,33 @@ class ScreenShieldService : Service() {
             )
         }
 
-        private fun updateTargetsWithInterpolation(newRegions: List<RectF>) {
+        private fun updateTargetsWithInterpolation(
+            newRegions: List<RectF>,
+            newAnglesDeg: List<Float>
+        ) {
             val nextTargets = newRegions.map { RectF(it) }
+            val nextAngles = nextTargets.indices.map { idx -> newAnglesDeg.getOrElse(idx) { 0f } }
             if (nextTargets.isEmpty()) {
                 targetRegions = emptyList()
+                targetAngles = emptyList()
                 interpolatedRegions.clear()
+                interpolatedAngles.clear()
                 isInterpolating = false
                 removeCallbacks(interpolationRunnable)
                 return
             }
 
             val previous = interpolatedRegions.toMutableList()
+            val prevAngles = interpolatedAngles.toMutableList()
             val matchedStarts = mutableListOf<RectF>()
+            val matchedStartAngles = mutableListOf<Float>()
             val refDim = min(width, height).coerceAtLeast(720)
-            val maxMatchDist = refDim * 0.34f
+            val maxMatchDist = refDim * 0.40f
             val snapJumpDist = refDim * 0.22f
 
-            for (target in nextTargets) {
+            for (targetIdx in nextTargets.indices) {
+                val target = nextTargets[targetIdx]
+                val targetAngle = nextAngles[targetIdx]
                 var bestIdx = -1
                 var bestDist = maxMatchDist
                 for (i in previous.indices) {
@@ -1075,22 +1163,32 @@ class ScreenShieldService : Service() {
                 }
                 if (bestIdx >= 0 && bestDist <= snapJumpDist) {
                     matchedStarts.add(RectF(previous.removeAt(bestIdx)))
+                    matchedStartAngles.add(prevAngles.removeAt(bestIdx))
                 } else {
-                    if (bestIdx >= 0) previous.removeAt(bestIdx)
+                    if (bestIdx >= 0) {
+                        previous.removeAt(bestIdx)
+                        prevAngles.removeAt(bestIdx)
+                    }
                     // Brand-new entrant or large jump: render immediately at target with zero lerp delay
                     matchedStarts.add(RectF(target))
+                    matchedStartAngles.add(targetAngle)
                 }
             }
 
             targetRegions = nextTargets
+            targetAngles = nextAngles
             interpolatedRegions = matchedStarts
+            interpolatedAngles = matchedStartAngles
             val needsSmoothing = targetRegions.indices.any { i ->
                 val c = interpolatedRegions[i]
                 val t = targetRegions[i]
+                val ca = interpolatedAngles[i]
+                val ta = targetAngles[i]
                 abs(t.left - c.left) > 0.75f ||
                     abs(t.top - c.top) > 0.75f ||
                     abs(t.right - c.right) > 0.75f ||
-                    abs(t.bottom - c.bottom) > 0.75f
+                    abs(t.bottom - c.bottom) > 0.75f ||
+                    abs(ta - ca) > 0.4f
             }
             if (needsSmoothing && !isInterpolating) {
                 isInterpolating = true
@@ -1116,7 +1214,10 @@ class ScreenShieldService : Service() {
             }
 
             val blurredBmp = blurredFrameBitmap
-            for (rect in interpolatedRegions) {
+            val isHorizontalEyeStrip = currentTarget == BlurTarget.EYES_ONLY
+            for (i in interpolatedRegions.indices) {
+                val rect = interpolatedRegions[i]
+                val angle = if (isHorizontalEyeStrip) interpolatedAngles.getOrElse(i) { 0f } else 0f
                 ShieldOverlayRenderer.drawBlurredRegion(
                     canvas = canvas,
                     rect = rect,
@@ -1129,7 +1230,9 @@ class ScreenShieldService : Service() {
                     maskDstInPaint = maskDstInPaint,
                     fallbackPaint = fallbackPaint,
                     srcRect = srcRect,
-                    gradMatrix = gradMatrix
+                    gradMatrix = gradMatrix,
+                    isHorizontalBand = isHorizontalEyeStrip,
+                    angleDeg = angle
                 )
             }
         }
@@ -1149,71 +1252,138 @@ internal object ShieldOverlayRenderer {
         maskDstInPaint: Paint,
         fallbackPaint: Paint,
         srcRect: Rect,
-        gradMatrix: Matrix
+        gradMatrix: Matrix,
+        isHorizontalBand: Boolean = false,
+        angleDeg: Float = 0f
     ) {
         if (rect.width() <= 2f || rect.height() <= 2f) return
         val rx = (rect.width() * 0.5f).coerceAtLeast(2f)
         val ry = (rect.height() * 0.5f).coerceAtLeast(2f)
 
-        if (blurredBmp != null && !blurredBmp.isRecycled && blurredBmp.width > 0 && blurredBmp.height > 0) {
-            val scaleX = blurredBmp.width.toFloat() / viewW
-            val scaleY = blurredBmp.height.toFloat() / viewH
-            val srcLeft = (rect.left * scaleX).roundToInt().coerceIn(0, blurredBmp.width - 1)
-            val srcTop = (rect.top * scaleY).roundToInt().coerceIn(0, blurredBmp.height - 1)
-            val srcRight = (rect.right * scaleX).roundToInt().coerceIn(srcLeft + 1, blurredBmp.width)
-            val srcBottom = (rect.bottom * scaleY).roundToInt().coerceIn(srcTop + 1, blurredBmp.height)
-            srcRect.set(srcLeft, srcTop, srcRight, srcBottom)
-
-            val layerBounds = RectF(rect.left - 2f, rect.top - 2f, rect.right + 2f, rect.bottom + 2f)
-            val layerId = canvas.saveLayer(layerBounds, null)
-            canvas.drawBitmap(blurredBmp, srcRect, rect, bitmapPaint)
-
-            val featherMask = RadialGradient(
-                0f,
-                0f,
-                1f,
-                intArrayOf(
-                    Color.BLACK,
-                    Color.BLACK,
-                    Color.argb(215, 0, 0, 0),
-                    Color.argb(80, 0, 0, 0),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.50f, 0.74f, 0.90f, 0.98f),
-                Shader.TileMode.CLAMP
-            )
-            gradMatrix.reset()
-            gradMatrix.postScale(rx, ry)
-            gradMatrix.postTranslate(rect.centerX(), rect.centerY())
-            featherMask.setLocalMatrix(gradMatrix)
-            maskDstInPaint.shader = featherMask
-            // Mask across the FULL layerBounds rectangle so all 4 corners outside the oval
-            // become completely TRANSPARENT instead of leaving opaque square corner artifacts.
-            canvas.drawRect(layerBounds, maskDstInPaint)
-            canvas.restoreToCount(layerId)
-        } else {
-            val r = Color.red(baseColor)
-            val g = Color.green(baseColor)
-            val b = Color.blue(baseColor)
-            val grad = RadialGradient(
-                0f,
-                0f,
-                1f,
-                intArrayOf(
-                    Color.argb(centerAlpha, r, g, b),
-                    Color.argb((centerAlpha * 0.92f).toInt(), r, g, b),
-                    Color.argb((centerAlpha * 0.45f).toInt(), r, g, b),
-                    Color.TRANSPARENT
-                ),
-                floatArrayOf(0f, 0.54f, 0.80f, 0.98f),
-                Shader.TileMode.CLAMP
-            )
-            gradMatrix.reset()
-            gradMatrix.postScale(rx, ry)
-            gradMatrix.postTranslate(rect.centerX(), rect.centerY())
-            grad.setLocalMatrix(gradMatrix)
-            fallbackPaint.shader = grad
-            canvas.drawOval(rect, fallbackPaint)
+        val shouldRotate = abs(angleDeg) > 0.4f
+        if (shouldRotate) {
+            canvas.save()
+            canvas.rotate(angleDeg, rect.centerX(), rect.centerY())
         }
+        try {
+            if (blurredBmp != null && !blurredBmp.isRecycled && blurredBmp.width > 0 && blurredBmp.height > 0) {
+                val scaleX = blurredBmp.width.toFloat() / viewW
+                val scaleY = blurredBmp.height.toFloat() / viewH
+                val srcLeft = (rect.left * scaleX).roundToInt().coerceIn(0, blurredBmp.width - 1)
+                val srcTop = (rect.top * scaleY).roundToInt().coerceIn(0, blurredBmp.height - 1)
+                val srcRight = (rect.right * scaleX).roundToInt().coerceIn(srcLeft + 1, blurredBmp.width)
+                val srcBottom = (rect.bottom * scaleY).roundToInt().coerceIn(srcTop + 1, blurredBmp.height)
+                srcRect.set(srcLeft, srcTop, srcRight, srcBottom)
+
+                val layerBounds = RectF(rect.left - 2f, rect.top - 2f, rect.right + 2f, rect.bottom + 2f)
+                val layerId = canvas.saveLayer(layerBounds, null)
+                canvas.drawBitmap(blurredBmp, srcRect, rect, bitmapPaint)
+
+                val featherMask: Shader = if (isHorizontalBand) {
+                    buildHorizontalStripShader(rect, opaqueAlpha = 255, r = 0, g = 0, b = 0)
+                } else {
+                    RadialGradient(
+                        0f,
+                        0f,
+                        1f,
+                        intArrayOf(
+                            Color.BLACK,
+                            Color.BLACK,
+                            Color.argb(215, 0, 0, 0),
+                            Color.argb(80, 0, 0, 0),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.50f, 0.74f, 0.90f, 0.98f),
+                        Shader.TileMode.CLAMP
+                    ).also { grad ->
+                        gradMatrix.reset()
+                        gradMatrix.postScale(rx, ry)
+                        gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+                        grad.setLocalMatrix(gradMatrix)
+                    }
+                }
+                maskDstInPaint.shader = featherMask
+                // Mask across the FULL layerBounds rectangle so all 4 corners become completely TRANSPARENT
+                canvas.drawRect(layerBounds, maskDstInPaint)
+                canvas.restoreToCount(layerId)
+            } else {
+                val r = Color.red(baseColor)
+                val g = Color.green(baseColor)
+                val b = Color.blue(baseColor)
+                if (isHorizontalBand) {
+                    fallbackPaint.shader = buildHorizontalStripShader(rect, opaqueAlpha = centerAlpha, r = r, g = g, b = b)
+                    canvas.drawRect(rect, fallbackPaint)
+                } else {
+                    val grad = RadialGradient(
+                        0f,
+                        0f,
+                        1f,
+                        intArrayOf(
+                            Color.argb(centerAlpha, r, g, b),
+                            Color.argb((centerAlpha * 0.92f).toInt(), r, g, b),
+                            Color.argb((centerAlpha * 0.45f).toInt(), r, g, b),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.54f, 0.80f, 0.98f),
+                        Shader.TileMode.CLAMP
+                    )
+                    gradMatrix.reset()
+                    gradMatrix.postScale(rx, ry)
+                    gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+                    grad.setLocalMatrix(gradMatrix)
+                    fallbackPaint.shader = grad
+                    canvas.drawOval(rect, fallbackPaint)
+                }
+            }
+        } finally {
+            if (shouldRotate) {
+                canvas.restore()
+            }
+        }
+    }
+
+    private fun buildHorizontalStripShader(
+        rect: RectF,
+        opaqueAlpha: Int,
+        r: Int,
+        g: Int,
+        b: Int
+    ): Shader {
+        val midAlpha = (opaqueAlpha * 0.74f).roundToInt().coerceIn(0, 255)
+        val solidColor = Color.argb(opaqueAlpha, r, g, b)
+        val softColor = Color.argb(midAlpha, r, g, b)
+        val horizGrad = LinearGradient(
+            rect.left,
+            rect.centerY(),
+            rect.right,
+            rect.centerY(),
+            intArrayOf(
+                Color.TRANSPARENT,
+                softColor,
+                solidColor,
+                solidColor,
+                softColor,
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0.02f, 0.16f, 0.25f, 0.75f, 0.84f, 0.98f),
+            Shader.TileMode.CLAMP
+        )
+        val vertGrad = LinearGradient(
+            rect.centerX(),
+            rect.top,
+            rect.centerX(),
+            rect.bottom,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb(190, 255, 255, 255),
+                Color.WHITE,
+                Color.WHITE,
+                Color.argb(190, 255, 255, 255),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0.03f, 0.22f, 0.34f, 0.66f, 0.78f, 0.97f),
+            Shader.TileMode.CLAMP
+        )
+        return ComposeShader(horizGrad, vertGrad, PorterDuff.Mode.MULTIPLY)
     }
 }

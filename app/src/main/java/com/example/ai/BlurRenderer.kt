@@ -4,10 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.BlurMaskFilter
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ComposeShader
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
+import android.graphics.PorterDuff
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -275,30 +278,105 @@ object BlurRenderer {
     private fun drawEyesOnlyMask(canvas: Canvas, region: DetectedFaceRegion) {
         val leftEye = region.leftEyeCenter
         val rightEye = region.rightEyeCenter
+        val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
         if (leftEye != null && rightEye != null) {
             val dx = rightEye.x - leftEye.x
             val dy = rightEye.y - leftEye.y
-            val eyeDist = kotlin.math.sqrt(dx * dx + dy * dy).coerceAtLeast(region.bounds.width() * 0.28f)
-            val rx = max(eyeDist * 0.42f, region.eyeWidth * 1.15f).coerceAtLeast(10f)
-            val ry = max(eyeDist * 0.25f, region.eyeHeight * 1.35f).coerceAtLeast(7f)
+            val midX = (leftEye.x + rightEye.x) * 0.5f
+            val midY = (leftEye.y + rightEye.y) * 0.5f
+            val eyeDist = kotlin.math.sqrt(dx * dx + dy * dy)
+                .coerceAtLeast(region.bounds.width() * 0.34f)
+            val halfW = (max(eyeDist * 1.05f, region.bounds.width() * 0.46f) * yawScale).coerceAtLeast(18f)
+            val halfH = max(eyeDist * 0.38f, max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f))
+                .coerceAtLeast(8f)
+            val eyeAngleDeg = if (abs(dx) > 4f) {
+                Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                    .coerceIn(-35f, 35f)
+            } else {
+                region.headEulerAngleZ
+            }
 
-            drawFeatheredRadialOval(canvas, leftEye.x, leftEye.y, rx, ry, region.headEulerAngleZ)
-            drawFeatheredRadialOval(canvas, rightEye.x, rightEye.y, rx, ry, region.headEulerAngleZ)
+            drawFeatheredHorizontalStrip(canvas, midX, midY, halfW, halfH, eyeAngleDeg)
+        } else if (leftEye != null || rightEye != null) {
+            val visibleEye = leftEye ?: rightEye!!
+            val halfW = (region.bounds.width() * 0.46f * yawScale).coerceAtLeast(16f)
+            val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f).coerceAtLeast(8f)
+            val shift = if (leftEye != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
+            val centerX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
+            drawFeatheredHorizontalStrip(canvas, centerX, visibleEye.y, halfW, halfH, region.headEulerAngleZ)
         } else {
-            drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ)
+            drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ, yawScale)
         }
     }
 
-    private fun drawProportionalEyePairMask(canvas: Canvas, bounds: RectF, angleDeg: Float) {
-        val w = bounds.width().coerceAtLeast(12f)
+    private fun drawProportionalEyePairMask(
+        canvas: Canvas,
+        bounds: RectF,
+        angleDeg: Float,
+        yawScale: Float = 1f
+    ) {
+        val w = bounds.width().coerceAtLeast(16f)
         val h = bounds.height().coerceAtLeast(12f)
         val eyeY = bounds.top + h * 0.39f
-        val leftX = bounds.left + w * 0.33f
-        val rightX = bounds.left + w * 0.67f
-        val rx = (w * 0.23f).coerceAtLeast(8f)
-        val ry = (h * 0.16f).coerceAtLeast(6f)
-        drawFeatheredRadialOval(canvas, leftX, eyeY, rx, ry, angleDeg)
-        drawFeatheredRadialOval(canvas, rightX, eyeY, rx, ry, angleDeg)
+        val halfW = (w * 0.46f * yawScale).coerceAtLeast(14f)
+        val halfH = (h * 0.145f).coerceAtLeast(7f)
+        drawFeatheredHorizontalStrip(canvas, bounds.centerX(), eyeY, halfW, halfH, angleDeg)
+    }
+
+    private fun drawFeatheredHorizontalStrip(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        halfW: Float,
+        halfH: Float,
+        angleDeg: Float = 0f
+    ) {
+        val safeHw = halfW.coerceAtLeast(10f)
+        val safeHh = halfH.coerceAtLeast(6f)
+        val horizGrad = LinearGradient(
+            -safeHw,
+            0f,
+            safeHw,
+            0f,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb(185, 255, 255, 255),
+                Color.WHITE,
+                Color.WHITE,
+                Color.argb(185, 255, 255, 255),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0.02f, 0.16f, 0.25f, 0.75f, 0.84f, 0.98f),
+            Shader.TileMode.CLAMP
+        )
+        val vertGrad = LinearGradient(
+            0f,
+            -safeHh,
+            0f,
+            safeHh,
+            intArrayOf(
+                Color.TRANSPARENT,
+                Color.argb(190, 255, 255, 255),
+                Color.WHITE,
+                Color.WHITE,
+                Color.argb(190, 255, 255, 255),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0.03f, 0.22f, 0.34f, 0.66f, 0.78f, 0.97f),
+            Shader.TileMode.CLAMP
+        )
+        val stripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = ComposeShader(horizGrad, vertGrad, PorterDuff.Mode.MULTIPLY)
+            style = Paint.Style.FILL
+        }
+
+        canvas.save()
+        canvas.translate(cx, cy)
+        if (angleDeg != 0f) {
+            canvas.rotate(angleDeg)
+        }
+        canvas.drawRect(-safeHw, -safeHh, safeHw, safeHh, stripPaint)
+        canvas.restore()
     }
 
     private fun drawNaturalFaceContourMask(canvas: Canvas, region: DetectedFaceRegion) {

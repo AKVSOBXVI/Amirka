@@ -35,12 +35,12 @@ data class TrackedPersonRegion(
 
 /**
  * IoU + velocity-based tracker with Exponential Moving Average (EMA) anti-jitter filtering
- * and a configurable Hold / Grace Period (default 1000ms) so momentary missed detections in
+ * and a configurable Hold / Grace Period (default 1200ms) so momentary missed detections in
  * fast-moving video never cause the blur overlay to vanish or flicker.
  */
 class PersonMotionTracker(
-    private val maxMissedFrames: Int = 10,
-    private val holdGracePeriodMs: Long = 1000L
+    private val maxMissedFrames: Int = 14,
+    private val holdGracePeriodMs: Long = 1200L
 ) {
     private var nextTrackId = 1
     private val activeTracks = mutableListOf<TrackedPersonRegion>()
@@ -64,7 +64,7 @@ class PersonMotionTracker(
 
         for (existing in activeTracks) {
             var bestIdx = -1
-            var bestScore = 0.18f
+            var bestScore = 0.10f
 
             for (i in unmatchedDetections.indices) {
                 val candidate = unmatchedDetections[i]
@@ -83,12 +83,11 @@ class PersonMotionTracker(
                 val dh = abs(matched.height() - existing.bounds.height())
                 val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
 
-                // Snap immediately on large motion / re-acquisition; apply EMA only to small steady motion
+                // Only smooth micro-jitter (< 1.2%); snap directly on real left/right/vertical movement so 60fps overlay glides immediately
                 val alpha = when {
-                    existing.framesMissed > 0 || displacement >= 0.12f -> 1.0f
-                    displacement < 0.014f -> 0.36f
-                    displacement < 0.050f -> 0.72f
-                    else -> 0.90f
+                    existing.framesMissed > 0 || displacement >= 0.025f -> 1.0f
+                    displacement < 0.012f -> 0.44f
+                    else -> 0.92f
                 }
 
                 val smoothedBounds = if (alpha >= 0.99f) {
@@ -101,15 +100,15 @@ class PersonMotionTracker(
                         existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
                     )
                 }
-                val smoothVx = existing.velocityX * 0.45f + dx * 0.55f
-                val smoothVy = existing.velocityY * 0.45f + dy * 0.55f
+                val smoothVx = existing.velocityX * 0.30f + dx * 0.70f
+                val smoothVy = existing.velocityY * 0.30f + dy * 0.70f
 
                 updatedTracks.add(
                     TrackedPersonRegion(
                         trackId = existing.trackId,
                         bounds = smoothedBounds,
-                        velocityX = smoothVx.coerceIn(-0.16f, 0.16f),
-                        velocityY = smoothVy.coerceIn(-0.16f, 0.16f),
+                        velocityX = smoothVx.coerceIn(-0.24f, 0.24f),
+                        velocityY = smoothVy.coerceIn(-0.20f, 0.20f),
                         framesMissed = 0,
                         lastSeenElapsedMs = nowElapsedMs
                     )
@@ -120,8 +119,8 @@ class PersonMotionTracker(
                 val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs
                 if (withinFrameBudget || withinTimeGrace) {
                     // Gently damp velocity while holding in last detected region so blur stays locked on target
-                    val dampedVx = existing.velocityX * 0.60f
-                    val dampedVy = existing.velocityY * 0.60f
+                    val dampedVx = existing.velocityX * 0.50f
+                    val dampedVy = existing.velocityY * 0.50f
                     val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
                     val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
                     val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
@@ -177,15 +176,24 @@ class PersonMotionTracker(
         val unionArea = (a.width() * a.height()) + (b.width() * b.height()) - interArea
         val iou = if (unionArea > 0f) interArea / unionArea else 0f
 
-        val dx = predCx - b.centerX()
-        val dy = predCy - b.centerY()
-        val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-        // Allow wider continuous lock when tracking an active moving person; keep tight for newly missed tracks
-        val maxDist = if (existing.framesMissed <= 2) 0.34f else 0.26f
+        val dxPred = predCx - b.centerX()
+        val dyPred = predCy - b.centerY()
+        val distPred = kotlin.math.sqrt(dxPred * dxPred + dyPred * dyPred)
+        val dxCurr = a.centerX() - b.centerX()
+        val dyCurr = a.centerY() - b.centerY()
+        val distCurr = kotlin.math.sqrt(dxCurr * dxCurr + dyCurr * dyCurr)
+        // Use the closer of held vs velocity-predicted center so both smooth forward motion and sudden L/R reversals stay locked
+        val dist = min(distPred, distCurr)
+        // Keep wider match radius so thin eye strips & fast-moving faces stay locked continuously
+        val maxDist = if (existing.framesMissed <= 3) 0.40f else 0.32f
         if (iou <= 0f && dist > maxDist) return 0f
 
         val proximity = (1f - (dist / (maxDist + 0.08f))).coerceIn(0f, 1f)
-        return iou * 0.58f + proximity * 0.42f
+        return if (iou > 0f) {
+            iou * 0.52f + proximity * 0.48f
+        } else {
+            proximity * 0.48f
+        }
     }
 
     companion object {
