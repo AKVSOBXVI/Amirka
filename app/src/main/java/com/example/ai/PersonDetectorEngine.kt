@@ -127,10 +127,8 @@ class PersonDetectorEngine(
                         selectFaceDetector(target, powerProfile, streamMode = true).process(image).awaitResult()
                     }
                 }
-                val segJob = if (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES) {
-                    async { runCatching { streamSegmenter.process(image).awaitResult() } }
-                } else {
-                    null
+                val segJob = async {
+                    runCatching { streamSegmenter.process(image).awaitResult() }
                 }
                 val genderJob = if (personFilter != PersonFilter.WOMEN_AND_MEN) {
                     async { runCatching { genderClassifier?.warmUp() } }
@@ -138,7 +136,7 @@ class PersonDetectorEngine(
                     null
                 }
                 faceJob.await()
-                segJob?.await()
+                segJob.await()
                 genderJob?.await()
             }
         } finally {
@@ -163,7 +161,8 @@ class PersonDetectorEngine(
         target: BlurTarget,
         powerProfile: PowerProfile,
         streamMode: Boolean = false,
-        personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN
+        personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN,
+        silhouetteFallbackWhenNoFaces: Boolean = false
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
 
@@ -224,8 +223,22 @@ class PersonDetectorEngine(
                     null
                 }
 
-                val segResult = segDeferred?.await()
+                var segResult = segDeferred?.await()
                 val allFaces = faceDeferred?.await().orEmpty()
+
+                // Continuous-lock fallback: if FULL_FACE temporarily loses a sideways/fast-moving face
+                // during live tracking, run stream segmentation on the same scaled frame to stay locked.
+                if (
+                    segResult == null &&
+                    silhouetteFallbackWhenNoFaces &&
+                    target == BlurTarget.FULL_FACE &&
+                    allFaces.isEmpty()
+                ) {
+                    val mask = runCatching { streamSegmenter.process(inputImage).awaitResult() }.getOrNull()
+                    if (mask != null) {
+                        segResult = buildMaskBitmap(mask.buffer, mask.width, mask.height)
+                    }
+                }
 
                 val filteredFaces = filterFacesByPersonFilter(allFaces, personFilter)
 
@@ -332,7 +345,7 @@ class PersonDetectorEngine(
                             synchronized(genderConfidenceEma) {
                                 val prev = genderConfidenceEma[trackId]
                                 val next = if (prev != null) {
-                                    prev * 0.65f + prediction.femaleConfidence * 0.35f
+                                    prev * 0.55f + prediction.femaleConfidence * 0.45f
                                 } else {
                                     prediction.femaleConfidence
                                 }
@@ -346,8 +359,8 @@ class PersonDetectorEngine(
                         detectedGender = if (prediction.gender == DetectedGender.UNKNOWN) {
                             DetectedGender.UNKNOWN
                         } else when {
-                            smoothedConf >= 0.52f -> DetectedGender.FEMALE
-                            smoothedConf <= 0.48f -> DetectedGender.MALE
+                            smoothedConf >= 0.56f -> DetectedGender.FEMALE
+                            smoothedConf <= 0.44f -> DetectedGender.MALE
                             else -> DetectedGender.UNKNOWN
                         }
                     } finally {
@@ -375,12 +388,13 @@ class PersonDetectorEngine(
     }
 
     private fun cropFaceWithMargin(source: Bitmap, bounds: RectF): Bitmap? {
-        val marginW = bounds.width() * 0.18f
-        val marginH = bounds.height() * 0.22f
+        val marginW = bounds.width() * 0.22f
+        val marginTop = bounds.height() * 0.28f
+        val marginBottom = bounds.height() * 0.18f
         val left = (bounds.left - marginW).roundToInt().coerceIn(0, source.width - 1)
-        val top = (bounds.top - marginH).roundToInt().coerceIn(0, source.height - 1)
+        val top = (bounds.top - marginTop).roundToInt().coerceIn(0, source.height - 1)
         val right = (bounds.right + marginW).roundToInt().coerceIn(left + 1, source.width)
-        val bottom = (bounds.bottom + marginH).roundToInt().coerceIn(top + 1, source.height)
+        val bottom = (bounds.bottom + marginBottom).roundToInt().coerceIn(top + 1, source.height)
         val cropW = right - left
         val cropH = bottom - top
         if (cropW < 12 || cropH < 12) return null

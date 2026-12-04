@@ -36,6 +36,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -336,10 +337,10 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
+    private val motionTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
     private val sceneAnalyzer = FrameSceneAnalyzer(
         staticThreshold = 1.6f,
-        sceneCutThreshold = 25.0f
+        sceneCutThreshold = 42.0f
     )
     private var lastFullScanTimestampMs = 0L
 
@@ -350,16 +351,29 @@ class ScreenShieldService : Service() {
 
         val image: Image? = if (hadActiveOverlay) {
             try {
-                val signal = CompletableDeferred<Unit>()
-                // Drain any pre-existing buffered frame that contains the active overlay
+                val hideCommitted = CompletableDeferred<Unit>()
+                mainHandler.postAtFrontOfQueue {
+                    val view = overlayView
+                    if (view != null) {
+                        view.setProbeHidden(true)
+                        Choreographer.getInstance().postFrameCallback {
+                            // Runs right after TraversalRunnable submits the INVISIBLE layer state
+                            mainHandler.post { hideCommitted.complete(Unit) }
+                        }
+                    } else {
+                        hideCommitted.complete(Unit)
+                    }
+                }
+                withTimeoutOrNull(36L) { hideCommitted.await() }
+                // Drain stale buffers that still had the overlay visible BEFORE waiting for a clean frame
                 runCatching { reader.acquireLatestImage()?.close() }
+                val signal = CompletableDeferred<Unit>()
                 frameSignal = signal
-                mainHandler.post { overlayView?.setProbeHidden(true) }
                 withTimeoutOrNull(45L) { signal.await() }
                 runCatching { reader.acquireLatestImage() }.getOrNull()
             } finally {
                 frameSignal = null
-                mainHandler.post {
+                mainHandler.postAtFrontOfQueue {
                     if (!isPaused) overlayView?.setProbeHidden(false)
                 }
             }
@@ -394,9 +408,8 @@ class ScreenShieldService : Service() {
             if (
                 sceneChange == SceneChangeType.STATIC &&
                 hadActiveOverlay &&
-                (nowMs - lastFullScanTimestampMs) < 240L
+                (nowMs - lastFullScanTimestampMs) < 45L
             ) {
-                // Underlying scene has not changed meaningfully; keep existing held blur undisturbed briefly
                 return
             }
 
@@ -405,14 +418,10 @@ class ScreenShieldService : Service() {
                 target = activeSettings.blurTarget,
                 powerProfile = activeSettings.powerProfile,
                 streamMode = true,
-                personFilter = activeSettings.personFilter
+                personFilter = activeSettings.personFilter,
+                silhouetteFallbackWhenNoFaces = hadActiveOverlay
             )
             lastFullScanTimestampMs = SystemClock.elapsedRealtime()
-
-            // Reset stale velocities only AFTER the new scene's detection completes so blur never flashes blank
-            if (sceneChange == SceneChangeType.SCENE_CUT) {
-                motionTracker.reset()
-            }
 
             val normalizedDetections = mutableListOf<RectF>()
             when (activeSettings.blurTarget) {
@@ -469,18 +478,37 @@ class ScreenShieldService : Service() {
                 }
 
                 BlurTarget.FULL_FACE -> {
-                    for (face in result.faceBounds) {
-                        val padW = face.width() * 0.22f
-                        val padTop = face.height() * 0.34f
-                        val padBottom = face.height() * 0.20f
-                        normalizedDetections.add(
-                            RectF(
-                                ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
-                                ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
-                                ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
-                                ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
+                    if (result.faceBounds.isNotEmpty()) {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((face.left - padW) / bitmap.width).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / bitmap.height).coerceIn(0f, 1f),
+                                    ((face.right + padW) / bitmap.width).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / bitmap.height).coerceIn(0f, 1f)
+                                )
                             )
+                        }
+                    } else if (hadActiveOverlay && result.maskBitmap != null) {
+                        // Track head/upper silhouette if the person turns sideways temporarily
+                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(
+                            maskBitmap = result.maskBitmap,
+                            padRatio = 0.16f
                         )
+                        for (blob in blobs) {
+                            val headHeight = min(blob.height() * 0.42f, blob.width() * 1.15f)
+                            normalizedDetections.add(
+                                RectF(
+                                    blob.left,
+                                    blob.top,
+                                    blob.right,
+                                    (blob.top + headHeight).coerceIn(blob.top + 0.04f, blob.bottom)
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -509,6 +537,11 @@ class ScreenShieldService : Service() {
                         }
                     }
                 }
+            }
+
+            // Only reset stale tracks on a hard scene cut when new detections replace them cleanly
+            if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
+                motionTracker.reset()
             }
 
             val tracked = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
@@ -735,7 +768,7 @@ class ScreenShieldService : Service() {
                 }
 
                 var needsAnotherFrame = false
-                val lerpFactor = 0.38f
+                val lerpFactor = 0.48f
                 for (i in targets.indices) {
                     val current = interpolatedRegions[i]
                     val target = targets[i]
@@ -869,8 +902,8 @@ class ScreenShieldService : Service() {
             val previous = interpolatedRegions.toMutableList()
             val matchedStarts = mutableListOf<RectF>()
             val refDim = min(width, height).coerceAtLeast(720)
-            val maxMatchDist = refDim * 0.24f
-            val snapJumpDist = refDim * 0.14f
+            val maxMatchDist = refDim * 0.34f
+            val snapJumpDist = refDim * 0.22f
 
             for (target in nextTargets) {
                 var bestIdx = -1

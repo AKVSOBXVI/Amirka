@@ -81,6 +81,30 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
+    fun motionTrackerContinuouslyFollowsFastMovingWomanAcrossScreenWithoutDropping() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+        val start = tracker.update(listOf(RectF(0.10f, 0.20f, 0.30f, 0.65f)), nowElapsedMs = 1000L)
+        val trackId = start.first().trackId
+
+        // Rapid lateral movement across the frame + brief sideways drop (250ms) + reappearance
+        val step1 = tracker.update(listOf(RectF(0.32f, 0.22f, 0.52f, 0.67f)), nowElapsedMs = 1095L)
+        assertEquals(trackId, step1.first().trackId)
+
+        val briefMiss1 = tracker.update(emptyList(), nowElapsedMs = 1190L)
+        assertEquals(1, briefMiss1.size)
+        assertEquals(trackId, briefMiss1.first().trackId)
+
+        val briefMiss2 = tracker.update(emptyList(), nowElapsedMs = 1380L)
+        assertEquals(1, briefMiss2.size)
+        assertEquals(trackId, briefMiss2.first().trackId)
+
+        val step2 = tracker.update(listOf(RectF(0.56f, 0.24f, 0.76f, 0.69f)), nowElapsedMs = 1475L)
+        assertEquals(1, step2.size)
+        assertEquals(trackId, step2.first().trackId)
+        assertEquals(0.56f, step2.first().bounds.left, 0.001f)
+    }
+
+    @Test
     fun heavyGaussianBlurRadiusScalesUpTo120PxAndObscuresHighContrastFeatures() {
         assertEquals(28f, BlurRenderer.computeBlurRadiusPx(0.25f), 0.1f)
         assertEquals(120f, BlurRenderer.computeBlurRadiusPx(1.0f), 0.1f)

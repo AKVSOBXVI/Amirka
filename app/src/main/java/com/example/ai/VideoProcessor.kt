@@ -80,8 +80,8 @@ object VideoProcessor {
         if (outFile.exists()) outFile.delete()
 
         val retriever = MediaMetadataRetriever()
-        val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
-        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.8f, sceneCutThreshold = 25.0f)
+        val motionTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
         var lastDetection: com.example.domain.model.DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
         var encoder: MediaCodec? = null

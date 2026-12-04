@@ -525,10 +525,10 @@ class GhaddViewModel(
     val liveVideoOverlayBitmap: StateFlow<Bitmap?> = _liveVideoOverlayBitmap.asStateFlow()
 
     private var isLiveVideoScanning = false
-    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
-    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.8f, sceneCutThreshold = 25.0f)
-    private val browserTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 520L)
-    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.5f, sceneCutThreshold = 25.0f)
+    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
+    private val browserTracker = PersonMotionTracker(maxMissedFrames = 7, holdGracePeriodMs = 900L)
+    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 42.0f)
 
     fun resetLiveVideoTracking() {
         liveVideoTracker.reset()
@@ -551,16 +551,15 @@ class GhaddViewModel(
                 }
 
                 val activeSettings = settings.value
+                val hadOverlay = _liveVideoOverlayBitmap.value != null
                 val result = detector.detect(
                     bitmap = frameBitmap,
                     target = activeSettings.blurTarget,
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
-                    personFilter = activeSettings.personFilter
+                    personFilter = activeSettings.personFilter,
+                    silhouetteFallbackWhenNoFaces = hadOverlay
                 )
-                if (sceneChange == SceneChangeType.SCENE_CUT) {
-                    liveVideoTracker.reset()
-                }
 
                 val normalized = mutableListOf<RectF>()
                 if (activeSettings.blurTarget == BlurTarget.FULL_PERSON ||
@@ -574,19 +573,40 @@ class GhaddViewModel(
                     )
                 }
                 if (activeSettings.blurTarget != BlurTarget.FULL_PERSON || result.maskBitmap == null) {
-                    for (face in result.faceBounds) {
-                        val padW = face.width() * 0.22f
-                        val padTop = face.height() * 0.34f
-                        val padBottom = face.height() * 0.20f
-                        normalized.add(
-                            RectF(
-                                ((face.left - padW) / frameBitmap.width).coerceIn(0f, 1f),
-                                ((face.top - padTop) / frameBitmap.height).coerceIn(0f, 1f),
-                                ((face.right + padW) / frameBitmap.width).coerceIn(0f, 1f),
-                                ((face.bottom + padBottom) / frameBitmap.height).coerceIn(0f, 1f)
+                    if (result.faceBounds.isNotEmpty()) {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalized.add(
+                                RectF(
+                                    ((face.left - padW) / frameBitmap.width).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / frameBitmap.height).coerceIn(0f, 1f),
+                                    ((face.right + padW) / frameBitmap.width).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / frameBitmap.height).coerceIn(0f, 1f)
+                                )
                             )
+                        }
+                    } else if (activeSettings.blurTarget == BlurTarget.FULL_FACE && hadOverlay && result.maskBitmap != null) {
+                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(
+                            maskBitmap = result.maskBitmap,
+                            padRatio = 0.16f
                         )
+                        for (blob in blobs) {
+                            val headHeight = minOf(blob.height() * 0.42f, blob.width() * 1.15f)
+                            normalized.add(
+                                RectF(
+                                    blob.left,
+                                    blob.top,
+                                    blob.right,
+                                    (blob.top + headHeight).coerceIn(blob.top + 0.04f, blob.bottom)
+                                )
+                            )
+                        }
                     }
+                }
+                if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
+                    liveVideoTracker.reset()
                 }
                 val tracked = liveVideoTracker.update(normalized)
                 val predicted = tracked.map { it.predictedBounds(leadScale = 0.65f, padRatio = 0.16f) }

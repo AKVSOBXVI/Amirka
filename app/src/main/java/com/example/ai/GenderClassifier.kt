@@ -2,7 +2,13 @@ package com.example.ai
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
 import com.example.domain.model.DetectedGender
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.max
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
@@ -50,6 +56,10 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
     private val pixelBuffer = IntArray(INPUT_WIDTH * INPUT_HEIGHT)
     private val floatInput = FloatArray(INPUT_ELEMS)
+    private val reusableInputBitmap = Bitmap.createBitmap(INPUT_WIDTH, INPUT_HEIGHT, Bitmap.Config.ARGB_8888)
+    private val reusableCanvas = Canvas(reusableInputBitmap)
+    private val resizePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val dstRect = Rect(0, 0, INPUT_WIDTH, INPUT_HEIGHT)
 
     override suspend fun warmUp() {
         withContext(litertDispatcher) {
@@ -80,17 +90,26 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 if (rawScores.size < 2) {
                     return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f)
                 }
-                val maleRaw = rawScores[0].coerceAtLeast(0f)
-                val femaleRaw = rawScores[1].coerceAtLeast(0f)
-                val sum = maleRaw + femaleRaw
-                val femaleProb = if (sum > 1e-5f) {
-                    (femaleRaw / sum).coerceIn(0f, 1f)
+                val rawMale = rawScores[0]
+                val rawFemale = rawScores[1]
+                val rawSum = rawMale + rawFemale
+                val femaleProb = if (
+                    rawMale in 0f..1.05f &&
+                    rawFemale in 0f..1.05f &&
+                    abs(rawSum - 1f) < 0.15f &&
+                    rawSum > 1e-5f
+                ) {
+                    (rawFemale / rawSum).coerceIn(0f, 1f)
                 } else {
-                    0.5f
+                    val m = max(rawMale, rawFemale)
+                    val expMale = exp((rawMale - m).toDouble()).toFloat()
+                    val expFemale = exp((rawFemale - m).toDouble()).toFloat()
+                    val expSum = expMale + expFemale
+                    if (expSum > 1e-6f) (expFemale / expSum).coerceIn(0f, 1f) else 0.5f
                 }
                 val gender = when {
-                    femaleProb >= 0.52f -> DetectedGender.FEMALE
-                    femaleProb <= 0.48f -> DetectedGender.MALE
+                    femaleProb >= 0.56f -> DetectedGender.FEMALE
+                    femaleProb <= 0.44f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
                 GenderPrediction(gender = gender, femaleConfidence = femaleProb)
@@ -169,25 +188,14 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     }
 
     private fun preprocessFaceBitmap(source: Bitmap, out: FloatArray) {
-        val scaled = Bitmap.createScaledBitmap(source, INPUT_WIDTH, INPUT_HEIGHT, true)
-        val argb = if (scaled.config == Bitmap.Config.ARGB_8888) {
-            scaled
-        } else {
-            scaled.copy(Bitmap.Config.ARGB_8888, false).also {
-                if (scaled !== source) scaled.recycle()
-            }
-        }
-        try {
-            argb.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
-            var outIdx = 0
-            for (i in pixelBuffer.indices) {
-                val p = pixelBuffer[i]
-                out[outIdx++] = ((p ushr 16) and 0xFF) / 255f
-                out[outIdx++] = ((p ushr 8) and 0xFF) / 255f
-                out[outIdx++] = (p and 0xFF) / 255f
-            }
-        } finally {
-            if (argb !== source) argb.recycle()
+        reusableCanvas.drawBitmap(source, null, dstRect, resizePaint)
+        reusableInputBitmap.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
+        var outIdx = 0
+        for (i in pixelBuffer.indices) {
+            val p = pixelBuffer[i]
+            out[outIdx++] = ((p ushr 16) and 0xFF) / 255f
+            out[outIdx++] = ((p ushr 8) and 0xFF) / 255f
+            out[outIdx++] = (p and 0xFF) / 255f
         }
     }
 
@@ -222,6 +230,9 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         runCatching {
             executor.execute {
                 closeBuffersAndModel()
+                if (!reusableInputBitmap.isRecycled) {
+                    reusableInputBitmap.recycle()
+                }
             }
         }
         scope.cancel()

@@ -39,8 +39,8 @@ data class TrackedPersonRegion(
  * fast-moving video never cause the blur overlay to vanish or flicker.
  */
 class PersonMotionTracker(
-    private val maxMissedFrames: Int = 4,
-    private val holdGracePeriodMs: Long = 520L
+    private val maxMissedFrames: Int = 7,
+    private val holdGracePeriodMs: Long = 900L
 ) {
     private var nextTrackId = 1
     private val activeTracks = mutableListOf<TrackedPersonRegion>()
@@ -64,11 +64,11 @@ class PersonMotionTracker(
 
         for (existing in activeTracks) {
             var bestIdx = -1
-            var bestScore = 0.22f
+            var bestScore = 0.18f
 
             for (i in unmatchedDetections.indices) {
                 val candidate = unmatchedDetections[i]
-                val score = computeMatchScore(existing.bounds, candidate)
+                val score = computeMatchScore(existing, candidate)
                 if (score > bestScore) {
                     bestScore = score
                     bestIdx = i
@@ -162,7 +162,11 @@ class PersonMotionTracker(
         return updatedTracks
     }
 
-    private fun computeMatchScore(a: RectF, b: RectF): Float {
+    private fun computeMatchScore(existing: TrackedPersonRegion, b: RectF): Float {
+        val a = existing.bounds
+        val predCx = (a.centerX() + existing.velocityX).coerceIn(0f, 1f)
+        val predCy = (a.centerY() + existing.velocityY).coerceIn(0f, 1f)
+
         val interLeft = max(a.left, b.left)
         val interTop = max(a.top, b.top)
         val interRight = min(a.right, b.right)
@@ -173,13 +177,15 @@ class PersonMotionTracker(
         val unionArea = (a.width() * a.height()) + (b.width() * b.height()) - interArea
         val iou = if (unionArea > 0f) interArea / unionArea else 0f
 
-        val dx = a.centerX() - b.centerX()
-        val dy = a.centerY() - b.centerY()
+        val dx = predCx - b.centerX()
+        val dy = predCy - b.centerY()
         val dist = kotlin.math.sqrt(dx * dx + dy * dy)
-        if (iou <= 0f && dist > 0.22f) return 0f
+        // Allow wider continuous lock when tracking an active moving person; keep tight for newly missed tracks
+        val maxDist = if (existing.framesMissed <= 2) 0.34f else 0.26f
+        if (iou <= 0f && dist > maxDist) return 0f
 
-        val proximity = (1f - (dist / 0.35f)).coerceIn(0f, 1f)
-        return iou * 0.65f + proximity * 0.35f
+        val proximity = (1f - (dist / (maxDist + 0.08f))).coerceIn(0f, 1f)
+        return iou * 0.58f + proximity * 0.42f
     }
 
     companion object {
