@@ -431,7 +431,14 @@ class ScreenShieldService : Service() {
                 powerProfile = activeSettings.powerProfile,
                 streamMode = true,
                 personFilter = activeSettings.personFilter,
-                silhouetteFallbackWhenNoFaces = hadActiveOverlay && !filterChanged
+                silhouetteFallbackWhenNoFaces = hadActiveOverlay &&
+                    !filterChanged &&
+                    activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
+                occludedNormalizedRegions = if (hadActiveOverlay && !filterChanged) {
+                    activeNormalizedRegions
+                } else {
+                    emptyList()
+                }
             )
 
             val extracted = PersonMotionTracker.extractTargetBounds(

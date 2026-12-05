@@ -836,4 +836,58 @@ class PersonTrackingAndBlurTest {
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
         assertTrue(analyticsFile.readBytes().contentEquals(payload))
     }
+
+    @Test
+    fun inanimateObjectsAndAnimalsAreStrictlyRejectedWhileHumansPass() {
+        // House, room, walls, furniture, and vehicles must be strictly rejected
+        assertTrue(
+            AnimalExclusionFilter.isNonHumanOrInanimateLabels(
+                listOf(SubjectLabelScore("Room", 0.82f), SubjectLabelScore("Furniture", 0.78f), SubjectLabelScore("Wall", 0.71f))
+            )
+        )
+        assertTrue(
+            AnimalExclusionFilter.isNonHumanOrInanimateLabels(
+                listOf(SubjectLabelScore("House", 0.79f), SubjectLabelScore("Sofa", 0.68f))
+            )
+        )
+        assertTrue(
+            AnimalExclusionFilter.isNonHumanOrInanimateLabels(
+                listOf(SubjectLabelScore("Car", 0.86f), SubjectLabelScore("Vehicle", 0.82f))
+            )
+        )
+        // Even an unlisted object on a faceless segmentation blob with zero human evidence must be rejected
+        assertTrue(
+            AnimalExclusionFilter.isNonHumanOrInanimateLabels(
+                labels = listOf(SubjectLabelScore("Bookshelf", 0.74f), SubjectLabelScore("Wood", 0.65f)),
+                isSegmentationBlobWithoutFace = true
+            )
+        )
+        // A real person standing in front of a wall must remain preserved
+        assertFalse(
+            AnimalExclusionFilter.isNonHumanOrInanimateLabels(
+                labels = listOf(SubjectLabelScore("Person", 0.90f), SubjectLabelScore("Face", 0.84f), SubjectLabelScore("Wall", 0.45f)),
+                isSegmentationBlobWithoutFace = false
+            )
+        )
+    }
+
+    @Test
+    fun neutralOrUncertainGenderNeverLeaksIntoWomenOnlyOrMenOnly() {
+        val neutralUnknown = DetectedFaceRegion(
+            trackingId = 99,
+            bounds = RectF(10f, 10f, 90f, 90f),
+            gender = DetectedGender.UNKNOWN,
+            femaleConfidence = 0.50f
+        )
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(neutralUnknown, PersonFilter.WOMEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(neutralUnknown, PersonFilter.MEN_ONLY))
+        assertTrue(PersonDetectorEngine.shouldBlurRegion(neutralUnknown, PersonFilter.WOMEN_AND_MEN))
+
+        val clearWoman = DetectedFaceRegion(100, RectF(10f, 10f, 90f, 90f), gender = DetectedGender.FEMALE, femaleConfidence = 0.89f)
+        val clearMan = DetectedFaceRegion(101, RectF(110f, 10f, 190f, 90f), gender = DetectedGender.MALE, femaleConfidence = 0.12f)
+        assertTrue(PersonDetectorEngine.shouldBlurRegion(clearWoman, PersonFilter.WOMEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(clearWoman, PersonFilter.MEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(clearMan, PersonFilter.WOMEN_ONLY))
+        assertTrue(PersonDetectorEngine.shouldBlurRegion(clearMan, PersonFilter.MEN_ONLY))
+    }
 }

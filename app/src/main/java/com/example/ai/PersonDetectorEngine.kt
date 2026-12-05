@@ -117,7 +117,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.03f)
+            .setMinFaceSize(0.045f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -134,7 +134,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.03f)
+            .setMinFaceSize(0.045f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -210,7 +210,8 @@ class PersonDetectorEngine(
         powerProfile: PowerProfile,
         streamMode: Boolean = false,
         personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN,
-        silhouetteFallbackWhenNoFaces: Boolean = false
+        silhouetteFallbackWhenNoFaces: Boolean = false,
+        occludedNormalizedRegions: List<RectF> = emptyList()
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
         ensureMlKitAccelerationStoreReady(appContext)
@@ -266,7 +267,8 @@ class PersonDetectorEngine(
                             invScaleX = invScaleX,
                             invScaleY = invScaleY,
                             classifyGender = personFilter != PersonFilter.WOMEN_AND_MEN,
-                            streamMode = streamMode
+                            streamMode = streamMode,
+                            occludedNormalizedRegions = occludedNormalizedRegions
                         )
                     }
                 } else {
@@ -276,11 +278,12 @@ class PersonDetectorEngine(
                 var segResult = segDeferred?.await()
                 val allFaces = faceDeferred?.await().orEmpty()
 
-                // Continuous-lock fallback: if FULL_FACE or EYES_ONLY temporarily loses a sideways/fast-moving face
-                // during live tracking, run stream segmentation on the same scaled frame to stay locked.
+                // Continuous-lock fallback ONLY for WOMEN_AND_MEN when a confirmed face is temporarily sideways;
+                // never allow unverified silhouettes when filtering specifically for WOMEN_ONLY or MEN_ONLY.
                 if (
                     segResult == null &&
                     silhouetteFallbackWhenNoFaces &&
+                    personFilter == PersonFilter.WOMEN_AND_MEN &&
                     (target == BlurTarget.FULL_FACE || target == BlurTarget.EYES_ONLY) &&
                     allFaces.isEmpty()
                 ) {
@@ -290,7 +293,7 @@ class PersonDetectorEngine(
                     }
                 }
 
-                // Always exclude non-human animal/pet blobs before applying gender or blur masks
+                // Always exclude animals AND inanimate objects (rooms, walls, furniture, etc.)
                 val humanOnlyMaskPair = if (segResult?.first != null && subjectSpeciesFilter != null) {
                     excludeNonHumanBlobsFromMask(
                         maskBitmap = segResult.first!!,
@@ -303,20 +306,25 @@ class PersonDetectorEngine(
 
                 val filteredFaces = filterFacesByPersonFilter(allFaces, personFilter)
 
-                // If user selected Women Only or Men Only and segmentation ran, keep only person blobs
-                // associated with matching faces so opposite-gender people remain unblurred.
+                // If user selected Women Only or Men Only:
+                // - When faces are present, keep only person blobs associated with matching gender faces.
+                // - When NO verified face is detected at all, do not blur unverified silhouettes.
                 val finalMaskPair = if (
                     humanOnlyMaskPair?.first != null &&
-                    personFilter != PersonFilter.WOMEN_AND_MEN &&
-                    allFaces.isNotEmpty()
+                    personFilter != PersonFilter.WOMEN_AND_MEN
                 ) {
-                    filterSegmentationMaskByFaces(
-                        maskBitmap = humanOnlyMaskPair.first!!,
-                        imageWidth = bitmap.width.toFloat(),
-                        imageHeight = bitmap.height.toFloat(),
-                        allFaces = allFaces,
-                        matchedFaces = filteredFaces
-                    )
+                    if (allFaces.isEmpty() || filteredFaces.isEmpty()) {
+                        humanOnlyMaskPair.first?.recycle()
+                        null
+                    } else {
+                        filterSegmentationMaskByFaces(
+                            maskBitmap = humanOnlyMaskPair.first!!,
+                            imageWidth = bitmap.width.toFloat(),
+                            imageHeight = bitmap.height.toFloat(),
+                            allFaces = allFaces,
+                            matchedFaces = filteredFaces
+                        )
+                    }
                 } else {
                     humanOnlyMaskPair
                 }
@@ -347,7 +355,8 @@ class PersonDetectorEngine(
         invScaleX: Float,
         invScaleY: Float,
         classifyGender: Boolean,
-        streamMode: Boolean
+        streamMode: Boolean,
+        occludedNormalizedRegions: List<RectF> = emptyList()
     ): List<DetectedFaceRegion> = coroutineScope {
         if (faces.isEmpty()) return@coroutineScope emptyList()
         val nowMs = try {
@@ -368,6 +377,12 @@ class PersonDetectorEngine(
                     (b.right * invScaleX).coerceIn(0f, srcW),
                     (b.bottom * invScaleY).coerceIn(0f, srcH)
                 )
+                val fw = scaledBounds.width()
+                val fh = scaledBounds.height()
+                val aspect = if (fh > 0f) fw / fh else 0f
+                if (fw < 18f || fh < 18f || aspect !in 0.45f..1.75f) {
+                    return@async null
+                }
 
                 val contourPoints = face.getContour(FaceContour.FACE)?.points
                     ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
@@ -390,10 +405,14 @@ class PersonDetectorEngine(
                     }
 
                 val trackId = face.trackingId
-                val normCx = scaledBounds.centerX() / srcW
-                val normCy = scaledBounds.centerY() / srcH
-                val normW = scaledBounds.width() / srcW
-                val normH = scaledBounds.height() / srcH
+                val normLeft = scaledBounds.left / srcW
+                val normTop = scaledBounds.top / srcH
+                val normRight = scaledBounds.right / srcW
+                val normBottom = scaledBounds.bottom / srcH
+                val normCx = (normLeft + normRight) * 0.5f
+                val normCy = (normTop + normBottom) * 0.5f
+                val normW = (normRight - normLeft).coerceAtLeast(1e-4f)
+                val normH = (normBottom - normTop).coerceAtLeast(1e-4f)
 
                 var cachedHuman = if (trackId != null) {
                     synchronized(faceHumanCache) { faceHumanCache[trackId] }
@@ -430,15 +449,28 @@ class PersonDetectorEngine(
                     return@async null
                 }
 
+                val faceArea = normW * normH
+                val isCoveredByOwnOverlay = occludedNormalizedRegions.any { occ ->
+                    val il = max(normLeft, occ.left)
+                    val it = max(normTop, occ.top)
+                    val ir = min(normRight, occ.right)
+                    val ib = min(normBottom, occ.bottom)
+                    val interArea = max(0f, ir - il) * max(0f, ib - it)
+                    (interArea / faceArea) >= 0.16f
+                }
+
                 val shouldVerifySpecies = speciesFilter != null &&
-                    scaledBounds.width() >= 18f &&
-                    scaledBounds.height() >= 18f &&
+                    !isCoveredByOwnOverlay &&
                     (!streamMode || trackId == null || cachedHuman == null)
+
+                val lockCleanGenderUnderOverlay = isCoveredByOwnOverlay &&
+                    existingGenderState != null &&
+                    existingGenderState.hasReliableScore &&
+                    existingGenderState.latchedGender != DetectedGender.UNKNOWN
 
                 val shouldClassifyGender = classifyGender &&
                     genderClassifier != null &&
-                    scaledBounds.width() >= 16f &&
-                    scaledBounds.height() >= 16f &&
+                    !lockCleanGenderUnderOverlay &&
                     (
                         !streamMode ||
                             trackId == null ||
@@ -692,12 +724,12 @@ class PersonDetectorEngine(
                 Bitmap.createBitmap(sourceBitmap, cropLeft, cropTop, cropRight - cropLeft, cropBottom - cropTop)
             }.getOrNull() ?: continue
 
-            val isAnimal = try {
-                filter.isAnimalOrNonHuman(blobCrop)
+            val isNonHuman = try {
+                filter.isNonHumanOrInanimateBlob(blobCrop)
             } finally {
                 if (blobCrop !== sourceBitmap) blobCrop.recycle()
             }
-            if (isAnimal) {
+            if (isNonHuman) {
                 rejectedBlobs.add(blob)
             }
         }
@@ -845,10 +877,10 @@ class PersonDetectorEngine(
 
         for (i in 0 until pixelCount) {
             val confidence = buffer.float
-            if (confidence > 0.32f) {
+            if (confidence > 0.54f) {
                 detectedCount++
-                if (confidence >= 0.50f) strongHumanCount++
-                val normalized = ((confidence - 0.32f) / 0.30f).coerceIn(0f, 1f)
+                if (confidence >= 0.72f) strongHumanCount++
+                val normalized = ((confidence - 0.54f) / 0.26f).coerceIn(0f, 1f)
                 val alpha = (normalized * 255f).toInt()
                 pixels[i] = Color.argb(alpha, 255, 255, 255)
             } else {
@@ -858,7 +890,7 @@ class PersonDetectorEngine(
 
         val coveragePercent = ((detectedCount * 100f) / pixelCount).toInt().coerceIn(0, 100)
         val strongPercent = ((strongHumanCount * 100f) / pixelCount).toInt().coerceIn(0, 100)
-        if (coveragePercent < 1 || strongPercent < 1) {
+        if (coveragePercent < 2 || strongPercent < 2) {
             return null to 0
         }
 
@@ -962,12 +994,12 @@ class PersonDetectorEngine(
             PersonFilter.WOMEN_ONLY -> when (region.gender) {
                 DetectedGender.FEMALE -> true
                 DetectedGender.MALE -> false
-                DetectedGender.UNKNOWN -> region.femaleConfidence >= 0.50f
+                DetectedGender.UNKNOWN -> region.femaleConfidence > 0.505f
             }
             PersonFilter.MEN_ONLY -> when (region.gender) {
                 DetectedGender.MALE -> true
                 DetectedGender.FEMALE -> false
-                DetectedGender.UNKNOWN -> region.femaleConfidence <= 0.50f
+                DetectedGender.UNKNOWN -> region.femaleConfidence < 0.495f
             }
         }
 

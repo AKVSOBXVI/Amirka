@@ -276,8 +276,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.38f
-        private const val BORDERLINE_HIGH = 0.62f
+        private const val BORDERLINE_LOW = 0.34f
+        private const val BORDERLINE_HIGH = 0.66f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

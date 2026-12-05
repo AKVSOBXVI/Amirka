@@ -19,12 +19,13 @@ data class SubjectLabelScore(
 interface SubjectSpeciesFilter : AutoCloseable {
     suspend fun warmUp() {}
     suspend fun isAnimalOrNonHuman(cropBitmap: Bitmap): Boolean
+    suspend fun isNonHumanOrInanimateBlob(cropBitmap: Bitmap): Boolean = isAnimalOrNonHuman(cropBitmap)
 }
 
 /**
- * On-device ML Kit image-labeling verifier that prevents blurring animals, pets,
- * and non-human subjects even when a generic foreground segmenter or face detector
- * outputs a candidate region over a moving pet or animal.
+ * On-device ML Kit image-labeling verifier that strictly blocks BOTH animals/pets AND
+ * inanimate objects (house interiors, rooms, walls, furniture, appliances, vehicles, plants)
+ * so only genuine human subjects can receive blur overlays.
  */
 class AnimalExclusionFilter : SubjectSpeciesFilter {
 
@@ -48,14 +49,23 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
         }
     }
 
-    override suspend fun isAnimalOrNonHuman(cropBitmap: Bitmap): Boolean {
+    override suspend fun isAnimalOrNonHuman(cropBitmap: Bitmap): Boolean =
+        classifyCropAsNonHuman(cropBitmap, isSegmentationBlobWithoutFace = false)
+
+    override suspend fun isNonHumanOrInanimateBlob(cropBitmap: Bitmap): Boolean =
+        classifyCropAsNonHuman(cropBitmap, isSegmentationBlobWithoutFace = true)
+
+    private suspend fun classifyCropAsNonHuman(
+        cropBitmap: Bitmap,
+        isSegmentationBlobWithoutFace: Boolean
+    ): Boolean {
         if (cropBitmap.isRecycled || cropBitmap.width < 16 || cropBitmap.height < 16) {
             return false
         }
         return runCatching {
             val labels = imageLabeler.process(InputImage.fromBitmap(cropBitmap, 0)).awaitTask()
             val mapped = labels.map { SubjectLabelScore(it.text, it.confidence) }
-            isAnimalOrNonHumanLabels(mapped)
+            isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace)
         }.getOrDefault(false)
     }
 
@@ -81,6 +91,24 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
             "plush", "stuffed", "teddy", "wildlife", "fauna"
         )
 
+        private val INANIMATE_OBJECT_TOKENS = setOf(
+            "room", "house", "home", "building", "wall", "floor", "flooring", "ceiling",
+            "roof", "door", "window", "curtain", "drape", "blind", "furniture", "chair",
+            "couch", "sofa", "table", "desk", "bed", "pillow", "cushion", "mattress",
+            "cabinet", "closet", "wardrobe", "drawer", "shelf", "bookshelf", "lamp",
+            "lampshade", "chandelier", "light", "lighting", "carpet", "rug", "wood",
+            "brick", "concrete", "stone", "tile", "glass", "mirror", "television",
+            "tv", "monitor", "screen", "laptop", "computer", "keyboard", "appliance",
+            "refrigerator", "oven", "stove", "sink", "toilet", "bathtub", "kitchen",
+            "bathroom", "bedroom", "living", "office", "hallway", "corridor", "stairs",
+            "staircase", "architecture", "interior", "exterior", "property", "estate",
+            "plant", "tree", "flower", "flowerpot", "houseplant", "grass", "sky",
+            "cloud", "water", "car", "vehicle", "truck", "bus", "bicycle", "motorcycle",
+            "bottle", "cup", "mug", "plate", "bowl", "food", "fruit", "vegetable",
+            "book", "paper", "box", "bag", "statue", "sculpture", "painting", "art",
+            "picture", "frame", "clock", "vase", "toy", "electronics", "gadget"
+        )
+
         private val BROAD_NON_HUMAN_TOKENS = setOf(
             "mammal", "mammals", "vertebrate", "vertebrates", "organism", "creature"
         )
@@ -91,13 +119,20 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
             "clothing", "clothes", "shirt", "dress", "jacket", "outerwear", "coat",
             "hijab", "headscarf", "scarf", "glasses", "sunglasses", "eyewear",
             "eyebrow", "forehead", "cheek", "chin", "neck", "shoulder", "hand",
-            "arm", "skin", "crowd", "fashion"
+            "arm", "skin", "crowd", "fashion", "eye", "nose", "mouth", "ear"
         )
 
-        fun isAnimalOrNonHumanLabels(labels: List<SubjectLabelScore>): Boolean {
+        fun isAnimalOrNonHumanLabels(labels: List<SubjectLabelScore>): Boolean =
+            isNonHumanOrInanimateLabels(labels, isSegmentationBlobWithoutFace = false)
+
+        fun isNonHumanOrInanimateLabels(
+            labels: List<SubjectLabelScore>,
+            isSegmentationBlobWithoutFace: Boolean = false
+        ): Boolean {
             if (labels.isEmpty()) return false
 
             var maxSpecificAnimalConf = 0f
+            var maxInanimateConf = 0f
             var maxBroadAnimalConf = 0f
             var maxHumanConf = 0f
 
@@ -109,11 +144,15 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
                     .filter { it.isNotEmpty() }
 
                 val hasSpecificAnimal = tokens.any { it in SPECIFIC_ANIMAL_TOKENS }
+                val hasInanimate = tokens.any { it in INANIMATE_OBJECT_TOKENS }
                 val hasBroadAnimal = tokens.any { it in BROAD_NON_HUMAN_TOKENS }
                 val hasHumanEvidence = tokens.any { it in HUMAN_EVIDENCE_TOKENS }
 
                 if (hasSpecificAnimal) {
                     maxSpecificAnimalConf = max(maxSpecificAnimalConf, conf)
+                }
+                if (hasInanimate) {
+                    maxInanimateConf = max(maxInanimateConf, conf)
                 }
                 if (hasBroadAnimal) {
                     maxBroadAnimalConf = max(maxBroadAnimalConf, conf)
@@ -123,13 +162,21 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
                 }
             }
 
-            if (maxSpecificAnimalConf >= 0.62f && maxHumanConf < 0.72f) {
+            if (maxSpecificAnimalConf >= 0.60f && maxHumanConf < 0.72f) {
                 return true
             }
-            if (maxSpecificAnimalConf >= 0.42f && maxHumanConf < maxSpecificAnimalConf + 0.10f) {
+            if (maxSpecificAnimalConf >= 0.40f && maxHumanConf < maxSpecificAnimalConf + 0.12f) {
                 return true
             }
-            if (maxBroadAnimalConf >= 0.58f && maxHumanConf == 0f) {
+            if (maxInanimateConf >= 0.42f && maxHumanConf < maxInanimateConf + 0.10f) {
+                return true
+            }
+            if (maxBroadAnimalConf >= 0.55f && maxHumanConf == 0f) {
+                return true
+            }
+            // For a faceless segmentation foreground blob, require at least some human evidence
+            // whenever ML Kit ImageLabeling recognizes objects in that crop
+            if (isSegmentationBlobWithoutFace && maxHumanConf < 0.38f) {
                 return true
             }
             return false
