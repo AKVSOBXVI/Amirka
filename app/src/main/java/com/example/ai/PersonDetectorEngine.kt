@@ -372,7 +372,8 @@ class PersonDetectorEngine(
                 }
 
             val trackId = face.trackingId
-            val shouldVerifySpecies = subjectSpeciesFilter != null && (
+            val speciesFilter = subjectSpeciesFilter
+            val shouldVerifySpecies = speciesFilter != null && (
                 !streamMode ||
                     trackId == null ||
                     synchronized(faceHumanCache) { faceHumanCache[trackId] == null }
@@ -381,7 +382,7 @@ class PersonDetectorEngine(
                 val speciesCrop = cropFaceWithMargin(sourceBitmap, scaledBounds, leftEyeCenter, rightEyeCenter)
                 if (speciesCrop != null) {
                     val isAnimal = try {
-                        subjectSpeciesFilter!!.isAnimalOrNonHuman(speciesCrop)
+                        speciesFilter.isAnimalOrNonHuman(speciesCrop)
                     } finally {
                         if (speciesCrop !== sourceBitmap) speciesCrop.recycle()
                     }

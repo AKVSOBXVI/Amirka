@@ -16,10 +16,12 @@ import com.example.ai.AnimalExclusionFilter
 import com.example.ai.BlurRenderer
 import com.example.ai.FrameSceneAnalyzer
 import com.example.ai.GenderPrediction
+import com.example.ai.HaloMotionTracker
 import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
 import com.example.ai.SceneChangeType
 import com.example.ai.SubjectLabelScore
+import com.example.ai.TrackedPersonRegion
 import com.example.data.ProtectedAppsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -655,5 +657,109 @@ class PersonTrackingAndBlurTest {
         assertTrue(ids.containsAll(listOf("tiktok", "instagram", "youtube", "telegram", "facebook", "snapchat", "whatsapp", "x")))
         // In test sandbox none of these third-party apps are installed, so isInstalled must honestly be false
         assertFalse(apps.first { it.id == "tiktok" }.isInstalled)
+    }
+
+    @Test
+    fun haloMotionTrackerFollowsLeftRightMovementWhenInnerFaceCoreIsOccluded() {
+        val w = 240
+        val h = 160
+        fun drawSubjectFrame(centerX: Float, occludeEyes: Boolean): Bitmap {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            // Bright background so dark hair/shoulders halo has strong contrast
+            canvas.drawColor(Color.rgb(225, 225, 225))
+            // Dark shoulders + hair outline around face
+            canvas.drawOval(centerX - 38f, 34f, centerX + 38f, 114f, Paint().apply { color = Color.rgb(35, 28, 25) })
+            // Skin-toned lower face / jaw (unblurred below eye strip)
+            canvas.drawOval(centerX - 24f, 48f, centerX + 24f, 102f, Paint().apply { color = Color.rgb(215, 175, 145) })
+            // Dark chin/mouth line
+            canvas.drawRect(centerX - 10f, 84f, centerX + 10f, 90f, Paint().apply { color = Color.rgb(90, 45, 45) })
+            if (occludeEyes) {
+                // Opaque blur overlay covering the eye strip so ML Kit could be occluded
+                canvas.drawRect(centerX - 26f, 52f, centerX + 26f, 70f, Paint().apply { color = Color.rgb(18, 28, 30) })
+            }
+            return bmp
+        }
+
+        val halo = HaloMotionTracker(maxBlindFollowMs = 2000L)
+        val initialBox = RectF((100f - 26f) / w, 52f / h, (100f + 26f) / w, 70f / h)
+        val initialTrack = TrackedPersonRegion(
+            trackId = 1,
+            bounds = initialBox,
+            velocityX = 0f,
+            velocityY = 0f,
+            framesMissed = 0,
+            lastSeenElapsedMs = 1000L
+        )
+
+        val seedFrame = drawSubjectFrame(centerX = 100f, occludeEyes = true)
+        halo.updateSignatures(
+            bitmap = seedFrame,
+            tracks = listOf(initialTrack),
+            occludedRegions = listOf(initialBox),
+            target = BlurTarget.EYES_ONLY
+        )
+
+        // Person moves right +16px while blur overlay remains visible over the eyes
+        val movedRightFrame = drawSubjectFrame(centerX = 116f, occludeEyes = true)
+        val followedRight = halo.trackViaHalo(
+            bitmap = movedRightFrame,
+            occludedRegions = listOf(initialBox),
+            target = BlurTarget.EYES_ONLY,
+            nowElapsedMs = 1150L
+        )
+        assertEquals(1, followedRight.size)
+        val expectedRightCx = 116f / w
+        assertTrue(
+            "Expected halo to follow right shift to ~$expectedRightCx, got ${followedRight[0].centerX()}",
+            kotlin.math.abs(followedRight[0].centerX() - expectedRightCx) < 0.045f
+        )
+
+        // Person reverses left -20px (to x=96) while blur overlay stays visible
+        val movedLeftFrame = drawSubjectFrame(centerX = 96f, occludeEyes = true)
+        val followedLeft = halo.trackViaHalo(
+            bitmap = movedLeftFrame,
+            occludedRegions = followedRight,
+            target = BlurTarget.EYES_ONLY,
+            nowElapsedMs = 1300L
+        )
+        assertEquals(1, followedLeft.size)
+        val expectedLeftCx = 96f / w
+        assertTrue(
+            "Expected halo to follow left reversal to ~$expectedLeftCx, got ${followedLeft[0].centerX()}",
+            kotlin.math.abs(followedLeft[0].centerX() - expectedLeftCx) < 0.055f
+        )
+
+        // After maxBlindFollowMs expires without ML Kit confirmation, blind follow stops cleanly
+        val expired = halo.trackViaHalo(
+            bitmap = movedLeftFrame,
+            occludedRegions = followedLeft,
+            target = BlurTarget.EYES_ONLY,
+            nowElapsedMs = 3500L
+        )
+        assertTrue(expired.isEmpty())
+    }
+
+    @Test
+    fun motionTrackerHoldAndRefreshKeepBlurVisibleUntil1100msGraceExpires() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 1100L)
+        val initial = tracker.update(listOf(RectF(0.30f, 0.35f, 0.55f, 0.45f)), nowElapsedMs = 10_000L)
+        assertEquals(1, initial.size)
+
+        // Static scene after 900ms refreshes Hold so stationary person never drops out
+        val refreshed = tracker.refreshHold(nowElapsedMs = 10_900L)
+        assertEquals(1, refreshed.size)
+
+        // Once misses begin after 10_900ms, track remains solid through 11_950ms (1050ms < 1100ms)
+        val heldAt600ms = tracker.update(emptyList(), nowElapsedMs = 11_500L)
+        assertEquals(1, heldAt600ms.size)
+        val heldAt1050ms = tracker.update(emptyList(), nowElapsedMs = 11_950L)
+        assertEquals(1, heldAt1050ms.size)
+
+        // Only after >= 1100ms AND > 4 missed frames does the overlay hide
+        tracker.update(emptyList(), nowElapsedMs = 11_980L)
+        tracker.update(emptyList(), nowElapsedMs = 11_990L)
+        val expiredAfterGrace = tracker.update(emptyList(), nowElapsedMs = 12_050L)
+        assertEquals(0, expiredAfterGrace.size)
     }
 }

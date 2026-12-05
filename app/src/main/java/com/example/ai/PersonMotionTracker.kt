@@ -59,6 +59,22 @@ class PersonMotionTracker(
         nextTrackId = 1
     }
 
+    fun currentTracks(): List<TrackedPersonRegion> = activeTracks.toList()
+
+    /**
+     * Refreshes the hold grace timestamp when a frame is confirmed static/paused so
+     * active blur tracks do not expire while the subject remains stationary on screen.
+     */
+    fun refreshHold(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> {
+        for (i in activeTracks.indices) {
+            activeTracks[i] = activeTracks[i].copy(
+                framesMissed = 0,
+                lastSeenElapsedMs = nowElapsedMs
+            )
+        }
+        return activeTracks.toList()
+    }
+
     /**
      * Updates active tracks with newly detected normalized [0..1] bounding boxes.
      * Applies adaptive EMA smoothing and retains missed tracks within [holdGracePeriodMs]

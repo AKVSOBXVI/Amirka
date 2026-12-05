@@ -38,7 +38,6 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
-import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -48,9 +47,11 @@ import com.example.MainActivity
 import com.example.R
 import com.example.ai.BlurRenderer
 import com.example.ai.FrameSceneAnalyzer
+import com.example.ai.HaloMotionTracker
 import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
 import com.example.ai.SceneChangeType
+import com.example.ai.TrackedPersonRegion
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -71,7 +72,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
@@ -138,19 +138,8 @@ class ScreenShieldService : Service() {
     private var captureHandler: Handler? = null
     private var scanJob: Job? = null
 
-    private val probeImageRef = AtomicReference<Image?>(null)
-
     @Volatile
     private var frameSignal: CompletableDeferred<Unit>? = null
-
-    @Volatile
-    private var probeSignal: CompletableDeferred<Unit>? = null
-
-    @Volatile
-    private var probeCommitNs: Long = Long.MAX_VALUE
-
-    @Volatile
-    private var isProbeWaitingForPostHideFrame: Boolean = false
 
     @Volatile
     private var hasActiveDetections: Boolean = false
@@ -203,8 +192,8 @@ class ScreenShieldService : Service() {
                 if (isPaused) {
                     hasActiveDetections = false
                     activeNormalizedRegions = emptyList()
-                    lastCleanProbeTimestampMs = 0L
                     motionTracker.reset()
+                    haloTracker.reset()
                     sceneAnalyzer.reset()
                     passiveOutsideAnalyzer.reset()
                 }
@@ -309,30 +298,8 @@ class ScreenShieldService : Service() {
         captureHandler = handler
 
         val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
-        reader.setOnImageAvailableListener({ r ->
-            if (isProbeWaitingForPostHideFrame) {
-                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                val commitNs = probeCommitNs
-                val sinceCommitMs = if (commitNs == Long.MAX_VALUE) {
-                    -1L
-                } else {
-                    (System.nanoTime() - commitNs) / 1_000_000L
-                }
-                if (commitNs == Long.MAX_VALUE || sinceCommitMs < 4L) {
-                    // Discard any in-flight pre-hide blurred frame so ML Kit never sees self-occlusion
-                    img.close()
-                    return@setOnImageAvailableListener
-                }
-                // Clean post-hide frame arrived: immediately re-enable blur drawing on Main thread
-                isProbeWaitingForPostHideFrame = false
-                mainHandler.postAtFrontOfQueue {
-                    if (!isPaused) overlayView?.setProbeHidden(false)
-                }
-                probeImageRef.getAndSet(img)?.close()
-                probeSignal?.complete(Unit)
-            } else {
-                frameSignal?.complete(Unit)
-            }
+        reader.setOnImageAvailableListener({
+            frameSignal?.complete(Unit)
         }, handler)
         imageReader = reader
 
@@ -384,7 +351,9 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private val motionTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
+    // 1100ms Hold grace period inside the 800-1200ms window keeps blur solid across missed frames
+    private val motionTracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 1100L)
+    private val haloTracker = HaloMotionTracker(maxBlindFollowMs = 2600L)
     private val sceneAnalyzer = FrameSceneAnalyzer(
         staticThreshold = 1.6f,
         sceneCutThreshold = 42.0f
@@ -393,77 +362,32 @@ class ScreenShieldService : Service() {
         staticThreshold = 1.3f,
         sceneCutThreshold = 34.0f
     )
-    private var lastCleanProbeTimestampMs = 0L
 
     private suspend fun runSingleScreenScan() {
         val reader = imageReader ?: return
         val activeOverlay = overlayView
         val hadActiveOverlay = activeOverlay?.hasActiveContent() == true
-        val nowCheckMs = SystemClock.elapsedRealtime()
         val activeSettings = currentSettings
 
-        if (hadActiveOverlay) {
-            val activeProbeMinIntervalMs = when (activeSettings.powerProfile) {
-                PowerProfile.BATTERY_SAVER -> 125L
-                PowerProfile.BALANCED -> 82L
-                PowerProfile.HIGH_PRECISION -> 60L
-            }
-            val staticReprobeMs = when (activeSettings.powerProfile) {
-                PowerProfile.BATTERY_SAVER -> 440L
-                PowerProfile.BALANCED -> 360L
-                PowerProfile.HIGH_PRECISION -> 280L
-            }
-            val sinceLastProbeMs = (nowCheckMs - lastCleanProbeTimestampMs).coerceAtLeast(0L)
-
-            // Grab passive frame WITHOUT hiding the overlay to see if background/video is static or cut
-            val passiveImage = runCatching { reader.acquireLatestImage() }.getOrNull()
-            val passiveChange = if (passiveImage != null) {
-                val passiveBmp = try {
-                    imageToBitmap(passiveImage)
-                } finally {
-                    passiveImage.close()
-                }
-                if (passiveBmp != null) {
-                    try {
-                        passiveOutsideAnalyzer.analyzeOutsideRegions(passiveBmp, activeNormalizedRegions)
-                    } finally {
-                        passiveBmp.recycle()
-                    }
-                } else {
-                    SceneChangeType.MOTION
-                }
-            } else {
-                // No new frame rendered since last cycle (e.g. paused video)
-                SceneChangeType.STATIC
-            }
-
-            val shouldSkipHideProbe = when (passiveChange) {
-                SceneChangeType.SCENE_CUT -> false
-                SceneChangeType.STATIC -> sinceLastProbeMs < staticReprobeMs
-                SceneChangeType.MOTION -> sinceLastProbeMs < activeProbeMinIntervalMs
-            }
-            if (shouldSkipHideProbe) {
-                return
-            }
-        }
-
-        val image: Image? = if (hadActiveOverlay) {
-            captureCleanPostHideFrame(reader)
+        // Acquire the latest screen frame directly WITHOUT ever hiding the overlay window
+        val existingImage = runCatching { reader.acquireLatestImage() }.getOrNull()
+        val image: Image? = if (existingImage != null) {
+            existingImage
         } else {
-            val existing = runCatching { reader.acquireLatestImage() }.getOrNull()
-            if (existing != null) {
-                existing
-            } else {
-                val signal = CompletableDeferred<Unit>()
-                frameSignal = signal
-                withTimeoutOrNull(36L) { signal.await() }
-                frameSignal = null
-                runCatching { reader.acquireLatestImage() }.getOrNull()
-            }
+            val signal = CompletableDeferred<Unit>()
+            frameSignal = signal
+            withTimeoutOrNull(32L) { signal.await() }
+            frameSignal = null
+            runCatching { reader.acquireLatestImage() }.getOrNull()
         }
 
         // Never drop held regions/overlay when SurfaceFlinger has not emitted a fresh frame yet
-        if (image == null) return
+        if (image == null) {
+            if (hadActiveOverlay) {
+                motionTracker.refreshHold(SystemClock.elapsedRealtime())
+            }
+            return
+        }
 
         val nowMs = SystemClock.elapsedRealtime()
         val bitmap = try {
@@ -476,7 +400,20 @@ class ScreenShieldService : Service() {
         var bodyOverlayBitmap: Bitmap? = null
         try {
             val sceneChange = sceneAnalyzer.analyze(bitmap)
-            lastCleanProbeTimestampMs = nowMs
+            val outsideChange = if (hadActiveOverlay && activeNormalizedRegions.isNotEmpty()) {
+                passiveOutsideAnalyzer.analyzeOutsideRegions(bitmap, activeNormalizedRegions)
+            } else {
+                sceneChange
+            }
+
+            // Static/paused screen: keep existing blur continuously displayed and refresh Hold timer
+            if (hadActiveOverlay &&
+                sceneChange == SceneChangeType.STATIC &&
+                outsideChange == SceneChangeType.STATIC
+            ) {
+                motionTracker.refreshHold(nowMs)
+                return
+            }
 
             val result = detector.detect(
                 bitmap = bitmap,
@@ -497,15 +434,63 @@ class ScreenShieldService : Service() {
             val normalizedDetections = extracted.normalizedBounds
             val detectedAnglesDeg = extracted.eyeAnglesDeg
 
-            // Only reset stale tracks on a hard scene cut when new detections replace them cleanly
-            if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
-                motionTracker.reset()
-            }
-
-            val tracked = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
-            val trackIds = tracked.map { it.trackId }
             val predPadRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
             val predLeadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
+
+            val tracked: List<TrackedPersonRegion> = if (normalizedDetections.isNotEmpty()) {
+                if (sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT) {
+                    val existingTracks = motionTracker.currentTracks()
+                    val overlapsExisting = existingTracks.any { oldTrack ->
+                        normalizedDetections.any { det ->
+                            RectF.intersects(oldTrack.bounds, det) ||
+                                hypot(
+                                    (oldTrack.bounds.centerX() - det.centerX()).toDouble(),
+                                    (oldTrack.bounds.centerY() - det.centerY()).toDouble()
+                                ) < 0.35
+                        }
+                    }
+                    if (!overlapsExisting) {
+                        motionTracker.reset()
+                        haloTracker.reset()
+                    }
+                }
+                val updated = motionTracker.update(normalizedDetections, nowElapsedMs = nowMs)
+                val updatedPredNorm = updated.map { it.predictedBounds(leadScale = predLeadScale, padRatio = predPadRatio) }
+                haloTracker.updateSignatures(
+                    bitmap = bitmap,
+                    tracks = updated,
+                    occludedRegions = updatedPredNorm,
+                    target = activeSettings.blurTarget
+                )
+                updated
+            } else if (hadActiveOverlay && outsideChange == SceneChangeType.STATIC) {
+                // Stationary subject under the visible blur: refresh Hold so blur never drops out
+                motionTracker.refreshHold(nowMs)
+            } else if (hadActiveOverlay &&
+                !(sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT)
+            ) {
+                // Follow unblurred surrounding halo (hairline/jaw/neck/shoulders) L/R while overlay stays visible
+                val haloFollowed = haloTracker.trackViaHalo(
+                    bitmap = bitmap,
+                    occludedRegions = activeNormalizedRegions,
+                    target = activeSettings.blurTarget,
+                    nowElapsedMs = nowMs
+                )
+                if (haloFollowed.isNotEmpty()) {
+                    motionTracker.update(haloFollowed, nowElapsedMs = nowMs)
+                } else {
+                    motionTracker.update(emptyList(), nowElapsedMs = nowMs)
+                }
+            } else {
+                // Only clear once the 1100ms Hold grace period genuinely expires
+                motionTracker.update(emptyList(), nowElapsedMs = nowMs)
+            }
+
+            if (tracked.isEmpty()) {
+                haloTracker.reset()
+            }
+
+            val trackIds = tracked.map { it.trackId }
             val predictedNorm = tracked.map { track ->
                 track.predictedBounds(leadScale = predLeadScale, padRatio = predPadRatio)
             }
@@ -603,57 +588,6 @@ class ScreenShieldService : Service() {
         }
     }
 
-    private suspend fun captureCleanPostHideFrame(reader: ImageReader): Image? {
-        // Drain stale queued buffers BEFORE hiding so we never delete our own post-hide frame
-        runCatching { reader.acquireLatestImage()?.close() }
-        probeImageRef.getAndSet(null)?.close()
-
-        val committed = CompletableDeferred<Unit>()
-        val signal = CompletableDeferred<Unit>()
-        probeCommitNs = Long.MAX_VALUE
-        probeSignal = signal
-        isProbeWaitingForPostHideFrame = true
-
-        var capturedImage: Image? = null
-        try {
-            mainHandler.postAtFrontOfQueue {
-                val view = overlayView
-                if (view != null) {
-                    view.setProbeHidden(true)
-                    Choreographer.getInstance().postFrameCallback {
-                        mainHandler.post {
-                            probeCommitNs = System.nanoTime()
-                            committed.complete(Unit)
-                        }
-                    }
-                } else {
-                    probeCommitNs = System.nanoTime()
-                    committed.complete(Unit)
-                }
-            }
-
-            withTimeoutOrNull(26L) { committed.await() }
-            if (probeCommitNs == Long.MAX_VALUE) {
-                probeCommitNs = System.nanoTime()
-            }
-
-            withTimeoutOrNull(34L) { signal.await() }
-            isProbeWaitingForPostHideFrame = false
-            capturedImage = probeImageRef.getAndSet(null)
-                ?: runCatching { reader.acquireLatestImage() }.getOrNull()
-            return capturedImage
-        } finally {
-            isProbeWaitingForPostHideFrame = false
-            probeSignal = null
-            if (capturedImage == null) {
-                probeImageRef.getAndSet(null)?.close()
-            }
-            mainHandler.postAtFrontOfQueue {
-                if (!isPaused) overlayView?.setProbeHidden(false)
-            }
-        }
-    }
-
     private fun imageToBitmap(image: Image): Bitmap? {
         val plane = image.planes.firstOrNull() ?: return null
         val buffer = plane.buffer
@@ -674,15 +608,12 @@ class ScreenShieldService : Service() {
     private fun stopShieldInternal() {
         scanJob?.cancel()
         scanJob = null
-        isProbeWaitingForPostHideFrame = false
-        probeSignal?.cancel()
-        probeSignal = null
-        probeImageRef.getAndSet(null)?.close()
         frameSignal?.cancel()
         frameSignal = null
         hasActiveDetections = false
         activeNormalizedRegions = emptyList()
         motionTracker.reset()
+        haloTracker.reset()
         sceneAnalyzer.reset()
         passiveOutsideAnalyzer.reset()
         runCatching { virtualDisplay?.release() }
@@ -794,7 +725,6 @@ class ScreenShieldService : Service() {
         private var centerAlpha: Int = 236
         private var lastAppliedRenderEffectKey: Int = -1
         private var isInterpolating: Boolean = false
-        private var isProbeHidden: Boolean = false
 
         private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -860,12 +790,6 @@ class ScreenShieldService : Service() {
             return targetRegions.isNotEmpty() || interpolatedRegions.isNotEmpty() || bodyOverlayBitmap != null
         }
 
-        fun setProbeHidden(hidden: Boolean) {
-            if (isProbeHidden == hidden) return
-            isProbeHidden = hidden
-            invalidate()
-        }
-
         private fun recycleSafelyAfterDraw(bitmap: Bitmap?) {
             if (bitmap == null || bitmap.isRecycled) return
             postDelayed({
@@ -877,7 +801,6 @@ class ScreenShieldService : Service() {
 
         fun clearOverlay() {
             isInterpolating = false
-            isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
             targetTrackIds = emptyList()
@@ -896,7 +819,6 @@ class ScreenShieldService : Service() {
 
         fun release() {
             isInterpolating = false
-            isProbeHidden = false
             removeCallbacks(interpolationRunnable)
             targetRegions = emptyList()
             targetTrackIds = emptyList()
@@ -1082,7 +1004,6 @@ class ScreenShieldService : Service() {
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (isProbeHidden) return
             val viewW = width.toFloat()
             val viewH = height.toFloat()
             if (viewW <= 0f || viewH <= 0f) return
