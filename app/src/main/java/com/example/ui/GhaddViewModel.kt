@@ -158,6 +158,13 @@ class GhaddViewModel(
                 adMobManager.onProtectionActiveChanged(status is ScreenShieldStatus.Active)
             }
         }
+
+        viewModelScope.launch(Dispatchers.Default) {
+            val initial = settings.value
+            runCatching {
+                detector.warmUp(initial.blurTarget, initial.powerProfile, initial.personFilter)
+            }
+        }
     }
 
     fun setNonPersonalizedAdsOnly(enabled: Boolean) {

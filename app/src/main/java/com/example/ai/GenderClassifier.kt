@@ -85,32 +85,25 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
             try {
                 preprocessFaceBitmap(faceCrop, floatInput)
-                inputs[0].writeFloat(floatInput)
-                model.run(inputs, outputs)
-                val rawScores = outputs[0].readFloat()
-                if (rawScores.size < 2) {
-                    return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
+                var femaleProb = runInferenceForProb(model, floatInput) ?: return@withContext GenderPrediction(
+                    DetectedGender.UNKNOWN,
+                    0.5f,
+                    hasModelScore = false
+                )
+
+                // Zero-allocation horizontal mirror consensus ONLY on borderline predictions (0.38..0.62)
+                // so clear faces run in 1 fast pass while angled/shadowed faces lock accurately on frame 1
+                if (femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
+                    fillMirroredFromPixelBuffer(floatInput)
+                    val mirroredProb = runInferenceForProb(model, floatInput)
+                    if (mirroredProb != null) {
+                        femaleProb = ((femaleProb + mirroredProb) * 0.5f).coerceIn(0f, 1f)
+                    }
                 }
-                val rawMale = rawScores[0]
-                val rawFemale = rawScores[1]
-                val rawSum = rawMale + rawFemale
-                val femaleProb = if (
-                    rawMale in 0f..1.05f &&
-                    rawFemale in 0f..1.05f &&
-                    abs(rawSum - 1f) < 0.15f &&
-                    rawSum > 1e-5f
-                ) {
-                    (rawFemale / rawSum).coerceIn(0f, 1f)
-                } else {
-                    val m = max(rawMale, rawFemale)
-                    val expMale = exp((rawMale - m).toDouble()).toFloat()
-                    val expFemale = exp((rawFemale - m).toDouble()).toFloat()
-                    val expSum = expMale + expFemale
-                    if (expSum > 1e-6f) (expFemale / expSum).coerceIn(0f, 1f) else 0.5f
-                }
+
                 val gender = when {
-                    femaleProb >= 0.53f -> DetectedGender.FEMALE
-                    femaleProb <= 0.47f -> DetectedGender.MALE
+                    femaleProb >= 0.525f -> DetectedGender.FEMALE
+                    femaleProb <= 0.475f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
                 GenderPrediction(gender = gender, femaleConfidence = femaleProb, hasModelScore = true)
@@ -118,6 +111,30 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
             }
         }
+
+    private fun runInferenceForProb(model: CompiledModel, inputData: FloatArray): Float? {
+        inputs[0].writeFloat(inputData)
+        model.run(inputs, outputs)
+        val rawScores = outputs[0].readFloat()
+        if (rawScores.size < 2) return null
+        val rawMale = rawScores[0]
+        val rawFemale = rawScores[1]
+        val rawSum = rawMale + rawFemale
+        return if (
+            rawMale in 0f..1.05f &&
+            rawFemale in 0f..1.05f &&
+            abs(rawSum - 1f) < 0.15f &&
+            rawSum > 1e-5f
+        ) {
+            (rawFemale / rawSum).coerceIn(0f, 1f)
+        } else {
+            val m = max(rawMale, rawFemale)
+            val expMale = exp((rawMale - m).toDouble()).toFloat()
+            val expFemale = exp((rawFemale - m).toDouble()).toFloat()
+            val expSum = expMale + expFemale
+            if (expSum > 1e-6f) (expFemale / expSum).coerceIn(0f, 1f) else 0.5f
+        }
+    }
 
     private fun initModelOnExecutor() {
         initAttempted = true
@@ -163,7 +180,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     }
                 }
                 cpuOptions = CompiledModel.CpuOptions(
-                    numThreads = 2,
+                    numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
                     xnnPackFlags = 0x23,
                     xnnPackWeightCachePath = cache.path
                 )
@@ -194,9 +211,22 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         var outIdx = 0
         for (i in pixelBuffer.indices) {
             val p = pixelBuffer[i]
-            out[outIdx++] = ((p ushr 16) and 0xFF) / 255f
-            out[outIdx++] = ((p ushr 8) and 0xFF) / 255f
-            out[outIdx++] = (p and 0xFF) / 255f
+            out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
+            out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
+            out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+        }
+    }
+
+    private fun fillMirroredFromPixelBuffer(out: FloatArray) {
+        var outIdx = 0
+        for (y in 0 until INPUT_HEIGHT) {
+            val rowStart = y * INPUT_WIDTH
+            for (x in INPUT_WIDTH - 1 downTo 0) {
+                val p = pixelBuffer[rowStart + x]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+            }
         }
     }
 
@@ -246,6 +276,9 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
+        private const val BORDERLINE_LOW = 0.38f
+        private const val BORDERLINE_HIGH = 0.62f
+        private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile
         private var sharedEnvironment: Environment? = null

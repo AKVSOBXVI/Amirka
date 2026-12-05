@@ -56,6 +56,7 @@ import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
+import com.example.domain.model.PersonFilter
 import com.example.domain.model.PowerProfile
 import com.example.domain.model.ScreenShieldStatus
 import kotlinx.coroutines.CompletableDeferred
@@ -362,12 +363,20 @@ class ScreenShieldService : Service() {
         staticThreshold = 1.3f,
         sceneCutThreshold = 34.0f
     )
+    @Volatile
+    private var lastScannedPersonFilter: PersonFilter? = null
 
     private suspend fun runSingleScreenScan() {
         val reader = imageReader ?: return
         val activeOverlay = overlayView
         val hadActiveOverlay = activeOverlay?.hasActiveContent() == true
         val activeSettings = currentSettings
+        val filterChanged = lastScannedPersonFilter != null && lastScannedPersonFilter != activeSettings.personFilter
+        lastScannedPersonFilter = activeSettings.personFilter
+        if (filterChanged) {
+            motionTracker.reset()
+            haloTracker.reset()
+        }
 
         // Acquire the latest screen frame directly WITHOUT ever hiding the overlay window
         val existingImage = runCatching { reader.acquireLatestImage() }.getOrNull()
@@ -408,6 +417,7 @@ class ScreenShieldService : Service() {
 
             // Static/paused screen: keep existing blur continuously displayed and refresh Hold timer
             if (hadActiveOverlay &&
+                !filterChanged &&
                 sceneChange == SceneChangeType.STATIC &&
                 outsideChange == SceneChangeType.STATIC
             ) {
@@ -421,7 +431,7 @@ class ScreenShieldService : Service() {
                 powerProfile = activeSettings.powerProfile,
                 streamMode = true,
                 personFilter = activeSettings.personFilter,
-                silhouetteFallbackWhenNoFaces = hadActiveOverlay
+                silhouetteFallbackWhenNoFaces = hadActiveOverlay && !filterChanged
             )
 
             val extracted = PersonMotionTracker.extractTargetBounds(
@@ -463,10 +473,11 @@ class ScreenShieldService : Service() {
                     target = activeSettings.blurTarget
                 )
                 updated
-            } else if (hadActiveOverlay && outsideChange == SceneChangeType.STATIC) {
+            } else if (hadActiveOverlay && !filterChanged && outsideChange == SceneChangeType.STATIC) {
                 // Stationary subject under the visible blur: refresh Hold so blur never drops out
                 motionTracker.refreshHold(nowMs)
             } else if (hadActiveOverlay &&
+                !filterChanged &&
                 !(sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT)
             ) {
                 // Follow unblurred surrounding halo (hairline/jaw/neck/shoulders) L/R while overlay stays visible
@@ -612,6 +623,7 @@ class ScreenShieldService : Service() {
         frameSignal = null
         hasActiveDetections = false
         activeNormalizedRegions = emptyList()
+        lastScannedPersonFilter = null
         motionTracker.reset()
         haloTracker.reset()
         sceneAnalyzer.reset()

@@ -762,4 +762,78 @@ class PersonTrackingAndBlurTest {
         val expiredAfterGrace = tracker.update(emptyList(), nowElapsedMs = 12_050L)
         assertEquals(0, expiredAfterGrace.size)
     }
+
+    @Test
+    fun genderAdaptiveHysteresisRespondsImmediatelyAndResistsNoise() {
+        // First-frame decisive separation at 0.525 / 0.475 without waiting multiple frames
+        val femaleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.53f, hasModelScore = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.FEMALE, femaleInstant.latchedGender)
+        assertEquals(1, femaleInstant.confirmedFrames)
+
+        val maleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.47f, hasModelScore = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.MALE, maleInstant.latchedGender)
+        assertEquals(1, maleInstant.confirmedFrames)
+
+        // Borderline UNKNOWN frame promotes in 1 single clear frame
+        val unknownFrame = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.50f, hasModelScore = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.UNKNOWN, unknownFrame.latchedGender)
+        val promotedFemale = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = unknownFrame,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.58f, hasModelScore = true),
+            nowMs = 140L
+        )
+        assertEquals(DetectedGender.FEMALE, promotedFemale.latchedGender)
+
+        // Strong latched FEMALE resists multiple noisy borderline (0.42f) frames without flickering
+        val strongFemale = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.90f, hasModelScore = true),
+            nowMs = 200L
+        )
+        val afterNoise = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = strongFemale,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.42f, hasModelScore = true),
+            nowMs = 240L
+        )
+        assertEquals(DetectedGender.FEMALE, afterNoise.latchedGender)
+
+        // Strong high-confidence opposite signal (0.05f male) corrects quickly when genuinely flipped
+        val afterStrongFlip = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = afterNoise,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.05f, hasModelScore = true),
+            nowMs = 280L
+        )
+        assertEquals(DetectedGender.MALE, afterStrongFlip.latchedGender)
+    }
+
+    @Test
+    fun mlKitAccelerationStoreInitializationCreatesMissingFileWithoutOverwritingExistingData() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val accelDir = java.io.File(context.filesDir, "com.google.mlkit.acceleration")
+        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2.")
+        accelDir.deleteRecursively()
+        assertFalse(analyticsFile.exists())
+
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
+        assertTrue(accelDir.isDirectory)
+        assertTrue(analyticsFile.isFile)
+
+        // Existing saved analytics bytes must never be overwritten
+        val payload = byteArrayOf(0x08, 0x01, 0x10, 0x02)
+        analyticsFile.writeBytes(payload)
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
+        assertTrue(analyticsFile.readBytes().contentEquals(payload))
+    }
 }

@@ -28,14 +28,17 @@ import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -43,7 +46,9 @@ import kotlin.math.roundToInt
 data class TrackedGenderState(
     val emaFemaleConf: Float,
     val latchedGender: DetectedGender,
-    val hasReliableScore: Boolean
+    val hasReliableScore: Boolean,
+    val confirmedFrames: Int = 0,
+    val lastClassifiedAtMs: Long = 0L
 )
 
 class PersonDetectorEngine(
@@ -56,6 +61,8 @@ class PersonDetectorEngine(
     }
 ) {
 
+    private val appContext: Context? = context?.applicationContext
+
     @Volatile private var singleSegInitialized = false
     @Volatile private var streamSegInitialized = false
     @Volatile private var fastBoxFaceInitialized = false
@@ -63,12 +70,23 @@ class PersonDetectorEngine(
     @Volatile private var streamFaceInitialized = false
     @Volatile private var accurateFaceInitialized = false
 
+    private data class SpatialTrackSnapshot(
+        val normCenterX: Float,
+        val normCenterY: Float,
+        val normWidth: Float,
+        val normHeight: Float,
+        val isHuman: Boolean?,
+        val genderState: TrackedGenderState?,
+        val timestampMs: Long
+    )
+
     private val genderTrackStates = object : LinkedHashMap<Int, TrackedGenderState>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, TrackedGenderState>?): Boolean = size > 64
     }
     private val faceHumanCache = object : LinkedHashMap<Int, Boolean>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 64
     }
+    private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
 
     private val singleImageSegmenter: Segmenter by lazy {
         singleSegInitialized = true
@@ -153,31 +171,21 @@ class PersonDetectorEngine(
         powerProfile: PowerProfile,
         personFilter: PersonFilter
     ) = withContext(Dispatchers.Default) {
+        ensureMlKitAccelerationStoreReady(appContext)
         val dummy = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         try {
             val image = InputImage.fromBitmap(dummy, 0)
             coroutineScope {
-                val faceJob = async {
-                    runCatching {
-                        selectFaceDetector(target, powerProfile, streamMode = true, personFilter = personFilter)
-                            .process(image).awaitResult()
-                    }
+                val genderJob = async { runCatching { genderClassifier?.warmUp() } }
+                // Initialize ML Kit native pipelines sequentially after acceleration storage exists
+                // so concurrent first-run C++ initialization never races on proto_data_store files.
+                runCatching {
+                    selectFaceDetector(target, powerProfile, streamMode = true, personFilter = personFilter)
+                        .process(image).awaitResult()
                 }
-                val segJob = async {
-                    runCatching { streamSegmenter.process(image).awaitResult() }
-                }
-                val genderJob = if (personFilter != PersonFilter.WOMEN_AND_MEN) {
-                    async { runCatching { genderClassifier?.warmUp() } }
-                } else {
-                    null
-                }
-                val speciesJob = async {
-                    runCatching { subjectSpeciesFilter?.warmUp() }
-                }
-                faceJob.await()
-                segJob.await()
-                genderJob?.await()
-                speciesJob.await()
+                runCatching { streamSegmenter.process(image).awaitResult() }
+                runCatching { subjectSpeciesFilter?.warmUp() }
+                genderJob.await()
             }
         } finally {
             dummy.recycle()
@@ -191,7 +199,7 @@ class PersonDetectorEngine(
         personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
-        target == BlurTarget.EYES_ONLY && powerProfile == PowerProfile.HIGH_PRECISION -> streamFaceDetector
+        target == BlurTarget.FULL_FACE && powerProfile == PowerProfile.HIGH_PRECISION -> streamFaceDetector
         target == BlurTarget.EYES_ONLY || personFilter != PersonFilter.WOMEN_AND_MEN -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
     }
@@ -205,6 +213,7 @@ class PersonDetectorEngine(
         silhouetteFallbackWhenNoFaces: Boolean = false
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
+        ensureMlKitAccelerationStoreReady(appContext)
 
         // Downscale inference input in streamMode to maximize FPS and minimize battery drain,
         // while keeping returned face/eye/contour coordinates mapped back to the caller's bitmap size.
@@ -339,109 +348,186 @@ class PersonDetectorEngine(
         invScaleY: Float,
         classifyGender: Boolean,
         streamMode: Boolean
-    ): List<DetectedFaceRegion> {
-        if (faces.isEmpty()) return emptyList()
-        val results = ArrayList<DetectedFaceRegion>(faces.size)
-        for (face in faces) {
-            val b = face.boundingBox
-            val scaledBounds = RectF(
-                (b.left * invScaleX).coerceIn(0f, sourceBitmap.width.toFloat()),
-                (b.top * invScaleY).coerceIn(0f, sourceBitmap.height.toFloat()),
-                (b.right * invScaleX).coerceIn(0f, sourceBitmap.width.toFloat()),
-                (b.bottom * invScaleY).coerceIn(0f, sourceBitmap.height.toFloat())
-            )
+    ): List<DetectedFaceRegion> = coroutineScope {
+        if (faces.isEmpty()) return@coroutineScope emptyList()
+        val nowMs = try {
+            SystemClock.elapsedRealtime()
+        } catch (_: Throwable) {
+            System.nanoTime() / 1_000_000L
+        }
+        val srcW = sourceBitmap.width.coerceAtLeast(1).toFloat()
+        val srcH = sourceBitmap.height.coerceAtLeast(1).toFloat()
+        val speciesFilter = subjectSpeciesFilter
 
-            val contourPoints = face.getContour(FaceContour.FACE)?.points
-                ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
-                .orEmpty()
-
-            val leftEyeContour = face.getContour(FaceContour.LEFT_EYE)?.points
-                ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
-                .orEmpty()
-            val rightEyeContour = face.getContour(FaceContour.RIGHT_EYE)?.points
-                ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
-                .orEmpty()
-
-            val leftEyeCenter = contourCentroid(leftEyeContour)
-                ?: face.getLandmark(FaceLandmark.LEFT_EYE)?.position?.let {
-                    PointF(it.x * invScaleX, it.y * invScaleY)
-                }
-            val rightEyeCenter = contourCentroid(rightEyeContour)
-                ?: face.getLandmark(FaceLandmark.RIGHT_EYE)?.position?.let {
-                    PointF(it.x * invScaleX, it.y * invScaleY)
-                }
-
-            val trackId = face.trackingId
-            val speciesFilter = subjectSpeciesFilter
-            val shouldVerifySpecies = speciesFilter != null && (
-                !streamMode ||
-                    trackId == null ||
-                    synchronized(faceHumanCache) { faceHumanCache[trackId] == null }
+        val evaluated = faces.map { face ->
+            async {
+                val b = face.boundingBox
+                val scaledBounds = RectF(
+                    (b.left * invScaleX).coerceIn(0f, srcW),
+                    (b.top * invScaleY).coerceIn(0f, srcH),
+                    (b.right * invScaleX).coerceIn(0f, srcW),
+                    (b.bottom * invScaleY).coerceIn(0f, srcH)
                 )
-            if (shouldVerifySpecies && scaledBounds.width() >= 18f && scaledBounds.height() >= 18f) {
-                val speciesCrop = cropFaceWithMargin(sourceBitmap, scaledBounds, leftEyeCenter, rightEyeCenter)
-                if (speciesCrop != null) {
-                    val isAnimal = try {
-                        speciesFilter.isAnimalOrNonHuman(speciesCrop)
-                    } finally {
-                        if (speciesCrop !== sourceBitmap) speciesCrop.recycle()
+
+                val contourPoints = face.getContour(FaceContour.FACE)?.points
+                    ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
+                    .orEmpty()
+
+                val leftEyeContour = face.getContour(FaceContour.LEFT_EYE)?.points
+                    ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
+                    .orEmpty()
+                val rightEyeContour = face.getContour(FaceContour.RIGHT_EYE)?.points
+                    ?.map { PointF(it.x * invScaleX, it.y * invScaleY) }
+                    .orEmpty()
+
+                val leftEyeCenter = contourCentroid(leftEyeContour)
+                    ?: face.getLandmark(FaceLandmark.LEFT_EYE)?.position?.let {
+                        PointF(it.x * invScaleX, it.y * invScaleY)
                     }
-                    if (trackId != null) {
-                        synchronized(faceHumanCache) {
-                            faceHumanCache[trackId] = !isAnimal
-                        }
+                val rightEyeCenter = contourCentroid(rightEyeContour)
+                    ?: face.getLandmark(FaceLandmark.RIGHT_EYE)?.position?.let {
+                        PointF(it.x * invScaleX, it.y * invScaleY)
                     }
-                    if (isAnimal) {
-                        continue
-                    }
+
+                val trackId = face.trackingId
+                val normCx = scaledBounds.centerX() / srcW
+                val normCy = scaledBounds.centerY() / srcH
+                val normW = scaledBounds.width() / srcW
+                val normH = scaledBounds.height() / srcH
+
+                var cachedHuman = if (trackId != null) {
+                    synchronized(faceHumanCache) { faceHumanCache[trackId] }
+                } else {
+                    null
                 }
-            } else if (trackId != null) {
-                val cachedHuman = synchronized(faceHumanCache) { faceHumanCache[trackId] }
-                if (cachedHuman == false) {
-                    continue
+                var existingGenderState = if (trackId != null) {
+                    synchronized(genderTrackStates) { genderTrackStates[trackId] }
+                } else {
+                    null
                 }
-            }
 
-            val allEyePts = leftEyeContour + rightEyeContour
-            val eyeW = if (leftEyeContour.isNotEmpty() && rightEyeContour.isNotEmpty()) {
-                val lw = (leftEyeContour.maxOf { it.x } - leftEyeContour.minOf { it.x })
-                val rw = (rightEyeContour.maxOf { it.x } - rightEyeContour.minOf { it.x })
-                max(lw, rw)
-            } else {
-                scaledBounds.width() * 0.24f
-            }
-            val eyeH = if (allEyePts.isNotEmpty()) {
-                (allEyePts.maxOf { it.y } - allEyePts.minOf { it.y }).coerceAtLeast(scaledBounds.height() * 0.10f)
-            } else {
-                scaledBounds.height() * 0.14f
-            }
-
-            var detectedGender = DetectedGender.UNKNOWN
-            var femaleConfidence = 0.5f
-
-            if (classifyGender && genderClassifier != null && scaledBounds.width() >= 16f && scaledBounds.height() >= 16f) {
-                val crop = cropFaceWithMargin(sourceBitmap, scaledBounds, leftEyeCenter, rightEyeCenter)
-                if (crop != null) {
-                    try {
-                        val prediction = genderClassifier.classifyFace(crop)
-                        val resolved = if (trackId != null) {
-                            synchronized(genderTrackStates) {
-                                val nextState = resolveGenderWithHysteresis(genderTrackStates[trackId], prediction)
-                                genderTrackStates[trackId] = nextState
-                                nextState
+                // Spatial handoff: if ML Kit assigned a new trackId during fast L/R movement,
+                // inherit human verification and soft gender seed from the just-seen box (< 900ms)
+                if (streamMode && trackId != null && (cachedHuman == null || existingGenderState == null)) {
+                    val spatialSeed = findSpatialSeed(normCx, normCy, normW, normH, nowMs)
+                    if (spatialSeed != null) {
+                        if (cachedHuman == null && spatialSeed.isHuman != null) {
+                            cachedHuman = spatialSeed.isHuman
+                            synchronized(faceHumanCache) {
+                                faceHumanCache[trackId] = spatialSeed.isHuman
                             }
-                        } else {
-                            resolveGenderWithHysteresis(null, prediction)
                         }
-                        femaleConfidence = resolved.emaFemaleConf
-                        detectedGender = resolved.latchedGender
-                    } finally {
-                        if (crop !== sourceBitmap) crop.recycle()
+                        if (existingGenderState == null && spatialSeed.genderState != null) {
+                            existingGenderState = spatialSeed.genderState.copy(confirmedFrames = 0)
+                            synchronized(genderTrackStates) {
+                                genderTrackStates[trackId] = existingGenderState
+                            }
+                        }
                     }
                 }
-            }
 
-            results.add(
+                if (cachedHuman == false) {
+                    return@async null
+                }
+
+                val shouldVerifySpecies = speciesFilter != null &&
+                    scaledBounds.width() >= 18f &&
+                    scaledBounds.height() >= 18f &&
+                    (!streamMode || trackId == null || cachedHuman == null)
+
+                val shouldClassifyGender = classifyGender &&
+                    genderClassifier != null &&
+                    scaledBounds.width() >= 16f &&
+                    scaledBounds.height() >= 16f &&
+                    (
+                        !streamMode ||
+                            trackId == null ||
+                            existingGenderState == null ||
+                            !existingGenderState.hasReliableScore ||
+                            existingGenderState.latchedGender == DetectedGender.UNKNOWN ||
+                            existingGenderState.confirmedFrames < 2 ||
+                            existingGenderState.emaFemaleConf in 0.34f..0.66f ||
+                            (nowMs - existingGenderState.lastClassifiedAtMs) >= 350L
+                        )
+
+                var detectedGender = existingGenderState?.latchedGender ?: DetectedGender.UNKNOWN
+                var femaleConfidence = existingGenderState?.emaFemaleConf ?: 0.5f
+                var latestGenderState = existingGenderState
+
+                if (shouldVerifySpecies || shouldClassifyGender) {
+                    val sharedCrop = cropFaceWithMargin(sourceBitmap, scaledBounds, leftEyeCenter, rightEyeCenter)
+                    if (sharedCrop != null) {
+                        try {
+                            val speciesJob = if (shouldVerifySpecies) {
+                                async { speciesFilter.isAnimalOrNonHuman(sharedCrop) }
+                            } else {
+                                null
+                            }
+                            val classifier = genderClassifier
+                            val genderJob = if (shouldClassifyGender && classifier != null) {
+                                async { classifier.classifyFace(sharedCrop) }
+                            } else {
+                                null
+                            }
+
+                            val isAnimal = speciesJob?.await() ?: false
+                            if (trackId != null && speciesJob != null) {
+                                synchronized(faceHumanCache) {
+                                    faceHumanCache[trackId] = !isAnimal
+                                }
+                            }
+                            if (isAnimal) {
+                                return@async null
+                            }
+
+                            val prediction = genderJob?.await()
+                            if (prediction != null) {
+                                val resolved = resolveGenderWithHysteresis(
+                                    prevState = existingGenderState,
+                                    prediction = prediction,
+                                    nowMs = nowMs
+                                )
+                                if (trackId != null) {
+                                    synchronized(genderTrackStates) {
+                                        genderTrackStates[trackId] = resolved
+                                    }
+                                }
+                                latestGenderState = resolved
+                                femaleConfidence = resolved.emaFemaleConf
+                                detectedGender = resolved.latchedGender
+                            }
+                        } finally {
+                            if (sharedCrop !== sourceBitmap) sharedCrop.recycle()
+                        }
+                    }
+                }
+
+                if (streamMode && trackId != null) {
+                    recordSpatialSeed(
+                        normCx = normCx,
+                        normCy = normCy,
+                        normW = normW,
+                        normH = normH,
+                        isHuman = synchronized(faceHumanCache) { faceHumanCache[trackId] } ?: true,
+                        genderState = latestGenderState,
+                        nowMs = nowMs
+                    )
+                }
+
+                val allEyePts = leftEyeContour + rightEyeContour
+                val eyeW = if (leftEyeContour.isNotEmpty() && rightEyeContour.isNotEmpty()) {
+                    val lw = (leftEyeContour.maxOf { it.x } - leftEyeContour.minOf { it.x })
+                    val rw = (rightEyeContour.maxOf { it.x } - rightEyeContour.minOf { it.x })
+                    max(lw, rw)
+                } else {
+                    scaledBounds.width() * 0.24f
+                }
+                val eyeH = if (allEyePts.isNotEmpty()) {
+                    (allEyePts.maxOf { it.y } - allEyePts.minOf { it.y }).coerceAtLeast(scaledBounds.height() * 0.10f)
+                } else {
+                    scaledBounds.height() * 0.14f
+                }
+
                 DetectedFaceRegion(
                     trackingId = trackId,
                     bounds = scaledBounds,
@@ -455,9 +541,71 @@ class PersonDetectorEngine(
                     gender = detectedGender,
                     femaleConfidence = femaleConfidence
                 )
-            )
+            }
         }
-        return results
+        evaluated.awaitAll().filterNotNull()
+    }
+
+    private fun findSpatialSeed(
+        normCx: Float,
+        normCy: Float,
+        normW: Float,
+        normH: Float,
+        nowMs: Long
+    ): SpatialTrackSnapshot? = synchronized(recentSpatialStates) {
+        while (recentSpatialStates.isNotEmpty() && (nowMs - recentSpatialStates.first().timestampMs) > 900L) {
+            recentSpatialStates.removeFirst()
+        }
+        var best: SpatialTrackSnapshot? = null
+        var bestDist = Float.MAX_VALUE
+        for (snap in recentSpatialStates) {
+            val sizeRatio = min(normW, snap.normWidth) / max(1e-4f, max(normW, snap.normWidth))
+            if (sizeRatio < 0.55f) continue
+            val dist = hypot((normCx - snap.normCenterX).toDouble(), (normCy - snap.normCenterY).toDouble()).toFloat()
+            val maxRadius = max(normW, snap.normWidth) * 0.90f
+            if (dist <= maxRadius && dist < bestDist) {
+                bestDist = dist
+                best = snap
+            }
+        }
+        best
+    }
+
+    private fun recordSpatialSeed(
+        normCx: Float,
+        normCy: Float,
+        normW: Float,
+        normH: Float,
+        isHuman: Boolean?,
+        genderState: TrackedGenderState?,
+        nowMs: Long
+    ) = synchronized(recentSpatialStates) {
+        while (recentSpatialStates.isNotEmpty() && (nowMs - recentSpatialStates.first().timestampMs) > 900L) {
+            recentSpatialStates.removeFirst()
+        }
+        // Replace close existing snapshot so deque holds distinct recent faces
+        val iter = recentSpatialStates.iterator()
+        while (iter.hasNext()) {
+            val existing = iter.next()
+            val d = hypot((normCx - existing.normCenterX).toDouble(), (normCy - existing.normCenterY).toDouble()).toFloat()
+            if (d < max(normW, existing.normWidth) * 0.45f) {
+                iter.remove()
+            }
+        }
+        if (recentSpatialStates.size >= 24) {
+            recentSpatialStates.removeFirst()
+        }
+        recentSpatialStates.addLast(
+            SpatialTrackSnapshot(
+                normCenterX = normCx,
+                normCenterY = normCy,
+                normWidth = normW,
+                normHeight = normH,
+                isHuman = isHuman,
+                genderState = genderState,
+                timestampMs = nowMs
+            )
+        )
     }
 
     private fun cropFaceWithMargin(
@@ -466,13 +614,18 @@ class PersonDetectorEngine(
         leftEyeCenter: PointF? = null,
         rightEyeCenter: PointF? = null
     ): Bitmap? {
-        val marginW = bounds.width() * 0.22f
-        val marginTop = bounds.height() * 0.28f
-        val marginBottom = bounds.height() * 0.18f
-        val left = (bounds.left - marginW).roundToInt().coerceIn(0, source.width - 1)
-        val top = (bounds.top - marginTop).roundToInt().coerceIn(0, source.height - 1)
-        val right = (bounds.right + marginW).roundToInt().coerceIn(left + 1, source.width)
-        val bottom = (bounds.bottom + marginBottom).roundToInt().coerceIn(top + 1, source.height)
+        // Aspect-preserving near-square framing centered slightly toward forehead/hairline + chin
+        val targetW = bounds.width() * 1.44f
+        val targetH = bounds.height() * 1.46f
+        val side = max(targetW, targetH)
+        val halfSide = side * 0.5f
+        val focusCx = bounds.centerX()
+        val focusCy = bounds.centerY() - bounds.height() * 0.05f
+
+        val left = (focusCx - halfSide).roundToInt().coerceIn(0, source.width - 1)
+        val top = (focusCy - halfSide).roundToInt().coerceIn(0, source.height - 1)
+        val right = (focusCx + halfSide).roundToInt().coerceIn(left + 1, source.width)
+        val bottom = (focusCy + halfSide).roundToInt().coerceIn(top + 1, source.height)
         val cropW = right - left
         val cropH = bottom - top
         if (cropW < 12 || cropH < 12) return null
@@ -486,7 +639,7 @@ class PersonDetectorEngine(
             val dy = rightEyeCenter.y - leftEyeCenter.y
             if (abs(dx) > 4f) {
                 val eyeTiltDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                if (abs(eyeTiltDeg) in 5f..42f) {
+                if (abs(eyeTiltDeg) in 3f..45f) {
                     val aligned = runCatching {
                         val out = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
                         val canvas = Canvas(out)
@@ -726,35 +879,75 @@ class PersonDetectorEngine(
     }
 
     companion object {
+        private val mlkitStoreLock = Any()
+
+        fun ensureMlKitAccelerationStoreReady(context: Context?) {
+            val ctx = context ?: return
+            synchronized(mlkitStoreLock) {
+                runCatching {
+                    val accelDir = File(ctx.filesDir, "com.google.mlkit.acceleration")
+                    if (!accelDir.exists()) {
+                        accelDir.mkdirs()
+                    }
+                    val analyticsFile = File(
+                        accelDir,
+                        "com.google.perception.acceleration_analytics_storage_v2."
+                    )
+                    if (!analyticsFile.exists()) {
+                        analyticsFile.createNewFile()
+                    }
+                }
+            }
+        }
+
         fun resolveGenderWithHysteresis(
             prevState: TrackedGenderState?,
-            prediction: GenderPrediction
+            prediction: GenderPrediction,
+            nowMs: Long = 0L
         ): TrackedGenderState {
             if (!prediction.hasModelScore) {
                 return prevState ?: TrackedGenderState(
                     emaFemaleConf = 0.5f,
                     latchedGender = DetectedGender.UNKNOWN,
-                    hasReliableScore = false
+                    hasReliableScore = false,
+                    confirmedFrames = 0,
+                    lastClassifiedAtMs = nowMs
                 )
             }
+            val incoming = prediction.femaleConfidence.coerceIn(0f, 1f)
             val nextConf = if (prevState != null && prevState.hasReliableScore) {
-                (prevState.emaFemaleConf * 0.62f + prediction.femaleConfidence * 0.38f).coerceIn(0f, 1f)
+                val isStrongIncoming = incoming >= 0.75f || incoming <= 0.25f
+                val isWeakIncoming = incoming in 0.38f..0.62f
+                val alpha = when {
+                    prevState.latchedGender == DetectedGender.UNKNOWN -> 0.68f
+                    isStrongIncoming -> 0.50f
+                    isWeakIncoming -> 0.22f
+                    else -> 0.38f
+                }
+                (prevState.emaFemaleConf * (1f - alpha) + incoming * alpha).coerceIn(0f, 1f)
             } else {
-                prediction.femaleConfidence.coerceIn(0f, 1f)
+                incoming
             }
             val latched = when (prevState?.latchedGender) {
                 DetectedGender.FEMALE -> if (nextConf >= 0.44f) DetectedGender.FEMALE else DetectedGender.MALE
                 DetectedGender.MALE -> if (nextConf <= 0.56f) DetectedGender.MALE else DetectedGender.FEMALE
                 else -> when {
-                    nextConf >= 0.53f -> DetectedGender.FEMALE
-                    nextConf <= 0.47f -> DetectedGender.MALE
+                    nextConf >= 0.525f -> DetectedGender.FEMALE
+                    nextConf <= 0.475f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
+            }
+            val nextConfirmed = when {
+                latched == DetectedGender.UNKNOWN -> 0
+                prevState != null && prevState.latchedGender == latched -> (prevState.confirmedFrames + 1).coerceAtMost(100)
+                else -> 1
             }
             return TrackedGenderState(
                 emaFemaleConf = nextConf,
                 latchedGender = latched,
-                hasReliableScore = true
+                hasReliableScore = true,
+                confirmedFrames = nextConfirmed,
+                lastClassifiedAtMs = nowMs
             )
         }
 
