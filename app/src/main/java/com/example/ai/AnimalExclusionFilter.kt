@@ -16,16 +16,24 @@ data class SubjectLabelScore(
     val confidence: Float
 )
 
+data class SubjectCropAnalysis(
+    val isNonHuman: Boolean,
+    val auxiliaryGenderBias: Float = 0f
+)
+
 interface SubjectSpeciesFilter : AutoCloseable {
     suspend fun warmUp() {}
     suspend fun isAnimalOrNonHuman(cropBitmap: Bitmap): Boolean
+    suspend fun analyzeSubjectCrop(cropBitmap: Bitmap): SubjectCropAnalysis =
+        SubjectCropAnalysis(isNonHuman = isAnimalOrNonHuman(cropBitmap), auxiliaryGenderBias = 0f)
     suspend fun isNonHumanOrInanimateBlob(cropBitmap: Bitmap): Boolean = isAnimalOrNonHuman(cropBitmap)
 }
 
 /**
  * On-device ML Kit image-labeling verifier that strictly blocks BOTH animals/pets AND
  * inanimate objects (house interiors, rooms, walls, furniture, appliances, vehicles, plants)
- * so only genuine human subjects can receive blur overlays.
+ * so only genuine human subjects can receive blur overlays, while extracting zero-extra-cost
+ * auxiliary facial-hair/attire cues when available.
  */
 class AnimalExclusionFilter : SubjectSpeciesFilter {
 
@@ -50,7 +58,21 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
     }
 
     override suspend fun isAnimalOrNonHuman(cropBitmap: Bitmap): Boolean =
-        classifyCropAsNonHuman(cropBitmap, isSegmentationBlobWithoutFace = false)
+        analyzeSubjectCrop(cropBitmap).isNonHuman
+
+    override suspend fun analyzeSubjectCrop(cropBitmap: Bitmap): SubjectCropAnalysis {
+        if (cropBitmap.isRecycled || cropBitmap.width < 16 || cropBitmap.height < 16) {
+            return SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f)
+        }
+        return runCatching {
+            val labels = imageLabeler.process(InputImage.fromBitmap(cropBitmap, 0)).awaitTask()
+            val mapped = labels.map { SubjectLabelScore(it.text, it.confidence) }
+            SubjectCropAnalysis(
+                isNonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false),
+                auxiliaryGenderBias = computeAuxiliaryGenderBias(mapped)
+            )
+        }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f))
+    }
 
     override suspend fun isNonHumanOrInanimateBlob(cropBitmap: Bitmap): Boolean =
         classifyCropAsNonHuman(cropBitmap, isSegmentationBlobWithoutFace = true)
@@ -121,6 +143,48 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
             "eyebrow", "forehead", "cheek", "chin", "neck", "shoulder", "hand",
             "arm", "skin", "crowd", "fashion", "eye", "nose", "mouth", "ear"
         )
+
+        private val STRONG_MALE_CUE_TOKENS = setOf(
+            "beard", "mustache", "goatee", "whiskers"
+        )
+
+        private val MODERATE_MALE_CUE_TOKENS = setOf(
+            "man", "men", "boy", "gentleman"
+        )
+
+        private val STRONG_FEMALE_CUE_TOKENS = setOf(
+            "hijab", "headscarf", "veil", "lipstick"
+        )
+
+        private val MODERATE_FEMALE_CUE_TOKENS = setOf(
+            "woman", "women", "girl", "lady"
+        )
+
+        fun computeAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float {
+            if (labels.isEmpty()) return 0f
+            var maleBias = 0f
+            var femaleBias = 0f
+
+            for (label in labels) {
+                val conf = label.confidence.coerceIn(0f, 1f)
+                if (conf < 0.52f) continue
+                val normalized = label.text.lowercase()
+                val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
+
+                if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
+                    maleBias = max(maleBias, 0.24f * conf)
+                } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.62f) {
+                    maleBias = max(maleBias, 0.14f * conf)
+                }
+
+                if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS }) {
+                    femaleBias = max(femaleBias, 0.16f * conf)
+                } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.62f) {
+                    femaleBias = max(femaleBias, 0.14f * conf)
+                }
+            }
+            return (femaleBias - maleBias).coerceIn(-0.24f, 0.20f)
+        }
 
         fun isAnimalOrNonHumanLabels(labels: List<SubjectLabelScore>): Boolean =
             isNonHumanOrInanimateLabels(labels, isSegmentationBlobWithoutFace = false)

@@ -26,7 +26,8 @@ import java.util.concurrent.Executors
 data class GenderPrediction(
     val gender: DetectedGender,
     val femaleConfidence: Float,
-    val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f
+    val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f,
+    val viewsConsistent: Boolean = true
 )
 
 interface GenderClassifier : AutoCloseable {
@@ -92,8 +93,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     hasModelScore = false
                 )
 
-                // Zero-allocation 4-view symmetric TTA when single pass is non-decisive (0.24..0.76):
-                // pairs full aligned crop + mirror with inner-face zoom + mirror (eyebrows/eyes/nose/jaw)
+                // Zero-allocation 4-view symmetric dual-scale TTA for all non-overwhelming scores (0.12..0.88):
+                // combines full aligned crop + mirror with inner-face zoom + mirror to eliminate hair/collar bias
                 var hasScaleDisagreement = false
                 if (femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
                     val origProb = femaleProb
@@ -112,22 +113,28 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                         else -> null
                     }
                     femaleProb = if (innerAvg != null) {
-                        if ((outerAvg > 0.58f && innerAvg < 0.42f) || (outerAvg < 0.42f && innerAvg > 0.58f)) {
+                        if ((outerAvg > 0.54f && innerAvg < 0.46f) || (outerAvg < 0.46f && innerAvg > 0.54f)) {
                             hasScaleDisagreement = true
                         }
-                        (outerAvg * 0.56f + innerAvg * 0.44f).coerceIn(0f, 1f)
+                        // Slightly favor inner facial features (0.52) to reduce background/hair distraction
+                        (outerAvg * 0.48f + innerAvg * 0.52f).coerceIn(0f, 1f)
                     } else {
                         outerAvg.coerceIn(0f, 1f)
                     }
                 }
 
                 val gender = when {
-                    hasScaleDisagreement && femaleProb in 0.45f..0.55f -> DetectedGender.UNKNOWN
-                    femaleProb >= 0.56f -> DetectedGender.FEMALE
-                    femaleProb <= 0.44f -> DetectedGender.MALE
+                    hasScaleDisagreement && femaleProb in 0.34f..0.66f -> DetectedGender.UNKNOWN
+                    femaleProb >= 0.62f -> DetectedGender.FEMALE
+                    femaleProb <= 0.38f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
-                GenderPrediction(gender = gender, femaleConfidence = femaleProb, hasModelScore = true)
+                GenderPrediction(
+                    gender = gender,
+                    femaleConfidence = femaleProb,
+                    hasModelScore = true,
+                    viewsConsistent = !hasScaleDisagreement
+                )
             } catch (_: Throwable) {
                 GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
             }
@@ -339,8 +346,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.26f
-        private const val BORDERLINE_HIGH = 0.74f
+        private const val BORDERLINE_LOW = 0.12f
+        private const val BORDERLINE_HIGH = 0.88f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

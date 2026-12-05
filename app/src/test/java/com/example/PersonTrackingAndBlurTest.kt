@@ -773,10 +773,10 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun genderAdaptiveHysteresisRespondsImmediatelyAndResistsNoise() {
-        // First-frame decisive separation at >= 0.575 / <= 0.425 without waiting multiple frames
+        // First-frame decisive separation at >= 0.63 / <= 0.37 when dual-scale views agree
         val femaleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.58f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.65f, hasModelScore = true, viewsConsistent = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.FEMALE, femaleInstant.latchedGender)
@@ -784,13 +784,14 @@ class PersonTrackingAndBlurTest {
 
         val maleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.42f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.35f, hasModelScore = true, viewsConsistent = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.MALE, maleInstant.latchedGender)
         assertEquals(1, maleInstant.confirmedFrames)
 
-        // Single weak/borderline frame (0.53f or 0.50f) stays UNKNOWN so it never falsely blurs opposite gender
+        // Weak/ambiguous frames (0.53f or 0.56f) and contradictory cross-scale views (viewsConsistent = false at 0.64f)
+        // must remain UNKNOWN so uncertain faces NEVER leak into WOMEN_ONLY or MEN_ONLY
         val borderlineSingle = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
             prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.53f, hasModelScore = true),
@@ -798,16 +799,23 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(DetectedGender.UNKNOWN, borderlineSingle.latchedGender)
 
-        // Two consistent moderate female-leaning frames (0.55f) promote cleanly to FEMALE by frame 2
+        val contradictoryViews = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.64f, hasModelScore = true, viewsConsistent = false),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.UNKNOWN, contradictoryViews.latchedGender)
+
+        // Two consistent strong-moderate female-leaning frames (0.60f -> 0.61f) promote cleanly to FEMALE
         val promo1 = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.55f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.60f, hasModelScore = true, viewsConsistent = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.UNKNOWN, promo1.latchedGender)
         val promo2 = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = promo1,
-            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.56f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.61f, hasModelScore = true, viewsConsistent = true),
             nowMs = 130L
         )
         assertEquals(DetectedGender.FEMALE, promo2.latchedGender)
@@ -967,5 +975,23 @@ class PersonTrackingAndBlurTest {
         val remaining = tracker.currentTracks()
         assertEquals(1, remaining.size)
         assertTrue("Protected woman track on left must stay active", remaining[0].bounds.centerX() < 0.35f)
+    }
+
+    @Test
+    fun auxiliaryGenderBiasSupportsBeardAndHijabWhileIgnoringGenericHairOrSmile() {
+        val beardBias = AnimalExclusionFilter.computeAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.90f), SubjectLabelScore("Beard", 0.78f))
+        )
+        assertTrue("Facial hair cue must bias strongly negative (male), got $beardBias", beardBias <= -0.15f)
+
+        val hijabBias = AnimalExclusionFilter.computeAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.88f), SubjectLabelScore("Hijab", 0.80f))
+        )
+        assertTrue("Hijab cue must bias positive (female), got $hijabBias", hijabBias >= 0.10f)
+
+        val genericBias = AnimalExclusionFilter.computeAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.95f), SubjectLabelScore("Hair", 0.85f), SubjectLabelScore("Smile", 0.79f))
+        )
+        assertEquals(0f, genericBias, 0.001f)
     }
 }

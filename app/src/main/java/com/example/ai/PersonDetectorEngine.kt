@@ -87,6 +87,9 @@ class PersonDetectorEngine(
     private val faceHumanCache = object : LinkedHashMap<Int, Boolean>(64, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 64
     }
+    private val faceAuxBiasCache = object : LinkedHashMap<Int, Float>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 64
+    }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
 
     private val singleImageSegmenter: Segmenter by lazy {
@@ -170,6 +173,7 @@ class PersonDetectorEngine(
     fun resetTrackingState() {
         synchronized(genderTrackStates) { genderTrackStates.clear() }
         synchronized(faceHumanCache) { faceHumanCache.clear() }
+        synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
     }
 
@@ -461,7 +465,11 @@ class PersonDetectorEngine(
                                 faceHumanCache[trackId] = spatialSeed.isHuman
                             }
                         }
-                        if (isCoveredByOwnOverlay && existingGenderState == null && spatialSeed.genderState != null) {
+                        if (isCoveredByOwnOverlay &&
+                            existingGenderState == null &&
+                            spatialSeed.genderState != null &&
+                            spatialSeed.genderState.confirmedFrames >= 2
+                        ) {
                             existingGenderState = spatialSeed.genderState.copy(confirmedFrames = 0)
                             synchronized(genderTrackStates) {
                                 genderTrackStates[trackId] = existingGenderState
@@ -483,8 +491,8 @@ class PersonDetectorEngine(
                     existingGenderState.hasReliableScore &&
                     existingGenderState.confirmedFrames >= 1 &&
                     (
-                        (existingGenderState.latchedGender == DetectedGender.FEMALE && existingGenderState.emaFemaleConf >= 0.56f) ||
-                            (existingGenderState.latchedGender == DetectedGender.MALE && existingGenderState.emaFemaleConf <= 0.44f)
+                        (existingGenderState.latchedGender == DetectedGender.FEMALE && existingGenderState.emaFemaleConf >= 0.60f) ||
+                            (existingGenderState.latchedGender == DetectedGender.MALE && existingGenderState.emaFemaleConf <= 0.40f)
                         )
 
                 val classifier = genderClassifier
@@ -511,7 +519,7 @@ class PersonDetectorEngine(
                     if (sharedCrop != null) {
                         try {
                             val speciesJob = if (shouldVerifySpecies) {
-                                async { speciesFilter.isAnimalOrNonHuman(sharedCrop) }
+                                async { speciesFilter.analyzeSubjectCrop(sharedCrop) }
                             } else {
                                 null
                             }
@@ -521,21 +529,38 @@ class PersonDetectorEngine(
                                 null
                             }
 
-                            val isAnimal = speciesJob?.await() ?: false
-                            if (trackId != null && speciesJob != null) {
+                            val speciesAnalysis = speciesJob?.await()
+                            val isAnimal = speciesAnalysis?.isNonHuman ?: false
+                            if (trackId != null && speciesAnalysis != null) {
                                 synchronized(faceHumanCache) {
                                     faceHumanCache[trackId] = !isAnimal
+                                }
+                                if (speciesAnalysis.auxiliaryGenderBias != 0f) {
+                                    synchronized(faceAuxBiasCache) {
+                                        faceAuxBiasCache[trackId] = speciesAnalysis.auxiliaryGenderBias
+                                    }
                                 }
                             }
                             if (isAnimal) {
                                 return@async null
                             }
 
-                            val prediction = genderJob?.await()
-                            if (prediction != null) {
+                            val rawPrediction = genderJob?.await()
+                            if (rawPrediction != null) {
+                                val auxBias = speciesAnalysis?.auxiliaryGenderBias ?: if (trackId != null) {
+                                    synchronized(faceAuxBiasCache) { faceAuxBiasCache[trackId] ?: 0f }
+                                } else {
+                                    0f
+                                }
+                                val calibratedPrediction = if (rawPrediction.hasModelScore && auxBias != 0f) {
+                                    val nudged = (rawPrediction.femaleConfidence + auxBias).coerceIn(0f, 1f)
+                                    rawPrediction.copy(femaleConfidence = nudged)
+                                } else {
+                                    rawPrediction
+                                }
                                 val resolved = resolveGenderWithHysteresis(
                                     prevState = existingGenderState,
-                                    prediction = prediction,
+                                    prediction = calibratedPrediction,
                                     nowMs = nowMs,
                                     headYawDeg = face.headEulerAngleY
                                 )
@@ -993,10 +1018,11 @@ class PersonDetectorEngine(
             val incoming = prediction.femaleConfidence.coerceIn(0f, 1f)
             val isFrontalPose = abs(headYawDeg) <= 22f
             val poseWeightScale = if (isFrontalPose) 1.0f else 0.45f
+            val isConsistentOrStrong = prediction.viewsConsistent || incoming >= 0.72f || incoming <= 0.28f
 
             val frameVote = when {
-                incoming >= 0.54f -> DetectedGender.FEMALE
-                incoming <= 0.46f -> DetectedGender.MALE
+                incoming >= 0.58f && (prediction.viewsConsistent || incoming >= 0.68f) -> DetectedGender.FEMALE
+                incoming <= 0.42f && (prediction.viewsConsistent || incoming <= 0.32f) -> DetectedGender.MALE
                 else -> DetectedGender.UNKNOWN
             }
             val prevVotes = prevState?.recentVotes ?: emptyList()
@@ -1026,10 +1052,11 @@ class PersonDetectorEngine(
             var finalVotes = updatedVotes
             val latched = when (prevState?.latchedGender) {
                 DetectedGender.FEMALE -> {
-                    val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.46f
+                    val softSeedOverride = prevState.confirmedFrames == 0 && incoming <= 0.42f
+                    val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.44f
                     val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming <= 0.34f
                     val strongReversal = incoming <= 0.22f && nextConf <= 0.55f
-                    if (majorityMaleFlip || fastFirstFlip || strongReversal) {
+                    if (softSeedOverride || majorityMaleFlip || fastFirstFlip || strongReversal) {
                         nextConf = min(nextConf, incoming)
                         finalVotes = listOf(DetectedGender.MALE)
                         DetectedGender.MALE
@@ -1038,10 +1065,11 @@ class PersonDetectorEngine(
                     }
                 }
                 DetectedGender.MALE -> {
-                    val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.54f
+                    val softSeedOverride = prevState.confirmedFrames == 0 && incoming >= 0.58f
+                    val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.56f
                     val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming >= 0.66f
                     val strongReversal = incoming >= 0.78f && nextConf >= 0.45f
-                    if (majorityFemaleFlip || fastFirstFlip || strongReversal) {
+                    if (softSeedOverride || majorityFemaleFlip || fastFirstFlip || strongReversal) {
                         nextConf = max(nextConf, incoming)
                         finalVotes = listOf(DetectedGender.FEMALE)
                         DetectedGender.FEMALE
@@ -1050,9 +1078,12 @@ class PersonDetectorEngine(
                     }
                 }
                 else -> when {
-                    // Instant Frame-1 decision after 4-view TTA when clear; borderline leans promote on Frame 2
-                    nextConf >= 0.575f || (femaleVotes >= 2 && maleVotes == 0 && nextConf >= 0.545f) -> DetectedGender.FEMALE
-                    nextConf <= 0.425f || (maleVotes >= 2 && femaleVotes == 0 && nextConf <= 0.455f) -> DetectedGender.MALE
+                    // Instant Frame-1 decision ONLY when dual-scale views agree with high confidence;
+                    // moderate consistent leans promote after 2 agreeing frames; uncertain scores stay UNKNOWN.
+                    (nextConf >= 0.63f && isConsistentOrStrong) ||
+                        (femaleVotes >= 2 && maleVotes == 0 && nextConf >= 0.59f) -> DetectedGender.FEMALE
+                    (nextConf <= 0.37f && isConsistentOrStrong) ||
+                        (maleVotes >= 2 && femaleVotes == 0 && nextConf <= 0.41f) -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
             }

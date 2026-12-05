@@ -192,7 +192,8 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = hadTrackedBefore
+                            silhouetteFallbackWhenNoFaces = hadTrackedBefore &&
+                                settings.personFilter == com.example.domain.model.PersonFilter.WOMEN_AND_MEN
                         )
 
                         val extracted = PersonMotionTracker.extractTargetBounds(
@@ -200,9 +201,23 @@ object VideoProcessor {
                             target = settings.blurTarget,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            allowSilhouetteFallback = hadTrackedBefore
+                            allowSilhouetteFallback = hadTrackedBefore &&
+                                settings.personFilter == com.example.domain.model.PersonFilter.WOMEN_AND_MEN
                         )
                         val normalizedDetections = extracted.normalizedBounds
+                        if (settings.personFilter != com.example.domain.model.PersonFilter.WOMEN_AND_MEN &&
+                            detection.rejectedFaceBounds.isNotEmpty()
+                        ) {
+                            val rejectedNorm = detection.rejectedFaceBounds.map { rb ->
+                                RectF(
+                                    (rb.left / encWidth.toFloat()).coerceIn(0f, 1f),
+                                    (rb.top / encHeight.toFloat()).coerceIn(0f, 1f),
+                                    (rb.right / encWidth.toFloat()).coerceIn(0f, 1f),
+                                    (rb.bottom / encHeight.toFloat()).coerceIn(0f, 1f)
+                                )
+                            }
+                            motionTracker.evictTracksOverlapping(rejectedNorm, normalizedDetections)
+                        }
                         if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
                             motionTracker.reset()
                         }
