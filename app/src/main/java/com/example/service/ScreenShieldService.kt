@@ -247,9 +247,11 @@ class ScreenShieldService : Service() {
         screenHeight = metrics.heightPixels.coerceAtLeast(640)
         screenDensity = metrics.densityDpi
 
-        val scale = 480f / max(1, minOf(screenWidth, screenHeight))
-        captureWidth = max(240, (screenWidth * scale).roundToInt())
-        captureHeight = max(420, (screenHeight * scale).roundToInt())
+        val minScreenDim = max(1, minOf(screenWidth, screenHeight))
+        val targetMinCapture = min(640, minScreenDim).toFloat()
+        val scale = targetMinCapture / minScreenDim.toFloat()
+        captureWidth = max(320, (screenWidth * scale).roundToInt())
+        captureHeight = max(560, (screenHeight * scale).roundToInt())
     }
 
     private fun attachOverlayWindow() {

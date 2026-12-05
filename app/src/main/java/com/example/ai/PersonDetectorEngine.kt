@@ -48,7 +48,8 @@ data class TrackedGenderState(
     val latchedGender: DetectedGender,
     val hasReliableScore: Boolean,
     val confirmedFrames: Int = 0,
-    val lastClassifiedAtMs: Long = 0L
+    val lastClassifiedAtMs: Long = 0L,
+    val recentVotes: List<DetectedGender> = emptyList()
 )
 
 class PersonDetectorEngine(
@@ -468,8 +469,9 @@ class PersonDetectorEngine(
                     existingGenderState.hasReliableScore &&
                     existingGenderState.latchedGender != DetectedGender.UNKNOWN
 
+                val classifier = genderClassifier
                 val shouldClassifyGender = classifyGender &&
-                    genderClassifier != null &&
+                    classifier != null &&
                     !lockCleanGenderUnderOverlay &&
                     (
                         !streamMode ||
@@ -495,9 +497,8 @@ class PersonDetectorEngine(
                             } else {
                                 null
                             }
-                            val classifier = genderClassifier
-                            val genderJob = if (shouldClassifyGender && classifier != null) {
-                                async { classifier.classifyFace(sharedCrop) }
+                            val genderJob = if (shouldClassifyGender) {
+                                async { classifier?.classifyFace(sharedCrop) }
                             } else {
                                 null
                             }
@@ -517,7 +518,8 @@ class PersonDetectorEngine(
                                 val resolved = resolveGenderWithHysteresis(
                                     prevState = existingGenderState,
                                     prediction = prediction,
-                                    nowMs = nowMs
+                                    nowMs = nowMs,
+                                    headYawDeg = face.headEulerAngleY
                                 )
                                 if (trackId != null) {
                                     synchronized(genderTrackStates) {
@@ -662,10 +664,6 @@ class PersonDetectorEngine(
         val cropH = bottom - top
         if (cropW < 12 || cropH < 12) return null
 
-        val rawCrop = runCatching {
-            Bitmap.createBitmap(source, left, top, cropW, cropH)
-        }.getOrNull() ?: return null
-
         if (leftEyeCenter != null && rightEyeCenter != null) {
             val dx = rightEyeCenter.x - leftEyeCenter.x
             val dy = rightEyeCenter.y - leftEyeCenter.y
@@ -675,20 +673,27 @@ class PersonDetectorEngine(
                     val aligned = runCatching {
                         val out = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
                         val canvas = Canvas(out)
+                        canvas.drawColor(Color.rgb(128, 128, 128))
+                        val centerSrcX = (left + right) * 0.5f
+                        val centerSrcY = (top + bottom) * 0.5f
                         val matrix = Matrix().apply {
-                            postRotate(-eyeTiltDeg, cropW * 0.5f, cropH * 0.5f)
+                            postTranslate(-centerSrcX, -centerSrcY)
+                            postRotate(-eyeTiltDeg)
+                            postTranslate(cropW * 0.5f, cropH * 0.5f)
                         }
-                        canvas.drawBitmap(rawCrop, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                        canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
                         out
                     }.getOrNull()
                     if (aligned != null) {
-                        rawCrop.recycle()
                         return aligned
                     }
                 }
             }
         }
-        return rawCrop
+
+        return runCatching {
+            Bitmap.createBitmap(source, left, top, cropW, cropH)
+        }.getOrNull()
     }
 
     private suspend fun excludeNonHumanBlobsFromMask(
@@ -935,7 +940,8 @@ class PersonDetectorEngine(
         fun resolveGenderWithHysteresis(
             prevState: TrackedGenderState?,
             prediction: GenderPrediction,
-            nowMs: Long = 0L
+            nowMs: Long = 0L,
+            headYawDeg: Float = 0f
         ): TrackedGenderState {
             if (!prediction.hasModelScore) {
                 return prevState ?: TrackedGenderState(
@@ -943,35 +949,66 @@ class PersonDetectorEngine(
                     latchedGender = DetectedGender.UNKNOWN,
                     hasReliableScore = false,
                     confirmedFrames = 0,
-                    lastClassifiedAtMs = nowMs
+                    lastClassifiedAtMs = nowMs,
+                    recentVotes = emptyList()
                 )
             }
             val incoming = prediction.femaleConfidence.coerceIn(0f, 1f)
+            val isFrontalPose = abs(headYawDeg) <= 22f
+            val poseWeightScale = if (isFrontalPose) 1.0f else 0.45f
+
+            val frameVote = when {
+                incoming >= 0.525f -> DetectedGender.FEMALE
+                incoming <= 0.475f -> DetectedGender.MALE
+                else -> DetectedGender.UNKNOWN
+            }
+            val prevVotes = prevState?.recentVotes ?: emptyList()
+            val updatedVotes = if (frameVote != DetectedGender.UNKNOWN) {
+                (prevVotes + frameVote).takeLast(5)
+            } else {
+                prevVotes
+            }
+            val femaleVotes = updatedVotes.count { it == DetectedGender.FEMALE }
+            val maleVotes = updatedVotes.count { it == DetectedGender.MALE }
+
             val nextConf = if (prevState != null && prevState.hasReliableScore) {
                 val isStrongIncoming = incoming >= 0.75f || incoming <= 0.25f
                 val isWeakIncoming = incoming in 0.38f..0.62f
-                val alpha = when {
+                val baseAlpha = when {
                     prevState.latchedGender == DetectedGender.UNKNOWN -> 0.68f
                     isStrongIncoming -> 0.50f
                     isWeakIncoming -> 0.22f
                     else -> 0.38f
                 }
+                val alpha = (baseAlpha * poseWeightScale).coerceIn(0.10f, 0.75f)
                 (prevState.emaFemaleConf * (1f - alpha) + incoming * alpha).coerceIn(0f, 1f)
             } else {
                 incoming
             }
+
             val latched = when (prevState?.latchedGender) {
-                DetectedGender.FEMALE -> if (nextConf >= 0.44f) DetectedGender.FEMALE else DetectedGender.MALE
-                DetectedGender.MALE -> if (nextConf <= 0.56f) DetectedGender.MALE else DetectedGender.FEMALE
+                DetectedGender.FEMALE -> {
+                    val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.44f
+                    val fastFirstFlip = prevState.confirmedFrames <= 1 && isFrontalPose && incoming <= 0.18f && nextConf <= 0.46f
+                    if (majorityMaleFlip || fastFirstFlip) DetectedGender.MALE else DetectedGender.FEMALE
+                }
+                DetectedGender.MALE -> {
+                    val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.56f
+                    val fastFirstFlip = prevState.confirmedFrames <= 1 && isFrontalPose && incoming >= 0.82f && nextConf >= 0.54f
+                    if (majorityFemaleFlip || fastFirstFlip) DetectedGender.FEMALE else DetectedGender.MALE
+                }
                 else -> when {
-                    nextConf >= 0.525f -> DetectedGender.FEMALE
-                    nextConf <= 0.475f -> DetectedGender.MALE
+                    nextConf >= 0.525f || (femaleVotes >= 2 && femaleVotes > maleVotes) -> DetectedGender.FEMALE
+                    nextConf <= 0.475f || (maleVotes >= 2 && maleVotes > femaleVotes) -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
             }
+
             val nextConfirmed = when {
                 latched == DetectedGender.UNKNOWN -> 0
-                prevState != null && prevState.latchedGender == latched -> (prevState.confirmedFrames + 1).coerceAtMost(100)
+                prevState != null && prevState.latchedGender == latched -> {
+                    if (frameVote == latched) (prevState.confirmedFrames + 1).coerceAtMost(100) else prevState.confirmedFrames
+                }
                 else -> 1
             }
             return TrackedGenderState(
@@ -979,7 +1016,8 @@ class PersonDetectorEngine(
                 latchedGender = latched,
                 hasReliableScore = true,
                 confirmedFrames = nextConfirmed,
-                lastClassifiedAtMs = nowMs
+                lastClassifiedAtMs = nowMs,
+                recentVotes = updatedVotes
             )
         }
 

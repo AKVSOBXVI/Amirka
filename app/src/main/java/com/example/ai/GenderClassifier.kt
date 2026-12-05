@@ -3,6 +3,7 @@ package com.example.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import com.example.domain.model.DetectedGender
@@ -91,13 +92,21 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     hasModelScore = false
                 )
 
-                // Zero-allocation horizontal mirror consensus ONLY on borderline predictions (0.38..0.62)
-                // so clear faces run in 1 fast pass while angled/shadowed faces lock accurately on frame 1
+                // Zero-allocation multi-view TTA ONLY when single pass is non-decisive (0.28..0.72):
+                // combines horizontal mirror symmetry + inner-face zoom (eyebrows/eyes/nose/jaw)
                 if (femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
                     fillMirroredFromPixelBuffer(floatInput)
                     val mirroredProb = runInferenceForProb(model, floatInput)
-                    if (mirroredProb != null) {
-                        femaleProb = ((femaleProb + mirroredProb) * 0.5f).coerceIn(0f, 1f)
+                    fillCenterZoomFromPixelBuffer(floatInput)
+                    val innerZoomProb = runInferenceForProb(model, floatInput)
+                    femaleProb = when {
+                        mirroredProb != null && innerZoomProb != null ->
+                            (femaleProb * 0.36f + mirroredProb * 0.36f + innerZoomProb * 0.28f).coerceIn(0f, 1f)
+                        mirroredProb != null ->
+                            ((femaleProb + mirroredProb) * 0.5f).coerceIn(0f, 1f)
+                        innerZoomProb != null ->
+                            (femaleProb * 0.65f + innerZoomProb * 0.35f).coerceIn(0f, 1f)
+                        else -> femaleProb
                     }
                 }
 
@@ -206,6 +215,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     }
 
     private fun preprocessFaceBitmap(source: Bitmap, out: FloatArray) {
+        // Clear previous face pixels so rotated/transparent corners never leak across subjects
+        reusableCanvas.drawColor(Color.rgb(128, 128, 128))
         reusableCanvas.drawBitmap(source, null, dstRect, resizePaint)
         reusableInputBitmap.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
         var outIdx = 0
@@ -223,6 +234,28 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
             val rowStart = y * INPUT_WIDTH
             for (x in INPUT_WIDTH - 1 downTo 0) {
                 val p = pixelBuffer[rowStart + x]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+            }
+        }
+    }
+
+    /**
+     * Zero-allocation inner-face crop ([14%..86%] vertically & horizontally) sampled from [pixelBuffer]
+     * to reduce background/hair/collar noise when single-pass confidence is uncertain.
+     */
+    private fun fillCenterZoomFromPixelBuffer(out: FloatArray) {
+        val minCoord = 0.13f * (INPUT_WIDTH - 1)
+        val span = 0.74f * (INPUT_WIDTH - 1)
+        val step = span / (INPUT_WIDTH - 1)
+        var outIdx = 0
+        for (y in 0 until INPUT_HEIGHT) {
+            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
+            val rowStart = srcY * INPUT_WIDTH
+            for (x in 0 until INPUT_WIDTH) {
+                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
+                val p = pixelBuffer[rowStart + srcX]
                 out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
                 out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
                 out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
@@ -276,8 +309,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.34f
-        private const val BORDERLINE_HIGH = 0.66f
+        private const val BORDERLINE_LOW = 0.28f
+        private const val BORDERLINE_HIGH = 0.72f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

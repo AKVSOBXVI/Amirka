@@ -890,4 +890,46 @@ class PersonTrackingAndBlurTest {
         assertFalse(PersonDetectorEngine.shouldBlurRegion(clearMan, PersonFilter.WOMEN_ONLY))
         assertTrue(PersonDetectorEngine.shouldBlurRegion(clearMan, PersonFilter.MEN_ONLY))
     }
+
+    @Test
+    fun genderMajorityVoteAndPoseWeightingPreventFlipDuringSideProfileTurn() {
+        var state = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.91f, hasModelScore = true),
+            nowMs = 100L,
+            headYawDeg = 4f
+        )
+        state = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = state,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.88f, hasModelScore = true),
+            nowMs = 140L,
+            headYawDeg = 6f
+        )
+        state = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = state,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.87f, hasModelScore = true),
+            nowMs = 180L,
+            headYawDeg = 5f
+        )
+        assertEquals(DetectedGender.FEMALE, state.latchedGender)
+        assertEquals(3, state.confirmedFrames)
+
+        // Two steep profile frames (yaw = 34 deg) misreading weakly toward male must NOT flip majority-locked female
+        val turn1 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = state,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.36f, hasModelScore = true),
+            nowMs = 220L,
+            headYawDeg = 34f
+        )
+        assertEquals(DetectedGender.FEMALE, turn1.latchedGender)
+
+        val turn2 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = turn1,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.39f, hasModelScore = true),
+            nowMs = 260L,
+            headYawDeg = 36f
+        )
+        assertEquals(DetectedGender.FEMALE, turn2.latchedGender)
+        assertTrue("Frontal majority votes should preserve high female confidence", turn2.emaFemaleConf >= 0.65f)
+    }
 }
