@@ -112,7 +112,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                         else -> null
                     }
                     femaleProb = if (innerAvg != null) {
-                        if ((outerAvg > 0.56f && innerAvg < 0.44f) || (outerAvg < 0.44f && innerAvg > 0.56f)) {
+                        if ((outerAvg > 0.58f && innerAvg < 0.42f) || (outerAvg < 0.42f && innerAvg > 0.58f)) {
                             hasScaleDisagreement = true
                         }
                         (outerAvg * 0.56f + innerAvg * 0.44f).coerceIn(0f, 1f)
@@ -122,9 +122,9 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 }
 
                 val gender = when {
-                    hasScaleDisagreement && femaleProb in 0.40f..0.60f -> DetectedGender.UNKNOWN
-                    femaleProb >= 0.58f -> DetectedGender.FEMALE
-                    femaleProb <= 0.42f -> DetectedGender.MALE
+                    hasScaleDisagreement && femaleProb in 0.45f..0.55f -> DetectedGender.UNKNOWN
+                    femaleProb >= 0.56f -> DetectedGender.FEMALE
+                    femaleProb <= 0.44f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
                 GenderPrediction(gender = gender, femaleConfidence = femaleProb, hasModelScore = true)
@@ -339,8 +339,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.24f
-        private const val BORDERLINE_HIGH = 0.76f
+        private const val BORDERLINE_LOW = 0.26f
+        private const val BORDERLINE_HIGH = 0.74f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

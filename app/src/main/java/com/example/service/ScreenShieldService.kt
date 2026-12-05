@@ -337,18 +337,18 @@ class ScreenShieldService : Service() {
                 val scanDurationMs = SystemClock.elapsedRealtime() - loopStartMs
                 val targetPeriodMs = if (hasActiveDetections) {
                     when (settingsSnapshot.powerProfile) {
-                        PowerProfile.BATTERY_SAVER -> 55L
-                        PowerProfile.BALANCED -> 40L
-                        PowerProfile.HIGH_PRECISION -> 32L
+                        PowerProfile.BATTERY_SAVER -> 40L
+                        PowerProfile.BALANCED -> 24L
+                        PowerProfile.HIGH_PRECISION -> 16L
                     }
                 } else {
                     when (settingsSnapshot.powerProfile) {
-                        PowerProfile.BATTERY_SAVER -> 75L
-                        PowerProfile.BALANCED -> 38L
-                        PowerProfile.HIGH_PRECISION -> 22L
+                        PowerProfile.BATTERY_SAVER -> 45L
+                        PowerProfile.BALANCED -> 16L
+                        PowerProfile.HIGH_PRECISION -> 10L
                     }
                 }
-                val sleepMs = (targetPeriodMs - scanDurationMs).coerceAtLeast(14L)
+                val sleepMs = (targetPeriodMs - scanDurationMs).coerceAtLeast(2L)
                 delay(sleepMs)
             }
         }
@@ -392,7 +392,7 @@ class ScreenShieldService : Service() {
         } else {
             val signal = CompletableDeferred<Unit>()
             frameSignal = signal
-            withTimeoutOrNull(32L) { signal.await() }
+            withTimeoutOrNull(14L) { signal.await() }
             frameSignal = null
             runCatching { reader.acquireLatestImage() }.getOrNull()
         }

@@ -118,7 +118,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.045f)
+            .setMinFaceSize(0.025f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -135,7 +135,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.045f)
+            .setMinFaceSize(0.025f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -148,7 +148,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.04f)
+            .setMinFaceSize(0.025f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -227,9 +227,9 @@ class PersonDetectorEngine(
         // while keeping returned face/eye/contour coordinates mapped back to the caller's bitmap size.
         val maxInferSide = when {
             !streamMode -> bitmap.width.coerceAtLeast(bitmap.height)
-            powerProfile == PowerProfile.BATTERY_SAVER -> 540
-            powerProfile == PowerProfile.BALANCED -> 768
-            else -> 960
+            powerProfile == PowerProfile.BATTERY_SAVER -> 960
+            powerProfile == PowerProfile.BALANCED -> 1480
+            else -> 1920
         }
 
         val srcMax = max(bitmap.width, bitmap.height)
@@ -393,7 +393,7 @@ class PersonDetectorEngine(
                 val fw = scaledBounds.width()
                 val fh = scaledBounds.height()
                 val aspect = if (fh > 0f) fw / fh else 0f
-                if (fw < 18f || fh < 18f || aspect !in 0.45f..1.75f) {
+                if (fw < 12f || fh < 12f || aspect !in 0.45f..1.75f) {
                     return@async null
                 }
 
@@ -445,7 +445,7 @@ class PersonDetectorEngine(
                     val ir = min(normRight, occ.right)
                     val ib = min(normBottom, occ.bottom)
                     val interArea = max(0f, ir - il) * max(0f, ib - it)
-                    (interArea / faceArea) >= 0.16f
+                    (interArea / faceArea) >= 0.30f
                 }
 
                 // Spatial handoff: ONLY inherit prior gender seed when the blur overlay is actively
@@ -483,8 +483,8 @@ class PersonDetectorEngine(
                     existingGenderState.hasReliableScore &&
                     existingGenderState.confirmedFrames >= 1 &&
                     (
-                        (existingGenderState.latchedGender == DetectedGender.FEMALE && existingGenderState.emaFemaleConf >= 0.57f) ||
-                            (existingGenderState.latchedGender == DetectedGender.MALE && existingGenderState.emaFemaleConf <= 0.43f)
+                        (existingGenderState.latchedGender == DetectedGender.FEMALE && existingGenderState.emaFemaleConf >= 0.56f) ||
+                            (existingGenderState.latchedGender == DetectedGender.MALE && existingGenderState.emaFemaleConf <= 0.44f)
                         )
 
                 val classifier = genderClassifier
@@ -995,8 +995,8 @@ class PersonDetectorEngine(
             val poseWeightScale = if (isFrontalPose) 1.0f else 0.45f
 
             val frameVote = when {
-                incoming >= 0.58f -> DetectedGender.FEMALE
-                incoming <= 0.42f -> DetectedGender.MALE
+                incoming >= 0.54f -> DetectedGender.FEMALE
+                incoming <= 0.46f -> DetectedGender.MALE
                 else -> DetectedGender.UNKNOWN
             }
             val prevVotes = prevState?.recentVotes ?: emptyList()
@@ -1009,15 +1009,15 @@ class PersonDetectorEngine(
             val maleVotes = updatedVotes.count { it == DetectedGender.MALE }
 
             var nextConf = if (prevState != null && prevState.hasReliableScore) {
-                val isStrongIncoming = incoming >= 0.75f || incoming <= 0.25f
-                val isWeakIncoming = incoming in 0.40f..0.60f
+                val isStrongIncoming = incoming >= 0.72f || incoming <= 0.28f
+                val isWeakIncoming = incoming in 0.42f..0.58f
                 val baseAlpha = when {
-                    prevState.latchedGender == DetectedGender.UNKNOWN -> 0.65f
-                    isStrongIncoming -> 0.52f
+                    prevState.latchedGender == DetectedGender.UNKNOWN -> 0.72f
+                    isStrongIncoming -> 0.54f
                     isWeakIncoming -> 0.22f
-                    else -> 0.38f
+                    else -> 0.40f
                 }
-                val alpha = (baseAlpha * poseWeightScale).coerceIn(0.10f, 0.75f)
+                val alpha = (baseAlpha * poseWeightScale).coerceIn(0.10f, 0.78f)
                 (prevState.emaFemaleConf * (1f - alpha) + incoming * alpha).coerceIn(0f, 1f)
             } else {
                 incoming
@@ -1027,8 +1027,8 @@ class PersonDetectorEngine(
             val latched = when (prevState?.latchedGender) {
                 DetectedGender.FEMALE -> {
                     val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.46f
-                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming <= 0.30f
-                    val strongReversal = incoming <= 0.20f && nextConf <= 0.55f
+                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming <= 0.34f
+                    val strongReversal = incoming <= 0.22f && nextConf <= 0.55f
                     if (majorityMaleFlip || fastFirstFlip || strongReversal) {
                         nextConf = min(nextConf, incoming)
                         finalVotes = listOf(DetectedGender.MALE)
@@ -1039,8 +1039,8 @@ class PersonDetectorEngine(
                 }
                 DetectedGender.MALE -> {
                     val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.54f
-                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming >= 0.70f
-                    val strongReversal = incoming >= 0.80f && nextConf >= 0.45f
+                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming >= 0.66f
+                    val strongReversal = incoming >= 0.78f && nextConf >= 0.45f
                     if (majorityFemaleFlip || fastFirstFlip || strongReversal) {
                         nextConf = max(nextConf, incoming)
                         finalVotes = listOf(DetectedGender.FEMALE)
@@ -1050,9 +1050,9 @@ class PersonDetectorEngine(
                     }
                 }
                 else -> when {
-                    // Instant Frame-1 decision ONLY when clear & confident; borderline scores wait for 2-frame consensus
-                    nextConf >= 0.62f || (femaleVotes >= 2 && maleVotes == 0 && nextConf >= 0.56f) -> DetectedGender.FEMALE
-                    nextConf <= 0.38f || (maleVotes >= 2 && femaleVotes == 0 && nextConf <= 0.44f) -> DetectedGender.MALE
+                    // Instant Frame-1 decision after 4-view TTA when clear; borderline leans promote on Frame 2
+                    nextConf >= 0.575f || (femaleVotes >= 2 && maleVotes == 0 && nextConf >= 0.545f) -> DetectedGender.FEMALE
+                    nextConf <= 0.425f || (maleVotes >= 2 && femaleVotes == 0 && nextConf <= 0.455f) -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
             }

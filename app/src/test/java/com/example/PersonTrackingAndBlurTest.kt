@@ -773,10 +773,10 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun genderAdaptiveHysteresisRespondsImmediatelyAndResistsNoise() {
-        // First-frame decisive separation at >= 0.62 / <= 0.38 without waiting multiple frames
+        // First-frame decisive separation at >= 0.575 / <= 0.425 without waiting multiple frames
         val femaleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.65f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.58f, hasModelScore = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.FEMALE, femaleInstant.latchedGender)
@@ -784,7 +784,7 @@ class PersonTrackingAndBlurTest {
 
         val maleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.35f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.42f, hasModelScore = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.MALE, maleInstant.latchedGender)
@@ -798,17 +798,17 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(DetectedGender.UNKNOWN, borderlineSingle.latchedGender)
 
-        // Two consistent moderate-to-clear female frames promote cleanly to FEMALE
+        // Two consistent moderate female-leaning frames (0.55f) promote cleanly to FEMALE by frame 2
         val promo1 = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.59f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.55f, hasModelScore = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.UNKNOWN, promo1.latchedGender)
         val promo2 = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = promo1,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.60f, hasModelScore = true),
-            nowMs = 140L
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.56f, hasModelScore = true),
+            nowMs = 130L
         )
         assertEquals(DetectedGender.FEMALE, promo2.latchedGender)
 
