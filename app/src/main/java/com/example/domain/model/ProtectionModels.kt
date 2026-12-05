@@ -48,6 +48,120 @@ data class DetectedFaceRegion(
     val femaleConfidence: Float = 0.5f
 )
 
+/**
+ * نتيجة الفلترة الصارمة حسب خيار المستخدم (النساء فقط / الرجال فقط / كلاهما)
+ * مع عزل العناصر غير المطابقة أو غير المؤكدة في rejectedBounds.
+ */
+data class FilteredFaceSelection(
+    val acceptedRegions: List<DetectedFaceRegion>,
+    val rejectedBounds: List<RectF>
+) {
+    val acceptedBounds: List<RectF>
+        get() = acceptedRegions.map { it.bounds }
+}
+
+/**
+ * محرك فلترة صارم يمنع الخلط بين الرجل والمرأة والجمادات والحيوانات،
+ * ويعتمد على عتبات ثقة واضحة لتقليل الأخطاء العشوائية.
+ */
+object StrictPersonFilterEngine {
+
+    /**
+     * يحسم نوع الوجه اعتماداً على التصنيف والاحتمالية مع عتبة أمان صارمة.
+     */
+    fun resolveStrictGender(
+        region: DetectedFaceRegion,
+        minFemaleConfidence: Float = 0.62f,
+        maxFemaleConfidenceForMale: Float = 0.38f
+    ): DetectedGender {
+        val conf = region.femaleConfidence.coerceIn(0f, 1f)
+        return when (region.gender) {
+            DetectedGender.FEMALE -> if (conf >= minFemaleConfidence) DetectedGender.FEMALE else DetectedGender.UNKNOWN
+            DetectedGender.MALE -> if (conf <= maxFemaleConfidenceForMale) DetectedGender.MALE else DetectedGender.UNKNOWN
+            DetectedGender.UNKNOWN -> when {
+                conf >= minFemaleConfidence -> DetectedGender.FEMALE
+                conf <= maxFemaleConfidenceForMale -> DetectedGender.MALE
+                else -> DetectedGender.UNKNOWN
+            }
+        }
+    }
+
+    /**
+     * يفلتر الوجوه المكتشفة بحيث يُمَوَّه فقط ما يطابق PersonFilter المحدد بدقة.
+     */
+    fun filterRegions(
+        regions: List<DetectedFaceRegion>,
+        personFilter: PersonFilter,
+        minFemaleConfidence: Float = 0.62f,
+        maxFemaleConfidenceForMale: Float = 0.38f
+    ): FilteredFaceSelection {
+        val accepted = ArrayList<DetectedFaceRegion>(regions.size)
+        val rejected = ArrayList<RectF>()
+
+        for (region in regions) {
+            val resolvedGender = resolveStrictGender(
+                region = region,
+                minFemaleConfidence = minFemaleConfidence,
+                maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+            )
+
+            val matchesFilter = when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> resolvedGender == DetectedGender.FEMALE
+                PersonFilter.MEN_ONLY -> resolvedGender == DetectedGender.MALE
+                PersonFilter.WOMEN_AND_MEN ->
+                    resolvedGender == DetectedGender.FEMALE || resolvedGender == DetectedGender.MALE
+            }
+
+            if (matchesFilter) {
+                accepted.add(region.copy(gender = resolvedGender))
+            } else {
+                rejected.add(RectF(region.bounds))
+            }
+        }
+
+        return FilteredFaceSelection(
+            acceptedRegions = accepted,
+            rejectedBounds = rejected
+        )
+    }
+}
+
+/**
+ * مثبت زمني لتقليل تذبذب التصنيف عبر الإطارات المتتالية في الفيديو والشاشة المباشرة.
+ */
+class TemporalGenderStabilizer(
+    private val historySize: Int = 5
+) {
+    private val historyByKey = HashMap<String, ArrayDeque<DetectedGender>>()
+
+    fun stabilize(region: DetectedFaceRegion, indexFallback: Int): DetectedFaceRegion {
+        val key = region.trackingId?.let { "id_$it" }
+            ?: "pos_${(region.bounds.centerX() / 60f).toInt()}_${(region.bounds.centerY() / 60f).toInt()}_$indexFallback"
+
+        val queue = historyByKey.getOrPut(key) { ArrayDeque(historySize) }
+        if (queue.size >= historySize) {
+            queue.removeFirst()
+        }
+        queue.addLast(region.gender)
+
+        val femaleCount = queue.count { it == DetectedGender.FEMALE }
+        val maleCount = queue.count { it == DetectedGender.MALE }
+
+        val stabilizedGender = when {
+            femaleCount > maleCount && femaleCount >= 2 -> DetectedGender.FEMALE
+            maleCount > femaleCount && maleCount >= 2 -> DetectedGender.MALE
+            region.gender != DetectedGender.UNKNOWN -> region.gender
+            else -> DetectedGender.UNKNOWN
+        }
+
+        return region.copy(gender = stabilizedGender)
+    }
+
+    fun clear() {
+        historyByKey.clear()
+    }
+}
+
 enum class PowerProfile(
     val titleAr: String,
     val subtitleAr: String,
@@ -144,6 +258,9 @@ data class DetectionMaskResult(
 ) {
     val hasDetectedPeople: Boolean
         get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || personCoveragePercent >= 2
+
+    val hasFilteredTargetPeople: Boolean
+        get() = faceRegions.isNotEmpty() || faceBounds.isNotEmpty()
 }
 
 sealed interface ImageStudioState {
