@@ -167,6 +167,12 @@ class PersonDetectorEngine(
         FaceDetection.getClient(options)
     }
 
+    fun resetTrackingState() {
+        synchronized(genderTrackStates) { genderTrackStates.clear() }
+        synchronized(faceHumanCache) { faceHumanCache.clear() }
+        synchronized(recentSpatialStates) { recentSpatialStates.clear() }
+    }
+
     suspend fun warmUp(
         target: BlurTarget,
         powerProfile: PowerProfile,
@@ -306,6 +312,11 @@ class PersonDetectorEngine(
                 }
 
                 val filteredFaces = filterFacesByPersonFilter(allFaces, personFilter)
+                val rejectedFaces = if (personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    emptyList()
+                } else {
+                    allFaces.filterNot { it in filteredFaces }
+                }
 
                 // If user selected Women Only or Men Only:
                 // - When faces are present, keep only person blobs associated with matching gender faces.
@@ -340,7 +351,8 @@ class PersonDetectorEngine(
                     personCoveragePercent = finalMaskPair?.second ?: 0,
                     detectedFacesCount = exposedFaceRegions.size,
                     processingTimeMs = elapsed,
-                    faceRegions = exposedFaceRegions
+                    faceRegions = exposedFaceRegions,
+                    rejectedFaceBounds = rejectedFaces.map { it.bounds }
                 )
             }
         } finally {
@@ -426,9 +438,21 @@ class PersonDetectorEngine(
                     null
                 }
 
-                // Spatial handoff: if ML Kit assigned a new trackId during fast L/R movement,
-                // inherit human verification and soft gender seed from the just-seen box (< 900ms)
-                if (streamMode && trackId != null && (cachedHuman == null || existingGenderState == null)) {
+                val faceArea = normW * normH
+                val isCoveredByOwnOverlay = occludedNormalizedRegions.any { occ ->
+                    val il = max(normLeft, occ.left)
+                    val it = max(normTop, occ.top)
+                    val ir = min(normRight, occ.right)
+                    val ib = min(normBottom, occ.bottom)
+                    val interArea = max(0f, ir - il) * max(0f, ib - it)
+                    (interArea / faceArea) >= 0.16f
+                }
+
+                // Spatial handoff: ONLY inherit prior gender seed when the blur overlay is actively
+                // occluding this face (e.g. ML Kit re-issued trackId under active blur). Visible unoccluded
+                // faces must be classified fresh from their own pixels so an opposite-gender face is never
+                // mis-seeded by a person who previously stood in that position.
+                if (streamMode && trackId != null && (cachedHuman == null || (isCoveredByOwnOverlay && existingGenderState == null))) {
                     val spatialSeed = findSpatialSeed(normCx, normCy, normW, normH, nowMs)
                     if (spatialSeed != null) {
                         if (cachedHuman == null && spatialSeed.isHuman != null) {
@@ -437,7 +461,7 @@ class PersonDetectorEngine(
                                 faceHumanCache[trackId] = spatialSeed.isHuman
                             }
                         }
-                        if (existingGenderState == null && spatialSeed.genderState != null) {
+                        if (isCoveredByOwnOverlay && existingGenderState == null && spatialSeed.genderState != null) {
                             existingGenderState = spatialSeed.genderState.copy(confirmedFrames = 0)
                             synchronized(genderTrackStates) {
                                 genderTrackStates[trackId] = existingGenderState
@@ -450,16 +474,6 @@ class PersonDetectorEngine(
                     return@async null
                 }
 
-                val faceArea = normW * normH
-                val isCoveredByOwnOverlay = occludedNormalizedRegions.any { occ ->
-                    val il = max(normLeft, occ.left)
-                    val it = max(normTop, occ.top)
-                    val ir = min(normRight, occ.right)
-                    val ib = min(normBottom, occ.bottom)
-                    val interArea = max(0f, ir - il) * max(0f, ib - it)
-                    (interArea / faceArea) >= 0.16f
-                }
-
                 val shouldVerifySpecies = speciesFilter != null &&
                     !isCoveredByOwnOverlay &&
                     (!streamMode || trackId == null || cachedHuman == null)
@@ -467,7 +481,11 @@ class PersonDetectorEngine(
                 val lockCleanGenderUnderOverlay = isCoveredByOwnOverlay &&
                     existingGenderState != null &&
                     existingGenderState.hasReliableScore &&
-                    existingGenderState.latchedGender != DetectedGender.UNKNOWN
+                    existingGenderState.confirmedFrames >= 1 &&
+                    (
+                        (existingGenderState.latchedGender == DetectedGender.FEMALE && existingGenderState.emaFemaleConf >= 0.57f) ||
+                            (existingGenderState.latchedGender == DetectedGender.MALE && existingGenderState.emaFemaleConf <= 0.43f)
+                        )
 
                 val classifier = genderClassifier
                 val shouldClassifyGender = classifyGender &&
@@ -498,7 +516,7 @@ class PersonDetectorEngine(
                                 null
                             }
                             val genderJob = if (shouldClassifyGender) {
-                                async { classifier?.classifyFace(sharedCrop) }
+                                async { classifier.classifyFace(sharedCrop) }
                             } else {
                                 null
                             }
@@ -648,51 +666,67 @@ class PersonDetectorEngine(
         leftEyeCenter: PointF? = null,
         rightEyeCenter: PointF? = null
     ): Bitmap? {
-        // Aspect-preserving near-square framing centered slightly toward forehead/hairline + chin
+        // Aspect-preserving square framing centered slightly toward forehead/hairline + chin
         val targetW = bounds.width() * 1.44f
         val targetH = bounds.height() * 1.46f
         val side = max(targetW, targetH)
+        val cropSize = side.roundToInt()
+        if (cropSize < 12) return null
+
         val halfSide = side * 0.5f
         val focusCx = bounds.centerX()
         val focusCy = bounds.centerY() - bounds.height() * 0.05f
 
-        val left = (focusCx - halfSide).roundToInt().coerceIn(0, source.width - 1)
-        val top = (focusCy - halfSide).roundToInt().coerceIn(0, source.height - 1)
-        val right = (focusCx + halfSide).roundToInt().coerceIn(left + 1, source.width)
-        val bottom = (focusCy + halfSide).roundToInt().coerceIn(top + 1, source.height)
-        val cropW = right - left
-        val cropH = bottom - top
-        if (cropW < 12 || cropH < 12) return null
-
+        var eyeTiltDeg = 0f
         if (leftEyeCenter != null && rightEyeCenter != null) {
             val dx = rightEyeCenter.x - leftEyeCenter.x
             val dy = rightEyeCenter.y - leftEyeCenter.y
             if (abs(dx) > 4f) {
-                val eyeTiltDeg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                if (abs(eyeTiltDeg) in 3f..45f) {
-                    val aligned = runCatching {
-                        val out = Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888)
-                        val canvas = Canvas(out)
-                        canvas.drawColor(Color.rgb(128, 128, 128))
-                        val centerSrcX = (left + right) * 0.5f
-                        val centerSrcY = (top + bottom) * 0.5f
-                        val matrix = Matrix().apply {
-                            postTranslate(-centerSrcX, -centerSrcY)
-                            postRotate(-eyeTiltDeg)
-                            postTranslate(cropW * 0.5f, cropH * 0.5f)
-                        }
-                        canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
-                        out
-                    }.getOrNull()
-                    if (aligned != null) {
-                        return aligned
-                    }
+                val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                if (abs(deg) in 3f..45f) {
+                    eyeTiltDeg = deg
                 }
             }
         }
 
+        val rawLeft = focusCx - halfSide
+        val rawTop = focusCy - halfSide
+        val rawRight = focusCx + halfSide
+        val rawBottom = focusCy + halfSide
+        val needsCanvasPadOrRotate = eyeTiltDeg != 0f ||
+            rawLeft < 0f ||
+            rawTop < 0f ||
+            rawRight > source.width ||
+            rawBottom > source.height
+
+        if (needsCanvasPadOrRotate) {
+            val paddedOrAligned = runCatching {
+                val out = Bitmap.createBitmap(cropSize, cropSize, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(out)
+                canvas.drawColor(Color.rgb(128, 128, 128))
+                val matrix = Matrix().apply {
+                    postTranslate(-focusCx, -focusCy)
+                    if (eyeTiltDeg != 0f) {
+                        postRotate(-eyeTiltDeg)
+                    }
+                    postTranslate(cropSize * 0.5f, cropSize * 0.5f)
+                }
+                canvas.drawBitmap(source, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
+                out
+            }.getOrNull()
+            if (paddedOrAligned != null) {
+                return paddedOrAligned
+            }
+        }
+
+        val left = rawLeft.roundToInt().coerceIn(0, source.width - 1)
+        val top = rawTop.roundToInt().coerceIn(0, source.height - 1)
+        val right = rawRight.roundToInt().coerceIn(left + 1, source.width)
+        val bottom = rawBottom.roundToInt().coerceIn(top + 1, source.height)
+        if (right - left < 12 || bottom - top < 12) return null
+
         return runCatching {
-            Bitmap.createBitmap(source, left, top, cropW, cropH)
+            Bitmap.createBitmap(source, left, top, right - left, bottom - top)
         }.getOrNull()
     }
 
@@ -804,32 +838,35 @@ class PersonDetectorEngine(
         maskBitmap.getPixels(pixels, 0, mw, 0, 0, mw, mh)
 
         val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBitmap, padRatio = 0.02f)
-        val keepColumns = BooleanArray(mw) { true }
+        // Strict closed-world masking: start ALL columns excluded, and ONLY allow columns
+        // strictly owned by a blob that contains a verified matching-gender face.
+        val keepColumns = BooleanArray(mw) { false }
 
         for (blob in blobs) {
-            val blobCenterX = blob.centerX() * imageWidth
             val matchedInBlob = matchedFaces.filter { face ->
-                face.bounds.centerX() in (blob.left * imageWidth - face.bounds.width() * 0.5f)..(blob.right * imageWidth + face.bounds.width() * 0.5f)
+                face.bounds.centerX() in (blob.left * imageWidth - face.bounds.width() * 0.65f)..(blob.right * imageWidth + face.bounds.width() * 0.65f) &&
+                    face.bounds.top <= blob.bottom * imageHeight + face.bounds.height() * 0.4f
             }
             val rejectedInBlob = rejectedFaces.filter { face ->
-                face.bounds.centerX() in (blob.left * imageWidth - face.bounds.width() * 0.5f)..(blob.right * imageWidth + face.bounds.width() * 0.5f)
+                face.bounds.centerX() in (blob.left * imageWidth - face.bounds.width() * 0.65f)..(blob.right * imageWidth + face.bounds.width() * 0.65f) &&
+                    face.bounds.top <= blob.bottom * imageHeight + face.bounds.height() * 0.4f
             }
+            if (matchedInBlob.isEmpty()) continue
+
             val startCol = (blob.left * mw).roundToInt().coerceIn(0, mw - 1)
             val endCol = (blob.right * mw).roundToInt().coerceIn(startCol, mw - 1)
-            if (matchedInBlob.isNotEmpty() && rejectedInBlob.isNotEmpty()) {
+            if (rejectedInBlob.isEmpty()) {
+                for (c in startCol..endCol) {
+                    keepColumns[c] = true
+                }
+            } else {
                 for (c in startCol..endCol) {
                     val colX = (c.toFloat() / mw) * imageWidth
                     val minMatchedDist = matchedInBlob.minOf { abs(colX - it.bounds.centerX()) }
                     val minRejectedDist = rejectedInBlob.minOf { abs(colX - it.bounds.centerX()) }
-                    if (minRejectedDist < minMatchedDist) {
-                        keepColumns[c] = false
+                    if (minMatchedDist < minRejectedDist * 0.92f) {
+                        keepColumns[c] = true
                     }
-                }
-            } else if (matchedInBlob.isEmpty() &&
-                (rejectedInBlob.isNotEmpty() || matchedFaces.isEmpty() || rejectedFaces.any { abs(blobCenterX - it.bounds.centerX()) < 180f })
-            ) {
-                for (c in startCol..endCol) {
-                    keepColumns[c] = false
                 }
             }
         }
@@ -958,8 +995,8 @@ class PersonDetectorEngine(
             val poseWeightScale = if (isFrontalPose) 1.0f else 0.45f
 
             val frameVote = when {
-                incoming >= 0.525f -> DetectedGender.FEMALE
-                incoming <= 0.475f -> DetectedGender.MALE
+                incoming >= 0.58f -> DetectedGender.FEMALE
+                incoming <= 0.42f -> DetectedGender.MALE
                 else -> DetectedGender.UNKNOWN
             }
             val prevVotes = prevState?.recentVotes ?: emptyList()
@@ -971,12 +1008,12 @@ class PersonDetectorEngine(
             val femaleVotes = updatedVotes.count { it == DetectedGender.FEMALE }
             val maleVotes = updatedVotes.count { it == DetectedGender.MALE }
 
-            val nextConf = if (prevState != null && prevState.hasReliableScore) {
+            var nextConf = if (prevState != null && prevState.hasReliableScore) {
                 val isStrongIncoming = incoming >= 0.75f || incoming <= 0.25f
-                val isWeakIncoming = incoming in 0.38f..0.62f
+                val isWeakIncoming = incoming in 0.40f..0.60f
                 val baseAlpha = when {
-                    prevState.latchedGender == DetectedGender.UNKNOWN -> 0.68f
-                    isStrongIncoming -> 0.50f
+                    prevState.latchedGender == DetectedGender.UNKNOWN -> 0.65f
+                    isStrongIncoming -> 0.52f
                     isWeakIncoming -> 0.22f
                     else -> 0.38f
                 }
@@ -986,20 +1023,36 @@ class PersonDetectorEngine(
                 incoming
             }
 
+            var finalVotes = updatedVotes
             val latched = when (prevState?.latchedGender) {
                 DetectedGender.FEMALE -> {
-                    val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.44f
-                    val fastFirstFlip = prevState.confirmedFrames <= 1 && isFrontalPose && incoming <= 0.18f && nextConf <= 0.46f
-                    if (majorityMaleFlip || fastFirstFlip) DetectedGender.MALE else DetectedGender.FEMALE
+                    val majorityMaleFlip = maleVotes >= 2 && maleVotes > femaleVotes && nextConf <= 0.46f
+                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming <= 0.30f
+                    val strongReversal = incoming <= 0.20f && nextConf <= 0.55f
+                    if (majorityMaleFlip || fastFirstFlip || strongReversal) {
+                        nextConf = min(nextConf, incoming)
+                        finalVotes = listOf(DetectedGender.MALE)
+                        DetectedGender.MALE
+                    } else {
+                        DetectedGender.FEMALE
+                    }
                 }
                 DetectedGender.MALE -> {
-                    val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.56f
-                    val fastFirstFlip = prevState.confirmedFrames <= 1 && isFrontalPose && incoming >= 0.82f && nextConf >= 0.54f
-                    if (majorityFemaleFlip || fastFirstFlip) DetectedGender.FEMALE else DetectedGender.MALE
+                    val majorityFemaleFlip = femaleVotes >= 2 && femaleVotes > maleVotes && nextConf >= 0.54f
+                    val fastFirstFlip = prevState.confirmedFrames <= 2 && isFrontalPose && incoming >= 0.70f
+                    val strongReversal = incoming >= 0.80f && nextConf >= 0.45f
+                    if (majorityFemaleFlip || fastFirstFlip || strongReversal) {
+                        nextConf = max(nextConf, incoming)
+                        finalVotes = listOf(DetectedGender.FEMALE)
+                        DetectedGender.FEMALE
+                    } else {
+                        DetectedGender.MALE
+                    }
                 }
                 else -> when {
-                    nextConf >= 0.525f || (femaleVotes >= 2 && femaleVotes > maleVotes) -> DetectedGender.FEMALE
-                    nextConf <= 0.475f || (maleVotes >= 2 && maleVotes > femaleVotes) -> DetectedGender.MALE
+                    // Instant Frame-1 decision ONLY when clear & confident; borderline scores wait for 2-frame consensus
+                    nextConf >= 0.62f || (femaleVotes >= 2 && maleVotes == 0 && nextConf >= 0.56f) -> DetectedGender.FEMALE
+                    nextConf <= 0.38f || (maleVotes >= 2 && femaleVotes == 0 && nextConf <= 0.44f) -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
             }
@@ -1017,28 +1070,20 @@ class PersonDetectorEngine(
                 hasReliableScore = true,
                 confirmedFrames = nextConfirmed,
                 lastClassifiedAtMs = nowMs,
-                recentVotes = updatedVotes
+                recentVotes = finalVotes
             )
         }
 
         fun shouldBlurFace(gender: DetectedGender, filter: PersonFilter): Boolean = when (filter) {
             PersonFilter.WOMEN_AND_MEN -> true
-            PersonFilter.WOMEN_ONLY -> gender == DetectedGender.FEMALE || gender == DetectedGender.UNKNOWN
-            PersonFilter.MEN_ONLY -> gender == DetectedGender.MALE || gender == DetectedGender.UNKNOWN
+            PersonFilter.WOMEN_ONLY -> gender == DetectedGender.FEMALE
+            PersonFilter.MEN_ONLY -> gender == DetectedGender.MALE
         }
 
         fun shouldBlurRegion(region: DetectedFaceRegion, filter: PersonFilter): Boolean = when (filter) {
             PersonFilter.WOMEN_AND_MEN -> true
-            PersonFilter.WOMEN_ONLY -> when (region.gender) {
-                DetectedGender.FEMALE -> true
-                DetectedGender.MALE -> false
-                DetectedGender.UNKNOWN -> region.femaleConfidence > 0.505f
-            }
-            PersonFilter.MEN_ONLY -> when (region.gender) {
-                DetectedGender.MALE -> true
-                DetectedGender.FEMALE -> false
-                DetectedGender.UNKNOWN -> region.femaleConfidence < 0.495f
-            }
+            PersonFilter.WOMEN_ONLY -> region.gender == DetectedGender.FEMALE
+            PersonFilter.MEN_ONLY -> region.gender == DetectedGender.MALE
         }
 
         fun filterFacesByPersonFilter(

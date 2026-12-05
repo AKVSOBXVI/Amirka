@@ -139,7 +139,8 @@ data class DetectionMaskResult(
     val personCoveragePercent: Int,
     val detectedFacesCount: Int,
     val processingTimeMs: Long,
-    val faceRegions: List<DetectedFaceRegion> = emptyList()
+    val faceRegions: List<DetectedFaceRegion> = emptyList(),
+    val rejectedFaceBounds: List<RectF> = emptyList()
 ) {
     val hasDetectedPeople: Boolean
         get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || personCoveragePercent >= 2

@@ -62,6 +62,38 @@ class PersonMotionTracker(
     fun currentTracks(): List<TrackedPersonRegion> = activeTracks.toList()
 
     /**
+     * Immediately removes any held/missed track that overlaps a face explicitly rejected
+     * by gender filtering so an opposite-gender person never inherits stale Hold blur.
+     */
+    fun evictTracksOverlapping(
+        rejectedNormalizedBounds: List<RectF>,
+        protectedNormalizedBounds: List<RectF> = emptyList()
+    ) {
+        if (rejectedNormalizedBounds.isEmpty() || activeTracks.isEmpty()) return
+        activeTracks.removeAll { track ->
+            val protectedByActiveMatch = protectedNormalizedBounds.any { matched ->
+                computeMatchScore(track, matched) > 0.20f || RectF.intersects(track.bounds, matched)
+            }
+            if (protectedByActiveMatch) return@removeAll false
+            rejectedNormalizedBounds.any { rej ->
+                val padW = max(rej.width() * 0.45f, 0.06f)
+                val padH = max(rej.height() * 0.55f, 0.08f)
+                val expanded = RectF(
+                    (rej.left - padW).coerceIn(0f, 1f),
+                    (rej.top - padH).coerceIn(0f, 1f),
+                    (rej.right + padW).coerceIn(0f, 1f),
+                    (rej.bottom + padH).coerceIn(0f, 1f)
+                )
+                RectF.intersects(track.bounds, expanded) ||
+                    hypot(
+                        (track.bounds.centerX() - rej.centerX()).toDouble(),
+                        (track.bounds.centerY() - rej.centerY()).toDouble()
+                    ) < max(0.18, max(track.bounds.width(), rej.width()) * 1.1)
+            }
+        }
+    }
+
+    /**
      * Refreshes the hold grace timestamp when a frame is confirmed static/paused so
      * active blur tracks do not expire while the subject remains stationary on screen.
      */

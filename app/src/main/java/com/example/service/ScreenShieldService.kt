@@ -367,6 +367,8 @@ class ScreenShieldService : Service() {
     )
     @Volatile
     private var lastScannedPersonFilter: PersonFilter? = null
+    @Volatile
+    private var lastScannedBlurTarget: BlurTarget? = null
 
     private suspend fun runSingleScreenScan() {
         val reader = imageReader ?: return
@@ -374,10 +376,13 @@ class ScreenShieldService : Service() {
         val hadActiveOverlay = activeOverlay?.hasActiveContent() == true
         val activeSettings = currentSettings
         val filterChanged = lastScannedPersonFilter != null && lastScannedPersonFilter != activeSettings.personFilter
+        val targetChanged = lastScannedBlurTarget != null && lastScannedBlurTarget != activeSettings.blurTarget
         lastScannedPersonFilter = activeSettings.personFilter
-        if (filterChanged) {
+        lastScannedBlurTarget = activeSettings.blurTarget
+        if (filterChanged || targetChanged) {
             motionTracker.reset()
             haloTracker.reset()
+            activeNormalizedRegions = emptyList()
         }
 
         // Acquire the latest screen frame directly WITHOUT ever hiding the overlay window
@@ -394,7 +399,7 @@ class ScreenShieldService : Service() {
 
         // Never drop held regions/overlay when SurfaceFlinger has not emitted a fresh frame yet
         if (image == null) {
-            if (hadActiveOverlay) {
+            if (hadActiveOverlay && !filterChanged && !targetChanged) {
                 motionTracker.refreshHold(SystemClock.elapsedRealtime())
             }
             return
@@ -420,6 +425,7 @@ class ScreenShieldService : Service() {
             // Static/paused screen: keep existing blur continuously displayed and refresh Hold timer
             if (hadActiveOverlay &&
                 !filterChanged &&
+                !targetChanged &&
                 sceneChange == SceneChangeType.STATIC &&
                 outsideChange == SceneChangeType.STATIC
             ) {
@@ -448,16 +454,39 @@ class ScreenShieldService : Service() {
                 target = activeSettings.blurTarget,
                 frameWidth = bitmap.width,
                 frameHeight = bitmap.height,
-                allowSilhouetteFallback = hadActiveOverlay
+                allowSilhouetteFallback = hadActiveOverlay &&
+                    !filterChanged &&
+                    activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
             )
             val normalizedDetections = extracted.normalizedBounds
             val detectedAnglesDeg = extracted.eyeAnglesDeg
+            val rejectedNormBounds = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN) {
+                val bw = bitmap.width.coerceAtLeast(1).toFloat()
+                val bh = bitmap.height.coerceAtLeast(1).toFloat()
+                result.rejectedFaceBounds.map { rb ->
+                    RectF(
+                        (rb.left / bw).coerceIn(0f, 1f),
+                        (rb.top / bh).coerceIn(0f, 1f),
+                        (rb.right / bw).coerceIn(0f, 1f),
+                        (rb.bottom / bh).coerceIn(0f, 1f)
+                    )
+                }
+            } else {
+                emptyList()
+            }
 
             val predPadRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
             val predLeadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
 
+            // Never let stale Hold tracks or Halo tracking cover a face belonging to the excluded gender
+            if (rejectedNormBounds.isNotEmpty()) {
+                motionTracker.evictTracksOverlapping(rejectedNormBounds, normalizedDetections)
+                haloTracker.evictSignaturesOverlapping(rejectedNormBounds, normalizedDetections)
+            }
+
+            val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT
             val tracked: List<TrackedPersonRegion> = if (normalizedDetections.isNotEmpty()) {
-                if (sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT) {
+                if (isFullSceneCut) {
                     val existingTracks = motionTracker.currentTracks()
                     val overlapsExisting = existingTracks.any { oldTrack ->
                         normalizedDetections.any { det ->
@@ -482,12 +511,25 @@ class ScreenShieldService : Service() {
                     target = activeSettings.blurTarget
                 )
                 updated
-            } else if (hadActiveOverlay && !filterChanged && outsideChange == SceneChangeType.STATIC) {
+            } else if (isFullSceneCut && rejectedNormBounds.isNotEmpty()) {
+                // Scene cut straight onto an excluded-gender person: clear all prior holds immediately
+                motionTracker.reset()
+                haloTracker.reset()
+                detector.resetTrackingState()
+                emptyList()
+            } else if (hadActiveOverlay &&
+                !filterChanged &&
+                !targetChanged &&
+                motionTracker.currentTracks().isNotEmpty() &&
+                outsideChange == SceneChangeType.STATIC
+            ) {
                 // Stationary subject under the visible blur: refresh Hold so blur never drops out
                 motionTracker.refreshHold(nowMs)
             } else if (hadActiveOverlay &&
                 !filterChanged &&
-                !(sceneChange == SceneChangeType.SCENE_CUT && outsideChange == SceneChangeType.SCENE_CUT)
+                !targetChanged &&
+                !isFullSceneCut &&
+                motionTracker.currentTracks().isNotEmpty()
             ) {
                 // Follow unblurred surrounding halo (hairline/jaw/neck/shoulders) L/R while overlay stays visible
                 val haloFollowed = haloTracker.trackViaHalo(

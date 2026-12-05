@@ -565,7 +565,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = hadOverlay
+                    silhouetteFallbackWhenNoFaces = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
 
                 val extracted = PersonMotionTracker.extractTargetBounds(
@@ -573,9 +573,17 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    allowSilhouetteFallback = hadOverlay
+                    allowSilhouetteFallback = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
                 val normalized = extracted.normalizedBounds
+                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && result.rejectedFaceBounds.isNotEmpty()) {
+                    val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
+                    val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
+                    val rejectedNorm = result.rejectedFaceBounds.map { rb ->
+                        RectF((rb.left / fw).coerceIn(0f, 1f), (rb.top / fh).coerceIn(0f, 1f), (rb.right / fw).coerceIn(0f, 1f), (rb.bottom / fh).coerceIn(0f, 1f))
+                    }
+                    liveVideoTracker.evictTracksOverlapping(rejectedNorm, normalized)
+                }
                 if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
                     liveVideoTracker.reset()
                 }
@@ -626,7 +634,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = hadOverlay
+                    silhouetteFallbackWhenNoFaces = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
 
                 val extracted = PersonMotionTracker.extractTargetBounds(
@@ -634,9 +642,17 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = snapshotBitmap.width,
                     frameHeight = snapshotBitmap.height,
-                    allowSilhouetteFallback = hadOverlay
+                    allowSilhouetteFallback = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
                 val normalized = extracted.normalizedBounds
+                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && result.rejectedFaceBounds.isNotEmpty()) {
+                    val sw = snapshotBitmap.width.coerceAtLeast(1).toFloat()
+                    val sh = snapshotBitmap.height.coerceAtLeast(1).toFloat()
+                    val rejectedNorm = result.rejectedFaceBounds.map { rb ->
+                        RectF((rb.left / sw).coerceIn(0f, 1f), (rb.top / sh).coerceIn(0f, 1f), (rb.right / sw).coerceIn(0f, 1f), (rb.bottom / sh).coerceIn(0f, 1f))
+                    }
+                    browserTracker.evictTracksOverlapping(rejectedNorm, normalized)
+                }
                 if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
                     browserTracker.reset()
                 }

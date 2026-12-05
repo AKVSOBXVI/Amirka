@@ -442,10 +442,18 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(DetectedGender.FEMALE, frame3.latchedGender)
 
-        // Subtle male-leaning score (0.48f) must NOT pass WOMEN_ONLY filter
-        val subtleMan = DetectedFaceRegion(10, RectF(0f, 0f, 40f, 40f), gender = DetectedGender.UNKNOWN, femaleConfidence = 0.48f)
-        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleMan, PersonFilter.WOMEN_ONLY))
-        assertTrue(PersonDetectorEngine.shouldBlurRegion(subtleMan, PersonFilter.MEN_ONLY))
+        // Borderline UNKNOWN face even with subtle 0.48f or 0.53f leaning must NEVER leak into WOMEN_ONLY or MEN_ONLY
+        val subtleUncertainMaleLeaning = DetectedFaceRegion(10, RectF(0f, 0f, 40f, 40f), gender = DetectedGender.UNKNOWN, femaleConfidence = 0.48f)
+        val subtleUncertainFemaleLeaning = DetectedFaceRegion(11, RectF(50f, 0f, 90f, 40f), gender = DetectedGender.UNKNOWN, femaleConfidence = 0.53f)
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleUncertainMaleLeaning, PersonFilter.WOMEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleUncertainMaleLeaning, PersonFilter.MEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleUncertainFemaleLeaning, PersonFilter.WOMEN_ONLY))
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(subtleUncertainFemaleLeaning, PersonFilter.MEN_ONLY))
+
+        // Confirmed MALE blurs strictly in MEN_ONLY and never in WOMEN_ONLY
+        val confirmedMan = DetectedFaceRegion(12, RectF(0f, 0f, 40f, 40f), gender = DetectedGender.MALE, femaleConfidence = 0.14f)
+        assertFalse(PersonDetectorEngine.shouldBlurRegion(confirmedMan, PersonFilter.WOMEN_ONLY))
+        assertTrue(PersonDetectorEngine.shouldBlurRegion(confirmedMan, PersonFilter.MEN_ONLY))
     }
 
     @Test
@@ -765,10 +773,10 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun genderAdaptiveHysteresisRespondsImmediatelyAndResistsNoise() {
-        // First-frame decisive separation at 0.525 / 0.475 without waiting multiple frames
+        // First-frame decisive separation at >= 0.62 / <= 0.38 without waiting multiple frames
         val femaleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.53f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.65f, hasModelScore = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.FEMALE, femaleInstant.latchedGender)
@@ -776,25 +784,33 @@ class PersonTrackingAndBlurTest {
 
         val maleInstant = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.47f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.35f, hasModelScore = true),
             nowMs = 100L
         )
         assertEquals(DetectedGender.MALE, maleInstant.latchedGender)
         assertEquals(1, maleInstant.confirmedFrames)
 
-        // Borderline UNKNOWN frame promotes in 1 single clear frame
-        val unknownFrame = PersonDetectorEngine.resolveGenderWithHysteresis(
+        // Single weak/borderline frame (0.53f or 0.50f) stays UNKNOWN so it never falsely blurs opposite gender
+        val borderlineSingle = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = null,
-            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.50f, hasModelScore = true),
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.53f, hasModelScore = true),
             nowMs = 100L
         )
-        assertEquals(DetectedGender.UNKNOWN, unknownFrame.latchedGender)
-        val promotedFemale = PersonDetectorEngine.resolveGenderWithHysteresis(
-            prevState = unknownFrame,
-            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.58f, hasModelScore = true),
+        assertEquals(DetectedGender.UNKNOWN, borderlineSingle.latchedGender)
+
+        // Two consistent moderate-to-clear female frames promote cleanly to FEMALE
+        val promo1 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.59f, hasModelScore = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.UNKNOWN, promo1.latchedGender)
+        val promo2 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = promo1,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.60f, hasModelScore = true),
             nowMs = 140L
         )
-        assertEquals(DetectedGender.FEMALE, promotedFemale.latchedGender)
+        assertEquals(DetectedGender.FEMALE, promo2.latchedGender)
 
         // Strong latched FEMALE resists multiple noisy borderline (0.42f) frames without flickering
         val strongFemale = PersonDetectorEngine.resolveGenderWithHysteresis(
@@ -931,5 +947,25 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(DetectedGender.FEMALE, turn2.latchedGender)
         assertTrue("Frontal majority votes should preserve high female confidence", turn2.emaFemaleConf >= 0.65f)
+    }
+
+    @Test
+    fun motionTrackerAndHaloImmediatelyEvictHeldTracksOverlappingRejectedGenderFace() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 8, holdGracePeriodMs = 1100L)
+        val leftWoman = RectF(0.10f, 0.25f, 0.28f, 0.50f)
+        val centerSubject = RectF(0.55f, 0.25f, 0.73f, 0.50f)
+
+        val seeded = tracker.update(listOf(leftWoman, centerSubject), nowElapsedMs = 1000L)
+        assertEquals(2, seeded.size)
+
+        // Next frame: leftWoman is protected by active match; centerSubject turns out to be a MAN (rejected!)
+        tracker.evictTracksOverlapping(
+            rejectedNormalizedBounds = listOf(centerSubject),
+            protectedNormalizedBounds = listOf(leftWoman)
+        )
+
+        val remaining = tracker.currentTracks()
+        assertEquals(1, remaining.size)
+        assertTrue("Protected woman track on left must stay active", remaining[0].bounds.centerX() < 0.35f)
     }
 }

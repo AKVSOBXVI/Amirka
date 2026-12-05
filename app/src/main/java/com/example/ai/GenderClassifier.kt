@@ -92,27 +92,39 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     hasModelScore = false
                 )
 
-                // Zero-allocation multi-view TTA ONLY when single pass is non-decisive (0.28..0.72):
-                // combines horizontal mirror symmetry + inner-face zoom (eyebrows/eyes/nose/jaw)
+                // Zero-allocation 4-view symmetric TTA when single pass is non-decisive (0.24..0.76):
+                // pairs full aligned crop + mirror with inner-face zoom + mirror (eyebrows/eyes/nose/jaw)
+                var hasScaleDisagreement = false
                 if (femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
+                    val origProb = femaleProb
                     fillMirroredFromPixelBuffer(floatInput)
                     val mirroredProb = runInferenceForProb(model, floatInput)
                     fillCenterZoomFromPixelBuffer(floatInput)
                     val innerZoomProb = runInferenceForProb(model, floatInput)
-                    femaleProb = when {
-                        mirroredProb != null && innerZoomProb != null ->
-                            (femaleProb * 0.36f + mirroredProb * 0.36f + innerZoomProb * 0.28f).coerceIn(0f, 1f)
-                        mirroredProb != null ->
-                            ((femaleProb + mirroredProb) * 0.5f).coerceIn(0f, 1f)
-                        innerZoomProb != null ->
-                            (femaleProb * 0.65f + innerZoomProb * 0.35f).coerceIn(0f, 1f)
-                        else -> femaleProb
+                    fillMirroredCenterZoomFromPixelBuffer(floatInput)
+                    val innerMirrorProb = runInferenceForProb(model, floatInput)
+
+                    val outerAvg = if (mirroredProb != null) (origProb + mirroredProb) * 0.5f else origProb
+                    val innerAvg = when {
+                        innerZoomProb != null && innerMirrorProb != null -> (innerZoomProb + innerMirrorProb) * 0.5f
+                        innerZoomProb != null -> innerZoomProb
+                        innerMirrorProb != null -> innerMirrorProb
+                        else -> null
+                    }
+                    femaleProb = if (innerAvg != null) {
+                        if ((outerAvg > 0.56f && innerAvg < 0.44f) || (outerAvg < 0.44f && innerAvg > 0.56f)) {
+                            hasScaleDisagreement = true
+                        }
+                        (outerAvg * 0.56f + innerAvg * 0.44f).coerceIn(0f, 1f)
+                    } else {
+                        outerAvg.coerceIn(0f, 1f)
                     }
                 }
 
                 val gender = when {
-                    femaleProb >= 0.525f -> DetectedGender.FEMALE
-                    femaleProb <= 0.475f -> DetectedGender.MALE
+                    hasScaleDisagreement && femaleProb in 0.40f..0.60f -> DetectedGender.UNKNOWN
+                    femaleProb >= 0.58f -> DetectedGender.FEMALE
+                    femaleProb <= 0.42f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
                 GenderPrediction(gender = gender, femaleConfidence = femaleProb, hasModelScore = true)
@@ -263,6 +275,24 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         }
     }
 
+    private fun fillMirroredCenterZoomFromPixelBuffer(out: FloatArray) {
+        val minCoord = 0.13f * (INPUT_WIDTH - 1)
+        val span = 0.74f * (INPUT_WIDTH - 1)
+        val step = span / (INPUT_WIDTH - 1)
+        var outIdx = 0
+        for (y in 0 until INPUT_HEIGHT) {
+            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
+            val rowStart = srcY * INPUT_WIDTH
+            for (x in INPUT_WIDTH - 1 downTo 0) {
+                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
+                val p = pixelBuffer[rowStart + srcX]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
+                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+            }
+        }
+    }
+
     private fun stageModelAsset(context: Context, assetName: String, version: String): File {
         val dir = context.noBackupFilesDir ?: context.filesDir
         return File(dir, "$version-$assetName").also { file ->
@@ -309,8 +339,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.28f
-        private const val BORDERLINE_HIGH = 0.72f
+        private const val BORDERLINE_LOW = 0.24f
+        private const val BORDERLINE_HIGH = 0.76f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

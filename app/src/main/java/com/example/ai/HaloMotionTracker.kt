@@ -43,6 +43,33 @@ class HaloMotionTracker(
         signatures.clear()
     }
 
+    fun evictSignaturesOverlapping(
+        rejectedNormalizedBounds: List<RectF>,
+        protectedNormalizedBounds: List<RectF> = emptyList()
+    ) {
+        if (rejectedNormalizedBounds.isEmpty() || signatures.isEmpty()) return
+        val iter = signatures.entries.iterator()
+        while (iter.hasNext()) {
+            val sig = iter.next().value
+            val isProtected = protectedNormalizedBounds.any { RectF.intersects(sig.bounds, it) }
+            if (isProtected) continue
+            val overlapsRejected = rejectedNormalizedBounds.any { rej ->
+                val padW = max(rej.width() * 0.45f, 0.06f)
+                val padH = max(rej.height() * 0.55f, 0.08f)
+                val expanded = RectF(
+                    (rej.left - padW).coerceIn(0f, 1f),
+                    (rej.top - padH).coerceIn(0f, 1f),
+                    (rej.right + padW).coerceIn(0f, 1f),
+                    (rej.bottom + padH).coerceIn(0f, 1f)
+                )
+                RectF.intersects(sig.bounds, expanded)
+            }
+            if (overlapsRejected) {
+                iter.remove()
+            }
+        }
+    }
+
     /**
      * Records updated halo signatures around confirmed tracked regions using pixels
      * strictly outside [occludedRegions].
