@@ -172,4 +172,169 @@ object VideoProcessor {
                 val timeUs = frameIdx * frameStepMs * 1000L
                 val rawFrame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST)
                 if (rawFrame != null) {
-                    val scaledFrame = if
+                    val scaledFrame = if (rawFrame.width != encWidth || rawFrame.height != encHeight) {
+                        Bitmap.createScaledBitmap(rawFrame, encWidth, encHeight, true).also {
+                            if (it !== rawFrame) rawFrame.recycle()
+                        }
+                    } else {
+                        rawFrame
+                    }
+
+                    val sceneChange = sceneAnalyzer.analyze(scaledFrame)
+                    if (sceneChange == SceneChangeType.SCENE_CUT) {
+                        genderStabilizer.clear()
+                    }
+                    val hadTrackedBefore = lastPredictedRects.isNotEmpty()
+
+                    val detection: DetectionMaskResult
+                    val predictedRects: List<RectF>
+
+                    if (sceneChange == SceneChangeType.STATIC && lastDetection != null) {
+                        detection = lastDetection
+                        predictedRects = lastPredictedRects
+                    } else {
+                        lastDetection?.maskBitmap?.recycle()
+                        val rawDetection = detector.detect(
+                            bitmap = scaledFrame,
+                            target = settings.blurTarget,
+                            powerProfile = settings.powerProfile,
+                            streamMode = true,
+                            personFilter = settings.personFilter,
+                            silhouetteFallbackWhenNoFaces = hadTrackedBefore &&
+                                settings.personFilter == PersonFilter.WOMEN_AND_MEN
+                        )
+
+                        val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
+                            genderStabilizer.stabilize(region, idx)
+                        }
+                        val filterSelection = StrictPersonFilterEngine.filterRegions(
+                            regions = stabilizedFaces,
+                            personFilter = settings.personFilter
+                        )
+                        val strictFaces = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            stabilizedFaces
+                        } else {
+                            filterSelection.acceptedRegions
+                        }
+                        val rejectedBounds = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            rawDetection.rejectedFaceBounds
+                        } else {
+                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                        }
+
+                        detection = rawDetection.copy(
+                            faceRegions = strictFaces,
+                            faceBounds = strictFaces.map { it.bounds },
+                            detectedFacesCount = strictFaces.size,
+                            rejectedFaceBounds = rejectedBounds
+                        )
+
+                        val extracted = PersonMotionTracker.extractTargetBounds(
+                            result = detection,
+                            target = settings.blurTarget,
+                            frameWidth = encWidth,
+                            frameHeight = encHeight,
+                            allowSilhouetteFallback = hadTrackedBefore &&
+                                settings.personFilter == PersonFilter.WOMEN_AND_MEN
+                        )
+                        val normalizedDetections = extracted.normalizedBounds
+                        if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
+                            detection.rejectedFaceBounds.isNotEmpty()
+                        ) {
+                            val rejectedNorm = detection.rejectedFaceBounds.map { rb ->
+                                RectF(
+                                    (rb.left / encWidth.toFloat()).coerceIn(0f, 1f),
+                                    (rb.top / encHeight.toFloat()).coerceIn(0f, 1f),
+                                    (rb.right / encWidth.toFloat()).coerceIn(0f, 1f),
+                                    (rb.bottom / encHeight.toFloat()).coerceIn(0f, 1f)
+                                )
+                            }
+                            motionTracker.evictTracksOverlapping(rejectedNorm, normalizedDetections)
+                        }
+                        if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
+                            motionTracker.reset()
+                        }
+                        val trackedRegions = motionTracker.update(
+                            detectedNormalizedBounds = normalizedDetections,
+                            nowElapsedMs = frameIdx * frameStepMs
+                        )
+                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else 0.16f
+                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.75f else 0.72f
+                        predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        lastDetection = detection
+                        lastPredictedRects = predictedRects
+                    }
+
+                    if (detection.hasFilteredTargetPeople || predictedRects.isNotEmpty()) {
+                        detectedPeopleFrames++
+                    }
+
+                    val processedFrame = BlurRenderer.renderBlurredBitmap(
+                        source = scaledFrame,
+                        detection = detection,
+                        style = settings.blurStyle,
+                        target = settings.blurTarget,
+                        intensity = settings.blurIntensity,
+                        trackedNormalizedRegions = predictedRects
+                    )
+                    if (scaledFrame !== processedFrame) scaledFrame.recycle()
+
+                    val canvas = inputSurface.lockCanvas(null)
+                    try {
+                        canvas.drawBitmap(processedFrame, null, Rect(0, 0, encWidth, encHeight), null)
+                    } finally {
+                        inputSurface.unlockCanvasAndPost(canvas)
+                    }
+                    processedFrame.recycle()
+
+                    drainEncoder(false)
+                }
+
+                onProgress(
+                    ((frameIdx + 1).toFloat() / totalFrames.toFloat()).coerceIn(0f, 1f),
+                    frameIdx + 1,
+                    totalFrames,
+                    detectedPeopleFrames
+                )
+            }
+            lastDetection?.maskBitmap?.recycle()
+            lastDetection = null
+
+            drainEncoder(true)
+
+            if (muxerStarted && audioTrackIndex >= 0 && muxerAudioTrack >= 0) {
+                runCatching {
+                    val audioBuf = ByteBuffer.allocate(256 * 1024)
+                    val audioInfo = MediaCodec.BufferInfo()
+                    while (true) {
+                        coroutineContext.ensureActive()
+                        val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
+                        if (sampleSize < 0) break
+                        audioInfo.offset = 0
+                        audioInfo.size = sampleSize
+                        audioInfo.presentationTimeUs = audioExtractor.sampleTime
+                        audioInfo.flags = audioExtractor.sampleFlags
+                        muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                        audioExtractor.advance()
+                    }
+                }
+            }
+            runCatching { audioExtractor.release() }
+
+            VideoProcessResult(
+                outputFile = outFile,
+                durationMs = durationMs,
+                totalFrames = totalFrames,
+                detectedPeopleFrames = detectedPeopleFrames
+            )
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { encoder?.stop() }
+            runCatching { encoder?.release() }
+            if (muxerStarted) {
+                runCatching { muxer?.stop() }
+            }
+            runCatching { muxer?.release() }
+        }
+    }
+}
