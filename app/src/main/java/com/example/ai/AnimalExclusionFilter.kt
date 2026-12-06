@@ -1,6 +1,8 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import com.example.shared.SharedSpeciesFilterRules
+import com.example.shared.SharedSubjectLabel
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.label.ImageLabeler
@@ -9,7 +11,6 @@ import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.math.max
 
 data class SubjectLabelScore(
     val text: String,
@@ -117,128 +118,15 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
     }
 
     companion object {
-        private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
+        fun computeAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float =
+            SharedSpeciesFilterRules.computeAuxiliaryGenderBias(
+                labels.map { SharedSubjectLabel(it.text, it.confidence) }
+            )
 
-        private val SPECIFIC_ANIMAL_TOKENS = setOf(
-            "animal", "animals", "pet", "pets", "dog", "dogs", "cat", "cats",
-            "puppy", "puppies", "kitten", "kittens", "bird", "birds", "horse", "horses",
-            "pony", "cow", "cows", "cattle", "sheep", "goat", "deer", "bear", "lion",
-            "tiger", "wolf", "fox", "rabbit", "bunny", "hamster", "squirrel", "monkey",
-            "primate", "ape", "carnivore", "carnivores", "feline", "canine", "canidae",
-            "felidae", "reptile", "turtle", "tortoise", "snake", "lizard", "fish",
-            "insect", "butterfly", "bee", "duck", "owl", "eagle", "hawk", "chicken",
-            "rooster", "livestock", "paw", "snout", "whiskers", "feather", "feathers",
-            "beak", "hoof", "hound", "terrier", "retriever", "poodle", "bulldog",
-            "plush", "stuffed", "teddy", "wildlife", "fauna"
-        )
-
-        private val INANIMATE_OBJECT_TOKENS = setOf(
-            "room", "house", "home", "building", "wall", "floor", "flooring", "ceiling",
-            "roof", "door", "window", "curtain", "drape", "blind", "furniture", "chair",
-            "couch", "sofa", "table", "desk", "bed", "pillow", "cushion", "mattress",
-            "cabinet", "closet", "wardrobe", "drawer", "shelf", "bookshelf", "lamp",
-            "lampshade", "chandelier", "light", "lighting", "carpet", "rug", "wood",
-            "brick", "concrete", "stone", "tile", "glass", "mirror", "television",
-            "tv", "monitor", "screen", "laptop", "computer", "keyboard", "appliance",
-            "refrigerator", "oven", "stove", "sink", "toilet", "bathtub", "kitchen",
-            "bathroom", "bedroom", "living", "office", "hallway", "corridor", "stairs",
-            "staircase", "architecture", "interior", "exterior", "property", "estate",
-            "plant", "tree", "flower", "flowerpot", "houseplant", "grass", "sky",
-            "cloud", "water", "car", "vehicle", "truck", "bus", "bicycle", "motorcycle",
-            "bottle", "cup", "mug", "plate", "bowl", "food", "fruit", "vegetable",
-            "book", "paper", "box", "bag", "statue", "sculpture", "painting", "art",
-            "picture", "frame", "clock", "vase", "toy", "electronics", "gadget"
-        )
-
-        private val BROAD_NON_HUMAN_TOKENS = setOf(
-            "mammal", "mammals", "vertebrate", "vertebrates", "organism", "creature"
-        )
-
-        private val HUMAN_EVIDENCE_TOKENS = setOf(
-            "person", "human", "face", "head", "hair", "beard", "mustache", "smile",
-            "selfie", "man", "woman", "girl", "boy", "child", "people", "portrait",
-            "clothing", "clothes", "shirt", "dress", "jacket", "outerwear", "coat",
-            "hijab", "headscarf", "scarf", "glasses", "sunglasses", "eyewear",
-            "eyebrow", "forehead", "cheek", "chin", "neck", "shoulder", "hand",
-            "arm", "skin", "crowd", "fashion", "eye", "nose", "mouth", "ear",
-            "suit", "necktie", "tie", "tuxedo", "skirt", "gown", "blouse", "abaya"
-        )
-
-        private val STRONG_MALE_CUE_TOKENS = setOf(
-            "beard", "mustache", "goatee", "whiskers"
-        )
-
-        private val BODY_MALE_CUE_TOKENS = setOf(
-            "beard", "mustache", "goatee", "whiskers", "suit", "necktie", "tie", "tuxedo"
-        )
-
-        private val MODERATE_MALE_CUE_TOKENS = setOf(
-            "man", "men", "boy", "gentleman"
-        )
-
-        private val STRONG_FEMALE_CUE_TOKENS = setOf(
-            "hijab", "headscarf", "veil", "lipstick"
-        )
-
-        private val BODY_FEMALE_CUE_TOKENS = setOf(
-            "hijab", "headscarf", "veil", "lipstick", "dress", "gown", "skirt", "miniskirt", "blouse", "abaya", "handbag", "earrings"
-        )
-
-        private val MODERATE_FEMALE_CUE_TOKENS = setOf(
-            "woman", "women", "girl", "lady"
-        )
-
-        fun computeAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float {
-            if (labels.isEmpty()) return 0f
-            var maleBias = 0f
-            var femaleBias = 0f
-
-            for (label in labels) {
-                val conf = label.confidence.coerceIn(0f, 1f)
-                if (conf < 0.52f) continue
-                val normalized = label.text.lowercase()
-                val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
-
-                if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
-                    maleBias = max(maleBias, 0.24f * conf)
-                } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.62f) {
-                    maleBias = max(maleBias, 0.14f * conf)
-                }
-
-                if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS }) {
-                    femaleBias = max(femaleBias, 0.16f * conf)
-                } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.62f) {
-                    femaleBias = max(femaleBias, 0.14f * conf)
-                }
-            }
-            return (femaleBias - maleBias).coerceIn(-0.24f, 0.20f)
-        }
-
-        fun computeBodyAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float {
-            if (labels.isEmpty()) return 0f
-            var maleBias = 0f
-            var femaleBias = 0f
-
-            for (label in labels) {
-                val conf = label.confidence.coerceIn(0f, 1f)
-                if (conf < 0.54f) continue
-                val normalized = label.text.lowercase()
-                val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
-
-                if (normalized.contains("facial hair") || tokens.any { it in BODY_MALE_CUE_TOKENS }) {
-                    maleBias = max(maleBias, 0.22f * conf)
-                } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.60f) {
-                    maleBias = max(maleBias, 0.18f * conf)
-                }
-
-                if (tokens.any { it in BODY_FEMALE_CUE_TOKENS }) {
-                    femaleBias = max(femaleBias, 0.20f * conf)
-                } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.60f) {
-                    femaleBias = max(femaleBias, 0.18f * conf)
-                }
-            }
-            return (femaleBias - maleBias).coerceIn(-0.24f, 0.22f)
-        }
+        fun computeBodyAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float =
+            SharedSpeciesFilterRules.computeBodyAuxiliaryGenderBias(
+                labels.map { SharedSubjectLabel(it.text, it.confidence) }
+            )
 
         fun isAnimalOrNonHumanLabels(labels: List<SubjectLabelScore>): Boolean =
             isNonHumanOrInanimateLabels(labels, isSegmentationBlobWithoutFace = false)
@@ -246,57 +134,10 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
         fun isNonHumanOrInanimateLabels(
             labels: List<SubjectLabelScore>,
             isSegmentationBlobWithoutFace: Boolean = false
-        ): Boolean {
-            if (labels.isEmpty()) return false
-
-            var maxSpecificAnimalConf = 0f
-            var maxInanimateConf = 0f
-            var maxBroadAnimalConf = 0f
-            var maxHumanConf = 0f
-
-            for (label in labels) {
-                val conf = label.confidence.coerceIn(0f, 1f)
-                if (conf < 0.35f) continue
-                val tokens = label.text.lowercase()
-                    .split(TOKEN_SPLIT_REGEX)
-                    .filter { it.isNotEmpty() }
-
-                val hasSpecificAnimal = tokens.any { it in SPECIFIC_ANIMAL_TOKENS }
-                val hasInanimate = tokens.any { it in INANIMATE_OBJECT_TOKENS }
-                val hasBroadAnimal = tokens.any { it in BROAD_NON_HUMAN_TOKENS }
-                val hasHumanEvidence = tokens.any { it in HUMAN_EVIDENCE_TOKENS }
-
-                if (hasSpecificAnimal) {
-                    maxSpecificAnimalConf = max(maxSpecificAnimalConf, conf)
-                }
-                if (hasInanimate) {
-                    maxInanimateConf = max(maxInanimateConf, conf)
-                }
-                if (hasBroadAnimal) {
-                    maxBroadAnimalConf = max(maxBroadAnimalConf, conf)
-                }
-                if (hasHumanEvidence) {
-                    maxHumanConf = max(maxHumanConf, conf)
-                }
-            }
-
-            if (maxSpecificAnimalConf >= 0.58f && maxHumanConf < 0.75f) {
-                return true
-            }
-            if (maxSpecificAnimalConf >= 0.38f && maxHumanConf < maxSpecificAnimalConf + 0.14f) {
-                return true
-            }
-            if (maxInanimateConf >= 0.40f && maxHumanConf < maxInanimateConf + 0.12f) {
-                return true
-            }
-            if (maxBroadAnimalConf >= 0.52f && maxHumanConf == 0f) {
-                return true
-            }
-            if (isSegmentationBlobWithoutFace && maxHumanConf < 0.42f) {
-                return true
-            }
-            return false
-        }
+        ): Boolean = SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(
+            labels = labels.map { SharedSubjectLabel(it.text, it.confidence) },
+            isSegmentationBlobWithoutFace = isSegmentationBlobWithoutFace
+        )
     }
 }
 

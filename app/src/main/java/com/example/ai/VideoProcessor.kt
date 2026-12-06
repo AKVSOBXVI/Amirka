@@ -87,6 +87,7 @@ object VideoProcessor {
         val motionTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
+        detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
         var encoder: MediaCodec? = null
@@ -183,6 +184,7 @@ object VideoProcessor {
                     val sceneChange = sceneAnalyzer.analyze(scaledFrame)
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
                         genderStabilizer.clear()
+                        detector.resetTrackingState()
                     }
                     val hadTrackedBefore = lastPredictedRects.isNotEmpty()
 

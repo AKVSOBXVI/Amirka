@@ -59,7 +59,10 @@ object BlurRenderer {
         return detection.faceRegions.isNotEmpty() ||
             detection.faceBounds.isNotEmpty() ||
             trackedNormalizedRegions.isNotEmpty() ||
-            (detection.maskBitmap != null && detection.personCoveragePercent >= 2 && detection.rejectedFaceBounds.isEmpty())
+            (detection.maskBitmap != null &&
+                !detection.maskBitmap.isRecycled &&
+                detection.personCoveragePercent >= 2 &&
+                detection.rejectedFaceBounds.isEmpty())
     }
 
     fun renderFilteredBitmap(
@@ -213,6 +216,7 @@ object BlurRenderer {
         trackedNormalizedRegions: List<RectF> = emptyList(),
         precomputedStyledLayer: Bitmap? = null
     ): Bitmap? {
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
         if (!hasAnyRegion) return null
 
@@ -274,12 +278,13 @@ object BlurRenderer {
             detection.faceBounds.map { DetectedFaceRegion(trackingId = null, bounds = it) }
         }
 
+        val maskBmp = detection.maskBitmap?.takeUnless { it.isRecycled }
         val includePersonMask = (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES) &&
             (regionsToRender.isNotEmpty() ||
                 (detection.personCoveragePercent >= 2 && detection.rejectedFaceBounds.isEmpty()))
 
-        if (includePersonMask && detection.maskBitmap != null) {
-            val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(detection.maskBitmap, padRatio = 0.05f)
+        if (includePersonMask && maskBmp != null) {
+            val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBmp, padRatio = 0.05f)
             if (blobs.isNotEmpty()) {
                 for (normBlob in blobs) {
                     val pixelBlob = RectF(
@@ -298,7 +303,7 @@ object BlurRenderer {
                 }
             } else {
                 maskCanvas.drawBitmap(
-                    detection.maskBitmap,
+                    maskBmp,
                     null,
                     RectF(0f, 0f, width.toFloat(), height.toFloat()),
                     maskPaint
@@ -318,7 +323,7 @@ object BlurRenderer {
                 }
             }
             BlurTarget.FULL_PERSON -> {
-                if (detection.maskBitmap == null) {
+                if (maskBmp == null) {
                     for (region in regionsToRender) {
                         drawNaturalFaceContourMask(maskCanvas, region)
                     }
@@ -328,7 +333,7 @@ object BlurRenderer {
 
         if (trackedNormalizedRegions.isNotEmpty() &&
             regionsToRender.isEmpty() &&
-            (!includePersonMask || detection.maskBitmap == null || detection.personCoveragePercent < 2)
+            (!includePersonMask || maskBmp == null || detection.personCoveragePercent < 2)
         ) {
             for (normRect in trackedNormalizedRegions) {
                 val pixelRect = RectF(
@@ -603,7 +608,7 @@ object BlurRenderer {
     }
 
     private fun stackBlur(sentBitmap: Bitmap, radius: Int): Bitmap {
-        if (radius < 1) return sentBitmap
+        if (radius < 1 || sentBitmap.width < 1 || sentBitmap.height < 1) return sentBitmap
         val bitmap = sentBitmap.copy(Bitmap.Config.ARGB_8888, true)
         val w = bitmap.width
         val h = bitmap.height

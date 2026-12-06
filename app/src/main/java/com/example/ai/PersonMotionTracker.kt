@@ -5,6 +5,10 @@ import android.graphics.RectF
 import android.os.SystemClock
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectionMaskResult
+import com.example.domain.model.toNormRect
+import com.example.domain.model.toRectF
+import com.example.shared.SharedMotionTracker
+import com.example.shared.SharedTrackedRegion
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -48,18 +52,21 @@ data class TrackedPersonRegion(
  * fast-moving video never cause the blur overlay to vanish or flicker.
  */
 class PersonMotionTracker(
-    private val maxMissedFrames: Int = 14,
-    private val holdGracePeriodMs: Long = 1200L
+    maxMissedFrames: Int = 14,
+    holdGracePeriodMs: Long = 1200L
 ) {
-    private var nextTrackId = 1
-    private val activeTracks = mutableListOf<TrackedPersonRegion>()
+    private val sharedTracker = SharedMotionTracker(
+        maxMissedFrames = maxMissedFrames,
+        holdGracePeriodMs = holdGracePeriodMs,
+        monotonicClockMs = ::safeElapsedRealtime
+    )
 
     fun reset() {
-        activeTracks.clear()
-        nextTrackId = 1
+        sharedTracker.reset()
     }
 
-    fun currentTracks(): List<TrackedPersonRegion> = activeTracks.toList()
+    fun currentTracks(): List<TrackedPersonRegion> =
+        sharedTracker.currentTracks().map { it.toAndroid() }
 
     /**
      * Immediately removes any held/missed track that overlaps a face explicitly rejected
@@ -69,43 +76,18 @@ class PersonMotionTracker(
         rejectedNormalizedBounds: List<RectF>,
         protectedNormalizedBounds: List<RectF> = emptyList()
     ) {
-        if (rejectedNormalizedBounds.isEmpty() || activeTracks.isEmpty()) return
-        activeTracks.removeAll { track ->
-            val protectedByActiveMatch = protectedNormalizedBounds.any { matched ->
-                computeMatchScore(track, matched) > 0.20f || RectF.intersects(track.bounds, matched)
-            }
-            if (protectedByActiveMatch) return@removeAll false
-            rejectedNormalizedBounds.any { rej ->
-                val padW = max(rej.width() * 0.45f, 0.06f)
-                val padH = max(rej.height() * 0.55f, 0.08f)
-                val expanded = RectF(
-                    (rej.left - padW).coerceIn(0f, 1f),
-                    (rej.top - padH).coerceIn(0f, 1f),
-                    (rej.right + padW).coerceIn(0f, 1f),
-                    (rej.bottom + padH).coerceIn(0f, 1f)
-                )
-                RectF.intersects(track.bounds, expanded) ||
-                    hypot(
-                        (track.bounds.centerX() - rej.centerX()).toDouble(),
-                        (track.bounds.centerY() - rej.centerY()).toDouble()
-                    ) < max(0.18, max(track.bounds.width(), rej.width()) * 1.1)
-            }
-        }
+        sharedTracker.evictTracksOverlapping(
+            rejectedNormalizedBounds = rejectedNormalizedBounds.map { it.toNormRect() },
+            protectedNormalizedBounds = protectedNormalizedBounds.map { it.toNormRect() }
+        )
     }
 
     /**
      * Refreshes the hold grace timestamp when a frame is confirmed static/paused so
      * active blur tracks do not expire while the subject remains stationary on screen.
      */
-    fun refreshHold(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> {
-        for (i in activeTracks.indices) {
-            activeTracks[i] = activeTracks[i].copy(
-                framesMissed = 0,
-                lastSeenElapsedMs = nowElapsedMs
-            )
-        }
-        return activeTracks.toList()
-    }
+    fun refreshHold(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> =
+        sharedTracker.refreshHold(nowElapsedMs).map { it.toAndroid() }
 
     /**
      * Updates active tracks with newly detected normalized [0..1] bounding boxes.
@@ -115,146 +97,20 @@ class PersonMotionTracker(
     fun update(
         detectedNormalizedBounds: List<RectF>,
         nowElapsedMs: Long = safeElapsedRealtime()
-    ): List<TrackedPersonRegion> {
-        val unmatchedDetections = detectedNormalizedBounds.toMutableList()
-        val updatedTracks = mutableListOf<TrackedPersonRegion>()
+    ): List<TrackedPersonRegion> =
+        sharedTracker.update(
+            detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
+            nowElapsedMs = nowElapsedMs
+        ).map { it.toAndroid() }
 
-        for (existing in activeTracks) {
-            var bestIdx = -1
-            var bestScore = 0.10f
-
-            for (i in unmatchedDetections.indices) {
-                val candidate = unmatchedDetections[i]
-                val score = computeMatchScore(existing, candidate)
-                if (score > bestScore) {
-                    bestScore = score
-                    bestIdx = i
-                }
-            }
-
-            if (bestIdx >= 0) {
-                val matched = unmatchedDetections.removeAt(bestIdx)
-                val dx = matched.centerX() - existing.bounds.centerX()
-                val dy = matched.centerY() - existing.bounds.centerY()
-                val dw = abs(matched.width() - existing.bounds.width())
-                val dh = abs(matched.height() - existing.bounds.height())
-                val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
-
-                // Only smooth micro-jitter (< 1.2%); snap directly on real left/right/vertical movement so 60fps overlay glides immediately
-                val alpha = when {
-                    existing.framesMissed > 0 || displacement >= 0.025f -> 1.0f
-                    displacement < 0.012f -> 0.44f
-                    else -> 0.92f
-                }
-
-                val smoothedBounds = if (alpha >= 0.99f) {
-                    RectF(matched)
-                } else {
-                    RectF(
-                        existing.bounds.left + (matched.left - existing.bounds.left) * alpha,
-                        existing.bounds.top + (matched.top - existing.bounds.top) * alpha,
-                        existing.bounds.right + (matched.right - existing.bounds.right) * alpha,
-                        existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
-                    )
-                }
-                val smoothVx = existing.velocityX * 0.30f + dx * 0.70f
-                val smoothVy = existing.velocityY * 0.30f + dy * 0.70f
-
-                updatedTracks.add(
-                    TrackedPersonRegion(
-                        trackId = existing.trackId,
-                        bounds = smoothedBounds,
-                        velocityX = smoothVx.coerceIn(-0.24f, 0.24f),
-                        velocityY = smoothVy.coerceIn(-0.20f, 0.20f),
-                        framesMissed = 0,
-                        lastSeenElapsedMs = nowElapsedMs
-                    )
-                )
-            } else {
-                val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
-                val withinFrameBudget = existing.framesMissed < maxMissedFrames
-                val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs
-                if (withinFrameBudget || withinTimeGrace) {
-                    // Gently damp velocity while holding in last detected region so blur stays locked on target
-                    val dampedVx = existing.velocityX * 0.50f
-                    val dampedVy = existing.velocityY * 0.50f
-                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
-                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
-                    val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
-                    val heldBottom = (existing.bounds.bottom + dampedVy).coerceIn(0f, 1f)
-                    val coasted = if (heldRight - heldLeft > 0.02f && heldBottom - heldTop > 0.02f) {
-                        RectF(heldLeft, heldTop, heldRight, heldBottom)
-                    } else {
-                        existing.bounds
-                    }
-                    updatedTracks.add(
-                        existing.copy(
-                            bounds = coasted,
-                            velocityX = dampedVx,
-                            velocityY = dampedVy,
-                            framesMissed = existing.framesMissed + 1
-                        )
-                    )
-                }
-            }
-        }
-
-        // Start new tracks for remaining unmatched detections immediately at full coordinates
-        for (newRect in unmatchedDetections) {
-            updatedTracks.add(
-                TrackedPersonRegion(
-                    trackId = nextTrackId++,
-                    bounds = newRect,
-                    velocityX = 0f,
-                    velocityY = 0f,
-                    framesMissed = 0,
-                    lastSeenElapsedMs = nowElapsedMs
-                )
-            )
-        }
-
-        activeTracks.clear()
-        activeTracks.addAll(updatedTracks)
-        return updatedTracks
-    }
-
-    private fun computeMatchScore(existing: TrackedPersonRegion, b: RectF): Float {
-        val a = existing.bounds
-        val predCx = (a.centerX() + existing.velocityX).coerceIn(0f, 1f)
-        val predCy = (a.centerY() + existing.velocityY).coerceIn(0f, 1f)
-
-        val interLeft = max(a.left, b.left)
-        val interTop = max(a.top, b.top)
-        val interRight = min(a.right, b.right)
-        val interBottom = min(a.bottom, b.bottom)
-        val interW = max(0f, interRight - interLeft)
-        val interH = max(0f, interBottom - interTop)
-        val interArea = interW * interH
-        val unionArea = (a.width() * a.height()) + (b.width() * b.height()) - interArea
-        val iou = if (unionArea > 0f) interArea / unionArea else 0f
-
-        val dxPred = predCx - b.centerX()
-        val dyPred = predCy - b.centerY()
-        val distPred = kotlin.math.sqrt(dxPred * dxPred + dyPred * dyPred)
-        val dxCurr = a.centerX() - b.centerX()
-        val dyCurr = a.centerY() - b.centerY()
-        val distCurr = kotlin.math.sqrt(dxCurr * dxCurr + dyCurr * dyCurr)
-        // Use the closer of held vs velocity-predicted center so both smooth forward motion and sudden L/R reversals stay locked
-        val dist = min(distPred, distCurr)
-        // Keep wider match radius so thin eye strips & fast-moving faces stay locked continuously
-        val maxDist = if (existing.framesMissed <= 3) 0.40f else 0.32f
-        if (iou <= 0f && dist > maxDist) return 0f
-
-        val proximity = (1f - (dist / (maxDist + 0.08f))).coerceIn(0f, 1f)
-        val areaA = max(1e-5f, a.width() * a.height())
-        val areaB = max(1e-5f, b.width() * b.height())
-        val sizeRatio = min(areaA, areaB) / max(areaA, areaB)
-        return if (iou > 0f) {
-            iou * 0.48f + proximity * 0.44f + sizeRatio * 0.08f
-        } else {
-            proximity * 0.44f + sizeRatio * 0.06f
-        }
-    }
+    private fun SharedTrackedRegion.toAndroid(): TrackedPersonRegion = TrackedPersonRegion(
+        trackId = trackId,
+        bounds = bounds.toRectF(),
+        velocityX = velocityX,
+        velocityY = velocityY,
+        framesMissed = framesMissed,
+        lastSeenElapsedMs = lastSeenElapsedMs
+    )
 
     companion object {
         private fun safeElapsedRealtime(): Long =

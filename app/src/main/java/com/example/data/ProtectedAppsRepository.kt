@@ -142,7 +142,7 @@ class ProtectedAppsRepository(private val context: Context) {
         for (resolveInfo in resolvedBrowsers) {
             val pkg = resolveInfo.activityInfo?.packageName ?: continue
             if (pkg == context.packageName || !seenBrowserPackages.add(pkg)) continue
-            val label = resolveInfo.loadLabel(pm)?.toString() ?: pkg
+            val label = resolveInfo.loadLabel(pm).toString().ifBlank { pkg }
             val browserId = "browser_$pkg"
             result.add(
                 ProtectedAppEntry(

@@ -16,6 +16,10 @@ import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.PowerProfile
 import com.example.domain.model.StrictPersonFilterEngine
+import com.example.domain.model.toAndroid
+import com.example.domain.model.toShared
+import com.example.shared.SharedGenderHysteresis
+import com.example.shared.SharedGenderTrackState
 import com.google.android.gms.tasks.Task
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.Face
@@ -164,7 +168,6 @@ class PersonDetectorEngine(
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
             .setMinFaceSize(0.02f)
-            .enableTracking()
             .build()
         FaceDetection.getClient(options)
     }
@@ -248,8 +251,7 @@ class PersonDetectorEngine(
         val invScaleY = bitmap.height.toFloat() / inferBitmap.height.coerceAtLeast(1).toFloat()
 
         val needSegmentation = target == BlurTarget.FULL_PERSON ||
-            target == BlurTarget.PERSONS_AND_FACES ||
-            silhouetteFallbackWhenNoFaces
+            target == BlurTarget.PERSONS_AND_FACES
 
         val faceDetector = selectFaceDetector(
             target = target,
@@ -319,22 +321,38 @@ class PersonDetectorEngine(
                     (baseRegion.bounds.right / frameW).coerceIn(0f, 1f),
                     (baseRegion.bounds.bottom / frameH).coerceIn(0f, 1f)
                 )
-                val trackingId = face.trackingId
-                val spatialSeed = findSpatialSnapshot(normRect, nowMs)
+                val trackingId = if (streamMode) face.trackingId else null
+                val spatialSeed = if (streamMode) findSpatialSnapshot(normRect, nowMs) else null
 
-                val cachedHuman = trackingId?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
-                    ?: spatialSeed?.isHuman
-                val cachedAuxBias = trackingId?.let { synchronized(faceAuxBiasCache) { faceAuxBiasCache[it] } } ?: 0f
+                val cachedHuman = if (streamMode) {
+                    trackingId?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
+                        ?: spatialSeed?.isHuman
+                } else {
+                    null
+                }
+                val cachedAuxBias = if (streamMode) {
+                    trackingId?.let { synchronized(faceAuxBiasCache) { faceAuxBiasCache[it] } } ?: 0f
+                } else {
+                    0f
+                }
 
-                val prevGenderState = trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
-                    ?: spatialSeed?.genderState?.takeIf { it.confirmedFrames >= 2 }
+                val prevGenderState = if (streamMode) {
+                    trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+                        ?: spatialSeed?.genderState?.takeIf { it.confirmedFrames >= 1 }
+                } else {
+                    null
+                }
 
-                val cropIsOccluded = occludedNormalizedRegions.any { occ ->
+                val cropIsOccluded = streamMode && occludedNormalizedRegions.any { occ ->
                     normRect.centerX() in occ.left..occ.right &&
                         normRect.centerY() in occ.top..occ.bottom
                 }
 
-                val shouldRunHeavyCropAnalysis = !cropIsOccluded &&
+                val hasVerifiedLockUnderOverlay = prevGenderState != null &&
+                    prevGenderState.confirmedFrames >= 1 &&
+                    prevGenderState.latchedGender != DetectedGender.UNKNOWN
+
+                val shouldRunHeavyCropAnalysis = !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
                     (cachedHuman == null ||
                         prevGenderState == null ||
                         prevGenderState.confirmedFrames < 3 ||
@@ -349,18 +367,32 @@ class PersonDetectorEngine(
                     val crop = extractAlignedFaceCrop(bitmap, baseRegion)
                     if (crop != null) {
                         try {
-                            if (subjectSpeciesFilter != null) {
-                                val cropAnalysis = subjectSpeciesFilter.analyzeSubjectCrop(crop)
+                            val activeSpeciesFilter = if (cachedHuman == null) subjectSpeciesFilter else null
+                            val (cropAnalysis, initialGenderPrediction) = coroutineScope {
+                                val speciesJob = if (activeSpeciesFilter != null) {
+                                    async { activeSpeciesFilter.analyzeSubjectCrop(crop) }
+                                } else {
+                                    null
+                                }
+                                val genderJob = if (genderClassifier != null && (cachedHuman == null || cachedHuman)) {
+                                    async { genderClassifier.classifyFace(crop) }
+                                } else {
+                                    null
+                                }
+                                speciesJob?.await() to genderJob?.await()
+                            }
+
+                            if (cropAnalysis != null) {
                                 isHuman = !cropAnalysis.isNonHuman
                                 auxBias = cropAnalysis.auxiliaryGenderBias
-                                if (trackingId != null) {
+                                if (streamMode && trackingId != null) {
                                     synchronized(faceHumanCache) { faceHumanCache[trackingId] = isHuman }
                                     synchronized(faceAuxBiasCache) { faceAuxBiasCache[trackingId] = auxBias }
                                 }
                             }
 
-                            if (isHuman && genderClassifier != null) {
-                                val rawPrediction = genderClassifier.classifyFace(crop)
+                            if (isHuman && initialGenderPrediction != null) {
+                                val rawPrediction = initialGenderPrediction
                                 var totalBias = auxBias
                                 val isAngledOrUnclear = abs(baseRegion.headEulerAngleY) >= 22f || rawPrediction.isAmbiguous
 
@@ -371,7 +403,7 @@ class PersonDetectorEngine(
                                             val bodyAnalysis = subjectSpeciesFilter.analyzeBodySubjectCrop(bodyCrop)
                                             if (bodyAnalysis.isNonHuman) {
                                                 isHuman = false
-                                                if (trackingId != null) {
+                                                if (streamMode && trackingId != null) {
                                                     synchronized(faceHumanCache) { faceHumanCache[trackingId] = false }
                                                 }
                                             } else if (abs(bodyAnalysis.auxiliaryGenderBias) > 0.001f) {
@@ -408,7 +440,7 @@ class PersonDetectorEngine(
                                         nowMs = nowMs,
                                         headYawDeg = baseRegion.headEulerAngleY
                                     )
-                                    if (trackingId != null) {
+                                    if (streamMode && trackingId != null) {
                                         synchronized(genderTrackStates) {
                                             genderTrackStates[trackingId] = nextGenderState
                                         }
@@ -427,12 +459,14 @@ class PersonDetectorEngine(
                     continue
                 }
 
-                recordSpatialSnapshot(
-                    normRect = normRect,
-                    isHuman = isHuman,
-                    genderState = nextGenderState,
-                    nowMs = nowMs
-                )
+                if (streamMode) {
+                    recordSpatialSnapshot(
+                        normRect = normRect,
+                        isHuman = isHuman,
+                        genderState = nextGenderState,
+                        nowMs = nowMs
+                    )
+                }
 
                 val resolvedRegionBase = if (nextGenderState != null) {
                     baseRegion.copy(
@@ -484,6 +518,12 @@ class PersonDetectorEngine(
 
             // Closed-world body/attire/spatial fallback when face moves too far, turns away, or shrinks
             if (faces.isEmpty() &&
+                personFilter == PersonFilter.WOMEN_AND_MEN &&
+                silhouetteFallbackWhenNoFaces &&
+                rawMaskBitmap == null
+            ) {
+                ensureBodyMaskComputed()
+            } else if (faces.isEmpty() &&
                 personFilter != PersonFilter.WOMEN_AND_MEN &&
                 subjectSpeciesFilter != null &&
                 (silhouetteFallbackWhenNoFaces || target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
@@ -536,7 +576,7 @@ class PersonDetectorEngine(
                                             trackingId = null,
                                             bounds = pixelBlob,
                                             gender = DetectedGender.MALE,
-                                            femaleConfidence = min(0.32f, spatialSeed?.genderState?.emaFemaleConf ?: 0.25f)
+                                            femaleConfidence = min(0.32f, spatialSeed.genderState.emaFemaleConf)
                                         )
                                     )
                                 } else {
@@ -980,111 +1020,31 @@ class PersonDetectorEngine(
             nowMs: Long = safeElapsedRealtime(),
             headYawDeg: Float = 0f
         ): TrackedGenderState {
-            if (!prediction.hasModelScore) {
-                return prevState?.copy(lastClassifiedAtMs = nowMs) ?: TrackedGenderState(
-                    emaFemaleConf = 0.5f,
-                    latchedGender = DetectedGender.UNKNOWN,
-                    hasReliableScore = false,
-                    confirmedFrames = 0,
-                    lastClassifiedAtMs = nowMs
+            val sharedPrev = prevState?.let {
+                SharedGenderTrackState(
+                    emaFemaleConf = it.emaFemaleConf,
+                    latchedGender = it.latchedGender.toShared(),
+                    hasReliableScore = it.hasReliableScore,
+                    confirmedFrames = it.confirmedFrames,
+                    lastClassifiedAtMs = it.lastClassifiedAtMs,
+                    recentVotes = it.recentVotes.map { vote -> vote.toShared() }
                 )
             }
-
-            val rawConf = prediction.femaleConfidence.coerceIn(0f, 1f)
-            val absYaw = abs(headYawDeg)
-            val isSteepProfile = absYaw >= 28f
-
-            val rawVote = when {
-                !prediction.viewsConsistent && rawConf in 0.34f..0.66f -> DetectedGender.UNKNOWN
-                rawConf >= 0.59f -> DetectedGender.FEMALE
-                rawConf <= 0.41f -> DetectedGender.MALE
-                else -> DetectedGender.UNKNOWN
-            }
-
-            if (prevState == null || !prevState.hasReliableScore) {
-                val canInstantLock = (prediction.viewsConsistent || rawConf >= 0.72f || rawConf <= 0.28f) &&
-                    !isSteepProfile
-                val latched = when {
-                    canInstantLock && rawConf >= 0.63f -> DetectedGender.FEMALE
-                    canInstantLock && rawConf <= 0.37f -> DetectedGender.MALE
-                    else -> DetectedGender.UNKNOWN
-                }
-                val confirmed = if (latched != DetectedGender.UNKNOWN) 1 else 0
-                val votes = if (rawVote != DetectedGender.UNKNOWN) listOf(rawVote) else emptyList()
-                return TrackedGenderState(
-                    emaFemaleConf = rawConf,
-                    latchedGender = latched,
-                    hasReliableScore = true,
-                    confirmedFrames = confirmed,
-                    lastClassifiedAtMs = nowMs,
-                    recentVotes = votes
-                )
-            }
-
-            val prevLatched = prevState.latchedGender
-            val isOppositeStrong = (prevLatched == DetectedGender.FEMALE && rawConf <= 0.18f && !isSteepProfile && prediction.viewsConsistent) ||
-                (prevLatched == DetectedGender.MALE && rawConf >= 0.82f && !isSteepProfile && prediction.viewsConsistent)
-
-            val alpha = when {
-                isOppositeStrong -> 0.82f
-                prevState.confirmedFrames == 0 -> 0.55f
-                isSteepProfile -> 0.14f
-                rawVote == DetectedGender.UNKNOWN -> 0.20f
-                rawVote == prevLatched -> 0.45f
-                else -> 0.24f
-            }
-
-            val nextEma = (prevState.emaFemaleConf * (1f - alpha) + rawConf * alpha).coerceIn(0f, 1f)
-            val updatedVotes = (prevState.recentVotes + rawVote).takeLast(7)
-            val femaleVotes = updatedVotes.count { it == DetectedGender.FEMALE }
-            val maleVotes = updatedVotes.count { it == DetectedGender.MALE }
-
-            val canSoftSeedOverride = prevState.confirmedFrames == 0 && (
-                (prediction.viewsConsistent && (rawConf >= 0.63f || rawConf <= 0.37f)) ||
-                    rawConf >= 0.74f ||
-                    rawConf <= 0.26f
-                )
-
-            val nextLatched = when {
-                isOppositeStrong -> if (rawConf >= 0.5f) DetectedGender.FEMALE else DetectedGender.MALE
-                prevLatched == DetectedGender.UNKNOWN -> when {
-                    canSoftSeedOverride -> if (rawConf >= 0.5f) DetectedGender.FEMALE else DetectedGender.MALE
-                    femaleVotes >= 2 && maleVotes == 0 && nextEma >= 0.59f -> DetectedGender.FEMALE
-                    maleVotes >= 2 && femaleVotes == 0 && nextEma <= 0.41f -> DetectedGender.MALE
-                    femaleVotes >= maleVotes + 2 && nextEma >= 0.61f -> DetectedGender.FEMALE
-                    maleVotes >= femaleVotes + 2 && nextEma <= 0.39f -> DetectedGender.MALE
-                    else -> DetectedGender.UNKNOWN
-                }
-                prevLatched == DetectedGender.FEMALE -> {
-                    if (maleVotes >= 3 && femaleVotes <= 1 && nextEma <= 0.35f && !isSteepProfile) {
-                        DetectedGender.MALE
-                    } else {
-                        DetectedGender.FEMALE
-                    }
-                }
-                else -> {
-                    if (femaleVotes >= 3 && maleVotes <= 1 && nextEma >= 0.65f && !isSteepProfile) {
-                        DetectedGender.FEMALE
-                    } else {
-                        DetectedGender.MALE
-                    }
-                }
-            }
-
-            val nextConfirmed = when {
-                nextLatched == DetectedGender.UNKNOWN -> 0
-                nextLatched != prevLatched -> 1
-                rawVote == nextLatched || !isSteepProfile -> (prevState.confirmedFrames + 1).coerceAtMost(30)
-                else -> prevState.confirmedFrames
-            }
-
+            val sharedNext = SharedGenderHysteresis.resolveGenderWithHysteresis(
+                prevState = sharedPrev,
+                femaleConfidence = prediction.femaleConfidence,
+                hasModelScore = prediction.hasModelScore,
+                viewsConsistent = prediction.viewsConsistent,
+                nowMs = nowMs,
+                headYawDeg = headYawDeg
+            )
             return TrackedGenderState(
-                emaFemaleConf = nextEma,
-                latchedGender = nextLatched,
-                hasReliableScore = true,
-                confirmedFrames = nextConfirmed,
-                lastClassifiedAtMs = nowMs,
-                recentVotes = updatedVotes
+                emaFemaleConf = sharedNext.emaFemaleConf,
+                latchedGender = sharedNext.latchedGender.toAndroid(),
+                hasReliableScore = sharedNext.hasReliableScore,
+                confirmedFrames = sharedNext.confirmedFrames,
+                lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
+                recentVotes = sharedNext.recentVotes.map { it.toAndroid() }
             )
         }
 

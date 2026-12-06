@@ -230,6 +230,10 @@ class NavigationAndTouchUiTest {
         composeRule.onNodeWithTag("ad_non_personalized_switch").performClick()
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("ios_ipados_support_card"))
+        composeRule.onNodeWithTag("ios_ipados_support_card").assertIsDisplayed()
+        composeRule.onNodeWithText("نطاق الدعم على iPhone و iPad").assertIsDisplayed()
+
         assertTrue(composeRule.onAllNodesWithTag("settings_download_apk_button").fetchSemanticsNodes().isEmpty())
     }
 }

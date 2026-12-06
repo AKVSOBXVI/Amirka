@@ -388,6 +388,18 @@ class ScreenShieldService : Service() {
                     }
                     val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT
 
+                    if (isFullSceneCut && hasActiveDetections) {
+                        motionTracker.reset()
+                        haloTracker.reset()
+                        genderStabilizer.clear()
+                        detector.resetTrackingState()
+                        hasActiveDetections = false
+                        activeNormalizedRegions = emptyList()
+                        mainHandler.post { overlayView?.clearOverlay() }
+                        delay(14L)
+                        continue
+                    }
+
                     if (sceneChange == SceneChangeType.STATIC && hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
                         val held = motionTracker.refreshHold(loopStart)
                         val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
@@ -557,14 +569,21 @@ class ScreenShieldService : Service() {
 
                     lastRenderedStyle = activeSettings.blurStyle
                     mainHandler.post {
-                        overlayView?.updateTargets(
-                            normalizedRects = predictedNorm,
-                            anglesDeg = angles,
-                            isHorizontalBand = isBand,
-                            blurStyle = lastRenderedStyle,
-                            blurIntensity = activeSettings.blurIntensity,
-                            styledBitmap = styledLayer
-                        )
+                        val view = overlayView
+                        if (view == null) {
+                            if (styledLayer != null && !styledLayer.isRecycled) {
+                                styledLayer.recycle()
+                            }
+                        } else {
+                            view.updateTargets(
+                                normalizedRects = predictedNorm,
+                                anglesDeg = angles,
+                                isHorizontalBand = isBand,
+                                blurStyle = lastRenderedStyle,
+                                blurIntensity = activeSettings.blurIntensity,
+                                styledBitmap = styledLayer
+                            )
+                        }
                     }
 
                     val elapsed = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
@@ -598,24 +617,28 @@ class ScreenShieldService : Service() {
             latest = next
         }
         val image = latest ?: return null
+        var raw: Bitmap? = null
         return try {
             val plane = image.planes[0]
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
+            if (pixelStride <= 0) return null
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
+            val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
             val paddedWidth = image.width + rowPadding / pixelStride
-            val raw = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
+            raw = Bitmap.createBitmap(paddedWidth, image.height, Bitmap.Config.ARGB_8888)
             buffer.rewind()
             raw.copyPixelsFromBuffer(buffer)
             if (paddedWidth == image.width) {
-                raw
+                raw.also { raw = null }
             } else {
                 Bitmap.createBitmap(raw, 0, 0, image.width, image.height).also {
                     raw.recycle()
+                    raw = null
                 }
             }
         } catch (_: Throwable) {
+            raw?.let { if (!it.isRecycled) it.recycle() }
             null
         } finally {
             runCatching { image.close() }

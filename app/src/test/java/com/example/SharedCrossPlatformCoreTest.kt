@@ -1,0 +1,203 @@
+package com.example
+
+import com.example.shared.NormPoint
+import com.example.shared.NormRect
+import com.example.shared.PlatformFeatureMatrix
+import com.example.shared.SharedBlurGeometryPlanner
+import com.example.shared.SharedFaceCandidate
+import com.example.shared.SharedGender
+import com.example.shared.SharedGenderHysteresis
+import com.example.shared.SharedMotionTracker
+import com.example.shared.SharedPersonFilter
+import com.example.shared.SharedSceneChange
+import com.example.shared.SharedSceneChangeDetector
+import com.example.shared.SharedSpeciesFilterRules
+import com.example.shared.SharedStrictFilterEngine
+import com.example.shared.SharedSubjectLabel
+import com.example.shared.SharedTemporalGenderStabilizer
+import com.example.shared.TargetDevicePlatform
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SharedCrossPlatformCoreTest {
+
+    @Test
+    fun platformCapabilityMatrixReflectsAppleSandboxBoundariesHonestly() {
+        val android = PlatformFeatureMatrix.forPlatform(TargetDevicePlatform.ANDROID)
+        val iphone = PlatformFeatureMatrix.forPlatform(TargetDevicePlatform.IPHONE)
+        val ipad = PlatformFeatureMatrix.forPlatform(TargetDevicePlatform.IPAD)
+
+        assertTrue(android.supportsSystemWideScreenOverlay)
+
+        // iOS & iPadOS support local photos, video, Share Extension, and in-app browser,
+        // but Apple strictly disallows floating overlays above other apps.
+        assertFalse(iphone.supportsSystemWideScreenOverlay)
+        assertFalse(ipad.supportsSystemWideScreenOverlay)
+        assertTrue(iphone.supportsPhotoLibraryBlur)
+        assertTrue(iphone.supportsVideoFileBlur)
+        assertTrue(iphone.supportsInAppProtectedBrowser)
+        assertTrue(iphone.supportsShareExtension)
+        assertFalse(iphone.supportsAdaptiveSplitLayout)
+
+        assertTrue(ipad.supportsPhotoLibraryBlur)
+        assertTrue(ipad.supportsVideoFileBlur)
+        assertTrue(ipad.supportsInAppProtectedBrowser)
+        assertTrue(ipad.supportsShareExtension)
+        assertTrue(ipad.supportsAdaptiveSplitLayout)
+
+        assertTrue(iphone.overlayRestrictionReasonAr.contains("درع الشاشة"))
+        assertTrue(ipad.overlayRestrictionReasonAr.contains("درع الشاشة"))
+        assertEquals(3, iphone.supportedAlternativesAr.size)
+        assertEquals(3, ipad.supportedAlternativesAr.size)
+        assertTrue(iphone.supportedAlternativesAr.any { it.contains("إضافة المشاركة") })
+        assertTrue(iphone.supportedAlternativesAr.any { it.contains("المتصفح المدمج") })
+        assertTrue(ipad.supportedAlternativesAr.any { it.contains("Split View") })
+    }
+
+    @Test
+    fun sharedStrictFilterPreventsCrossGenderLeakAndAmbiguousBlur() {
+        val woman = SharedFaceCandidate(1, NormRect(0.1f, 0.1f, 0.3f, 0.4f), gender = SharedGender.FEMALE, femaleConfidence = 0.89f)
+        val man = SharedFaceCandidate(2, NormRect(0.4f, 0.1f, 0.6f, 0.4f), gender = SharedGender.MALE, femaleConfidence = 0.12f)
+        val borderline = SharedFaceCandidate(3, NormRect(0.7f, 0.1f, 0.9f, 0.4f), gender = SharedGender.UNKNOWN, femaleConfidence = 0.51f)
+
+        val womenOnly = SharedStrictFilterEngine.filterRegions(listOf(woman, man, borderline), SharedPersonFilter.WOMEN_ONLY)
+        assertEquals(1, womenOnly.acceptedRegions.size)
+        assertEquals(1, womenOnly.acceptedRegions.first().trackingId)
+        assertEquals(2, womenOnly.rejectedBounds.size)
+
+        val menOnly = SharedStrictFilterEngine.filterRegions(listOf(woman, man, borderline), SharedPersonFilter.MEN_ONLY)
+        assertEquals(1, menOnly.acceptedRegions.size)
+        assertEquals(2, menOnly.acceptedRegions.first().trackingId)
+        assertEquals(2, menOnly.rejectedBounds.size)
+    }
+
+    @Test
+    fun sharedSpeciesFilterExcludesAnimalsAndInanimateObjectsAcrossPlatforms() {
+        assertTrue(
+            SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(
+                listOf(SharedSubjectLabel("Dog", 0.88f), SharedSubjectLabel("Pet", 0.80f))
+            )
+        )
+        assertTrue(
+            SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(
+                listOf(SharedSubjectLabel("Sofa", 0.78f), SharedSubjectLabel("Room", 0.84f))
+            )
+        )
+        assertTrue(
+            SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(
+                labels = listOf(SharedSubjectLabel("Wall", 0.60f)),
+                isSegmentationBlobWithoutFace = true
+            )
+        )
+        assertFalse(
+            SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(
+                listOf(SharedSubjectLabel("Person", 0.92f), SharedSubjectLabel("Face", 0.87f))
+            )
+        )
+
+        val hijabBias = SharedSpeciesFilterRules.computeBodyAuxiliaryGenderBias(
+            listOf(SharedSubjectLabel("Person", 0.92f), SharedSubjectLabel("Hijab", 0.84f), SharedSubjectLabel("Dress", 0.76f))
+        )
+        assertTrue(hijabBias >= 0.14f)
+    }
+
+    @Test
+    fun sharedHysteresisAndStabilizerPreventFlickerOnSteepProfileTurns() {
+        val s1 = SharedGenderHysteresis.resolveGenderWithHysteresis(
+            prevState = null,
+            femaleConfidence = 0.91f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            nowMs = 100L,
+            headYawDeg = 4f
+        )
+        assertEquals(SharedGender.FEMALE, s1.latchedGender)
+
+        val s2 = SharedGenderHysteresis.resolveGenderWithHysteresis(
+            prevState = s1,
+            femaleConfidence = 0.37f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            nowMs = 140L,
+            headYawDeg = 35f
+        )
+        assertEquals(SharedGender.FEMALE, s2.latchedGender)
+
+        val exactFemale = SharedGenderHysteresis.resolveGenderWithHysteresis(
+            prevState = null,
+            femaleConfidence = 0.62f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            nowMs = 100L
+        )
+        assertEquals(SharedGender.FEMALE, exactFemale.latchedGender)
+
+        val exactMale = SharedGenderHysteresis.resolveGenderWithHysteresis(
+            prevState = null,
+            femaleConfidence = 0.38f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            nowMs = 100L
+        )
+        assertEquals(SharedGender.MALE, exactMale.latchedGender)
+
+        val stabilizer = SharedTemporalGenderStabilizer(historySize = 5)
+        stabilizer.stabilize(SharedFaceCandidate(9, NormRect(0.2f, 0.2f, 0.4f, 0.5f), gender = SharedGender.MALE, femaleConfidence = 0.12f), 0)
+        stabilizer.stabilize(SharedFaceCandidate(9, NormRect(0.2f, 0.2f, 0.4f, 0.5f), gender = SharedGender.MALE, femaleConfidence = 0.15f), 0)
+        val noisyThird = stabilizer.stabilize(SharedFaceCandidate(9, NormRect(0.2f, 0.2f, 0.4f, 0.5f), gender = SharedGender.UNKNOWN, femaleConfidence = 0.49f), 0)
+        assertEquals(SharedGender.MALE, noisyThird.gender)
+    }
+
+    @Test
+    fun sharedMotionTrackerHandlesDistanceShrinkSuddenShiftAndRejectionEviction() {
+        val tracker = SharedMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1100L)
+        val initial = tracker.update(listOf(NormRect(0.20f, 0.20f, 0.50f, 0.70f)), nowElapsedMs = 1000L)
+        assertEquals(1, initial.size)
+        val trackId = initial.first().trackId
+
+        // Distance shrink + rapid right shift stays locked without dropping
+        val shrunkShifted = tracker.update(listOf(NormRect(0.45f, 0.28f, 0.60f, 0.52f)), nowElapsedMs = 1080L)
+        assertEquals(1, shrunkShifted.size)
+        assertEquals(trackId, shrunkShifted.first().trackId)
+
+        // Rejected gender region is immediately evicted while protected track remains
+        val protectedRect = NormRect(0.10f, 0.20f, 0.24f, 0.48f)
+        val rejectedRect = NormRect(0.45f, 0.28f, 0.60f, 0.52f)
+        tracker.update(listOf(protectedRect, rejectedRect), nowElapsedMs = 1160L)
+        tracker.evictTracksOverlapping(
+            rejectedNormalizedBounds = listOf(rejectedRect),
+            protectedNormalizedBounds = listOf(protectedRect)
+        )
+        assertEquals(1, tracker.currentTracks().size)
+        assertTrue(tracker.currentTracks().first().bounds.centerX < 0.30f)
+    }
+
+    @Test
+    fun sharedSceneDetectorAndRoundedBlurPlannerMatchSpecs() {
+        val scene = SharedSceneChangeDetector(staticThreshold = 2.0f, sceneCutThreshold = 25.0f)
+        val dark = IntArray(64) { 20 }
+        val bright = IntArray(64) { 235 }
+        assertEquals(SharedSceneChange.SCENE_CUT, scene.analyzeLuma8x8(dark))
+        assertEquals(SharedSceneChange.STATIC, scene.analyzeLuma8x8(dark))
+        assertEquals(SharedSceneChange.SCENE_CUT, scene.analyzeLuma8x8(bright))
+
+        val spec = SharedBlurGeometryPlanner.computeRoundedMaskSpec(NormRect(40f, 40f, 160f, 200f))
+        assertTrue(spec.cornerRadius > 0f && spec.featherWidth > 0f && spec.featherWidth < spec.cornerRadius)
+
+        val (eyeBand, angle) = SharedBlurGeometryPlanner.computeNormalizedEyeBand(
+            face = SharedFaceCandidate(
+                trackingId = 1,
+                bounds = NormRect(100f, 100f, 200f, 220f),
+                leftEye = NormPoint(130f, 145f),
+                rightEye = NormPoint(170f, 150f),
+                eyeHeight = 10f
+            ),
+            frameWidth = 400f,
+            frameHeight = 400f
+        )
+        assertTrue(eyeBand.width > eyeBand.height)
+        assertTrue(angle > 0f)
+    }
+}

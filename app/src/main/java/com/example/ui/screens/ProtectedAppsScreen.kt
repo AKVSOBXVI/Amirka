@@ -300,7 +300,7 @@ fun ProtectedAppsScreen(
             InfoBannerCard(
                 title = "شفافية التوافق على Android و iPhone / iPad",
                 body = "• على Android: تُعرض التطبيقات المثبتة فعلياً باستخدام <queries> المتوافق مع Google Play، وتعمل الحماية فوقها فقط عند تشغيل «درع الشاشة» وتُستثنى شاشات FLAG_SECURE السرية أو DRM.\n" +
-                    "• على iPhone و iPad: يمنع نظام iOS التمويه المباشر فوق تطبيقات مثل TikTok وInstagram وSnapchat، لذا يقتصر الدعم هناك على المتصفح المحمي ومعالجة الصور والفيديوهات المختارة.",
+                    "• على iPhone و iPad: «درع الشاشة» فوق التطبيقات الأخرى (مثل TikTok وInstagram وSnapchat) غير متاح بقيد من نظام iOS، بينما البدائل المدعومة هناك هي معالجة الصور والفيديوهات المختارة محلياً، وإضافة المشاركة، والمتصفح المدمج.",
                 icon = Icons.Rounded.PhoneIphone,
                 isWarning = true
             )

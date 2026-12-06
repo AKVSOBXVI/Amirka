@@ -1112,5 +1112,55 @@ class PersonTrackingAndBlurTest {
         assertEquals("Shrinking + sudden shift must stay locked to same trackId", id, f2.first().trackId)
         assertEquals(distantShiftedSubject.left, f2.first().bounds.left, 0.002f)
     }
+
+    @Test
+    fun exactStrictBoundaries062And038RespondOnFirstFrameWithoutDelayOrLeak() {
+        val exactWoman = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.62f, hasModelScore = true, viewsConsistent = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.FEMALE, exactWoman.latchedGender)
+        assertEquals(1, exactWoman.confirmedFrames)
+
+        val exactMan = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.38f, hasModelScore = true, viewsConsistent = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.MALE, exactMan.latchedGender)
+        assertEquals(1, exactMan.confirmedFrames)
+
+        val justBelowWoman = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = GenderPrediction(DetectedGender.UNKNOWN, femaleConfidence = 0.61f, hasModelScore = true, viewsConsistent = true),
+            nowMs = 100L
+        )
+        assertEquals(DetectedGender.UNKNOWN, justBelowWoman.latchedGender)
+    }
+
+    @Test
+    fun blurRendererIgnoresRecycledMaskBitmapSafelyWithoutCrashing() {
+        val source = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+        val recycledMask = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+        recycledMask.recycle()
+
+        val detection = DetectionMaskResult(
+            maskBitmap = recycledMask,
+            faceBounds = emptyList(),
+            personCoveragePercent = 25,
+            detectedFacesCount = 0,
+            processingTimeMs = 3L
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_PERSON,
+            intensity = 0.85f
+        )
+        assertEquals(null, overlay)
+    }
 }
 

@@ -4,6 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.PointF
 import android.graphics.RectF
 import androidx.annotation.Keep
+import com.example.shared.NormPoint
+import com.example.shared.NormRect
+import com.example.shared.SharedFaceCandidate
+import com.example.shared.SharedGender
+import com.example.shared.SharedPersonFilter
+import com.example.shared.SharedStrictFilterEngine
+import com.example.shared.SharedTemporalGenderStabilizer
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
@@ -60,9 +67,30 @@ data class FilteredFaceSelection(
         get() = acceptedRegions.map { it.bounds }
 }
 
+internal fun DetectedGender.toShared(): SharedGender = when (this) {
+    DetectedGender.FEMALE -> SharedGender.FEMALE
+    DetectedGender.MALE -> SharedGender.MALE
+    DetectedGender.UNKNOWN -> SharedGender.UNKNOWN
+}
+
+internal fun SharedGender.toAndroid(): DetectedGender = when (this) {
+    SharedGender.FEMALE -> DetectedGender.FEMALE
+    SharedGender.MALE -> DetectedGender.MALE
+    SharedGender.UNKNOWN -> DetectedGender.UNKNOWN
+}
+
+internal fun PersonFilter.toShared(): SharedPersonFilter = when (this) {
+    PersonFilter.WOMEN_ONLY -> SharedPersonFilter.WOMEN_ONLY
+    PersonFilter.MEN_ONLY -> SharedPersonFilter.MEN_ONLY
+    PersonFilter.WOMEN_AND_MEN -> SharedPersonFilter.WOMEN_AND_MEN
+}
+
+internal fun RectF.toNormRect(): NormRect = NormRect(left, top, right, bottom)
+internal fun NormRect.toRectF(): RectF = RectF(left, top, right, bottom)
+
 /**
  * محرك فلترة صارم يمنع الخلط بين الرجل والمرأة والجمادات والحيوانات،
- * ويعتمد على عتبات ثقة واضحة لتقليل الأخطاء العشوائية.
+ * ويعتمد على عتبات ثقة واضحة مشتركة مع iOS و iPadOS لتقليل الأخطاء العشوائية.
  */
 object StrictPersonFilterEngine {
 
@@ -71,20 +99,14 @@ object StrictPersonFilterEngine {
      */
     fun resolveStrictGender(
         region: DetectedFaceRegion,
-        minFemaleConfidence: Float = 0.62f,
-        maxFemaleConfidenceForMale: Float = 0.38f
-    ): DetectedGender {
-        val conf = region.femaleConfidence.coerceIn(0f, 1f)
-        return when (region.gender) {
-            DetectedGender.FEMALE -> if (conf >= minFemaleConfidence) DetectedGender.FEMALE else DetectedGender.UNKNOWN
-            DetectedGender.MALE -> if (conf <= maxFemaleConfidenceForMale) DetectedGender.MALE else DetectedGender.UNKNOWN
-            DetectedGender.UNKNOWN -> when {
-                conf >= minFemaleConfidence -> DetectedGender.FEMALE
-                conf <= maxFemaleConfidenceForMale -> DetectedGender.MALE
-                else -> DetectedGender.UNKNOWN
-            }
-        }
-    }
+        minFemaleConfidence: Float = SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE
+    ): DetectedGender = SharedStrictFilterEngine.resolveStrictGender(
+        gender = region.gender.toShared(),
+        femaleConfidence = region.femaleConfidence,
+        minFemaleConfidence = minFemaleConfidence,
+        maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+    ).toAndroid()
 
     /**
      * يفلتر الوجوه المكتشفة بحيث يُمَوَّه فقط ما يطابق PersonFilter المحدد بدقة.
@@ -92,8 +114,8 @@ object StrictPersonFilterEngine {
     fun filterRegions(
         regions: List<DetectedFaceRegion>,
         personFilter: PersonFilter,
-        minFemaleConfidence: Float = 0.62f,
-        maxFemaleConfidenceForMale: Float = 0.38f
+        minFemaleConfidence: Float = SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE
     ): FilteredFaceSelection {
         val accepted = ArrayList<DetectedFaceRegion>(regions.size)
         val rejected = ArrayList<RectF>()
@@ -127,38 +149,31 @@ object StrictPersonFilterEngine {
 }
 
 /**
- * مثبت زمني لتقليل تذبذب التصنيف عبر الإطارات المتتالية في الفيديو والشاشة المباشرة.
+ * مثبت زمني لتقليل تذبذب التصنيف عبر الإطارات المتتالية في الفيديو والشاشة المباشرة (مرتبط بالنواة المشتركة).
  */
 class TemporalGenderStabilizer(
-    private val historySize: Int = 5
+    historySize: Int = 5
 ) {
-    private val historyByKey = HashMap<String, ArrayDeque<DetectedGender>>()
+    private val shared = SharedTemporalGenderStabilizer(historySize)
 
     fun stabilize(region: DetectedFaceRegion, indexFallback: Int): DetectedFaceRegion {
-        val key = region.trackingId?.let { "id_$it" }
-            ?: "pos_${(region.bounds.centerX() / 60f).toInt()}_${(region.bounds.centerY() / 60f).toInt()}_$indexFallback"
-
-        val queue = historyByKey.getOrPut(key) { ArrayDeque(historySize) }
-        if (queue.size >= historySize) {
-            queue.removeFirst()
-        }
-        queue.addLast(region.gender)
-
-        val femaleCount = queue.count { it == DetectedGender.FEMALE }
-        val maleCount = queue.count { it == DetectedGender.MALE }
-
-        val stabilizedGender = when {
-            femaleCount > maleCount && femaleCount >= 2 -> DetectedGender.FEMALE
-            maleCount > femaleCount && maleCount >= 2 -> DetectedGender.MALE
-            region.gender != DetectedGender.UNKNOWN -> region.gender
-            else -> DetectedGender.UNKNOWN
-        }
-
-        return region.copy(gender = stabilizedGender)
+        val candidate = SharedFaceCandidate(
+            trackingId = region.trackingId,
+            bounds = region.bounds.toNormRect(),
+            leftEye = region.leftEyeCenter?.let { NormPoint(it.x, it.y) },
+            rightEye = region.rightEyeCenter?.let { NormPoint(it.x, it.y) },
+            eyeHeight = region.eyeHeight,
+            headEulerAngleZ = region.headEulerAngleZ,
+            headEulerAngleY = region.headEulerAngleY,
+            gender = region.gender.toShared(),
+            femaleConfidence = region.femaleConfidence
+        )
+        val stabilized = shared.stabilize(candidate, indexFallback)
+        return region.copy(gender = stabilized.gender.toAndroid())
     }
 
     fun clear() {
-        historyByKey.clear()
+        shared.clear()
     }
 }
 

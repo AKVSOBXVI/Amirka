@@ -40,6 +40,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +57,8 @@ import com.example.domain.model.BlurTarget
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.PowerProfile
 import com.example.domain.model.ThemePreference
+import com.example.shared.PlatformFeatureMatrix
+import com.example.shared.TargetDevicePlatform
 import com.example.ui.components.BlurControlsCard
 import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.InfoBannerCard
@@ -306,7 +309,14 @@ fun SettingsPlatformsScreen(
                 }
             }
 
-            EmeraldCardSurface(modifier = Modifier.fillMaxWidth()) {
+            val iphoneCaps = remember { PlatformFeatureMatrix.forPlatform(TargetDevicePlatform.IPHONE) }
+            val ipadCaps = remember { PlatformFeatureMatrix.forPlatform(TargetDevicePlatform.IPAD) }
+
+            EmeraldCardSurface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ios_ipados_support_card")
+            ) {
                 Column(
                     modifier = Modifier.padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -327,11 +337,12 @@ fun SettingsPlatformsScreen(
                         )
                     }
                     Text(
-                        text = "• لا يسمح نظام iOS أو iPadOS لأي تطبيق برسم طبقة تمويه فوق تطبيقات أخرى بسبب قيود العزل الأمني.\n" +
-                            "• البدائل المدعومة رسمياً على iPhone وiPad عند البناء المشترك بـ Flutter + خدمات Swift الأصلية هي:\n" +
-                            "  1) معالجة الصور والفيديوهات المختارة محلياً (PHPicker + Apple Vision).\n" +
-                            "  2) إضافة المشاركة لتمويه الصور من Safari أو تطبيق الصور.\n" +
-                            "  3) متصفح محمي مدمج داخل التطبيق (WKWebView).",
+                        text = "• ${iphoneCaps.overlayRestrictionReasonAr}\n" +
+                            "• البدائل المدعومة فعلياً على iPhone وiPad هي:\n" +
+                            "  1) ${iphoneCaps.supportedAlternativesAr.getOrElse(0) { "معالجة الصور والفيديوهات المختارة محلياً (PHPicker + Apple Vision)" }}.\n" +
+                            "  2) ${iphoneCaps.supportedAlternativesAr.getOrElse(1) { "إضافة المشاركة (Share Extension) للوسائط والروابط" }}.\n" +
+                            "  3) ${ipadCaps.supportedAlternativesAr.getOrElse(2) { "المتصفح المدمج المحمي (WKWebView) مع دعم Split View و Stage Manager على iPad" }}.\n" +
+                            "• تستخدم النواة المشتركة (com.example.shared و GhaddAlBasarCore) نفس قواعد الدقة الصارمة في التمييز بين المرأة والرجل، ومنع تغطية الفئة غير المختارة، واستبعاد الحيوانات والجمادات، والتتبع المستمر بلا تقطيع.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -340,7 +351,7 @@ fun SettingsPlatformsScreen(
 
             InfoBannerCard(
                 title = "معلومة تقنية حول هذه النسخة",
-                body = "هذه النسخة مبنية أصلياً بلغة Kotlin و Jetpack Compose لنظام Android (الهواتف والأجهزة اللوحية) مع نماذج ML Kit و LiteRT المدمجة محلياً. لتطوير نسخة iPhone و iPad إلى جانب Android بقاعدة كود موحدة، يمكن تغليف نفس المحرك الأصلي عبر Flutter MethodChannel.",
+                body = "هذه النسخة مبنية أصلياً بلغة Kotlin و Jetpack Compose لنظام Android (الهواتف والأجهزة اللوحية) مع نماذج ML Kit و LiteRT المدمجة محلياً. كما جرى فصل منطق الفلترة والتتبع في حزمة مشتركة (com.example.shared) مع وحدات Swift مرجعية (GhaddAlBasarCore) لتسهيل تشغيل البدائل المدعومة على iPhone وiPad عبر KMP/SwiftUI أو Flutter.",
                 icon = Icons.Rounded.Devices
             )
 

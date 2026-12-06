@@ -1,0 +1,423 @@
+package com.example.shared
+
+import kotlin.math.abs
+import kotlin.math.max
+
+/**
+ * Pure Kotlin single-source-of-truth for strict gender classification, multi-frame hysteresis,
+ * temporal majority stabilization, and animal/inanimate subject exclusion.
+ * Shared identically by Android and iOS/iPadOS targets.
+ */
+object SharedStrictFilterEngine {
+    const val DEFAULT_MIN_FEMALE_CONFIDENCE = 0.62f
+    const val DEFAULT_MAX_FEMALE_FOR_MALE = 0.38f
+
+    fun resolveStrictGender(
+        gender: SharedGender,
+        femaleConfidence: Float,
+        minFemaleConfidence: Float = DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = DEFAULT_MAX_FEMALE_FOR_MALE
+    ): SharedGender {
+        val conf = femaleConfidence.coerceIn(0f, 1f)
+        return when (gender) {
+            SharedGender.FEMALE -> if (conf >= minFemaleConfidence) SharedGender.FEMALE else SharedGender.UNKNOWN
+            SharedGender.MALE -> if (conf <= maxFemaleConfidenceForMale) SharedGender.MALE else SharedGender.UNKNOWN
+            SharedGender.UNKNOWN -> when {
+                conf >= minFemaleConfidence -> SharedGender.FEMALE
+                conf <= maxFemaleConfidenceForMale -> SharedGender.MALE
+                else -> SharedGender.UNKNOWN
+            }
+        }
+    }
+
+    fun matchesFilter(
+        gender: SharedGender,
+        femaleConfidence: Float,
+        hasModelScore: Boolean,
+        personFilter: SharedPersonFilter,
+        minFemaleConfidence: Float = DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = DEFAULT_MAX_FEMALE_FOR_MALE
+    ): Boolean {
+        if (!hasModelScore || gender == SharedGender.UNKNOWN) return false
+        val resolved = resolveStrictGender(
+            gender = gender,
+            femaleConfidence = femaleConfidence,
+            minFemaleConfidence = minFemaleConfidence,
+            maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+        )
+        return when (personFilter) {
+            SharedPersonFilter.WOMEN_ONLY -> resolved == SharedGender.FEMALE
+            SharedPersonFilter.MEN_ONLY -> resolved == SharedGender.MALE
+            SharedPersonFilter.WOMEN_AND_MEN ->
+                resolved == SharedGender.FEMALE || resolved == SharedGender.MALE
+        }
+    }
+
+    fun filterRegions(
+        regions: List<SharedFaceCandidate>,
+        personFilter: SharedPersonFilter,
+        minFemaleConfidence: Float = DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = DEFAULT_MAX_FEMALE_FOR_MALE
+    ): SharedFilteredSelection {
+        val accepted = ArrayList<SharedFaceCandidate>(regions.size)
+        val rejected = ArrayList<NormRect>()
+
+        for (region in regions) {
+            val resolvedGender = resolveStrictGender(
+                gender = region.gender,
+                femaleConfidence = region.femaleConfidence,
+                minFemaleConfidence = minFemaleConfidence,
+                maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+            )
+            val matches = when (personFilter) {
+                SharedPersonFilter.WOMEN_ONLY -> resolvedGender == SharedGender.FEMALE
+                SharedPersonFilter.MEN_ONLY -> resolvedGender == SharedGender.MALE
+                SharedPersonFilter.WOMEN_AND_MEN ->
+                    resolvedGender == SharedGender.FEMALE || resolvedGender == SharedGender.MALE
+            }
+            if (matches) {
+                accepted.add(region.copy(gender = resolvedGender))
+            } else {
+                rejected.add(region.bounds)
+            }
+        }
+
+        return SharedFilteredSelection(acceptedRegions = accepted, rejectedBounds = rejected)
+    }
+}
+
+class SharedTemporalGenderStabilizer(
+    private val historySize: Int = 5
+) {
+    private val historyByKey = HashMap<String, ArrayDeque<SharedGender>>()
+
+    fun stabilize(region: SharedFaceCandidate, indexFallback: Int): SharedFaceCandidate {
+        val key = region.trackingId?.let { "id_$it" }
+            ?: "pos_${(region.bounds.centerX / 60f).toInt()}_${(region.bounds.centerY / 60f).toInt()}_$indexFallback"
+
+        val queue = historyByKey.getOrPut(key) { ArrayDeque(historySize) }
+        if (queue.size >= historySize) {
+            queue.removeFirst()
+        }
+        queue.addLast(region.gender)
+
+        val femaleCount = queue.count { it == SharedGender.FEMALE }
+        val maleCount = queue.count { it == SharedGender.MALE }
+
+        val stabilizedGender = when {
+            femaleCount > maleCount && femaleCount >= 2 -> SharedGender.FEMALE
+            maleCount > femaleCount && maleCount >= 2 -> SharedGender.MALE
+            region.gender != SharedGender.UNKNOWN -> region.gender
+            else -> SharedGender.UNKNOWN
+        }
+
+        return region.copy(gender = stabilizedGender)
+    }
+
+    fun clear() {
+        historyByKey.clear()
+    }
+}
+
+data class SharedGenderTrackState(
+    val emaFemaleConf: Float,
+    val latchedGender: SharedGender,
+    val hasReliableScore: Boolean,
+    val confirmedFrames: Int = 0,
+    val lastClassifiedAtMs: Long = 0L,
+    val recentVotes: List<SharedGender> = emptyList()
+)
+
+object SharedGenderHysteresis {
+
+    fun resolveGenderWithHysteresis(
+        prevState: SharedGenderTrackState?,
+        femaleConfidence: Float,
+        hasModelScore: Boolean,
+        viewsConsistent: Boolean = true,
+        nowMs: Long = 0L,
+        headYawDeg: Float = 0f
+    ): SharedGenderTrackState {
+        if (!hasModelScore) {
+            return prevState?.copy(lastClassifiedAtMs = nowMs) ?: SharedGenderTrackState(
+                emaFemaleConf = 0.5f,
+                latchedGender = SharedGender.UNKNOWN,
+                hasReliableScore = false,
+                confirmedFrames = 0,
+                lastClassifiedAtMs = nowMs
+            )
+        }
+
+        val rawConf = femaleConfidence.coerceIn(0f, 1f)
+        val absYaw = abs(headYawDeg)
+        val isSteepProfile = absYaw >= 28f
+
+        val rawVote = when {
+            !viewsConsistent && rawConf in 0.34f..0.66f -> SharedGender.UNKNOWN
+            rawConf >= 0.59f -> SharedGender.FEMALE
+            rawConf <= 0.41f -> SharedGender.MALE
+            else -> SharedGender.UNKNOWN
+        }
+
+        if (prevState == null || !prevState.hasReliableScore) {
+            val canInstantLock = (viewsConsistent || rawConf >= 0.72f || rawConf <= 0.28f) &&
+                !isSteepProfile
+            val latched = when {
+                canInstantLock && rawConf >= 0.62f -> SharedGender.FEMALE
+                canInstantLock && rawConf <= 0.38f -> SharedGender.MALE
+                else -> SharedGender.UNKNOWN
+            }
+            val confirmed = if (latched != SharedGender.UNKNOWN) 1 else 0
+            val votes = if (rawVote != SharedGender.UNKNOWN) listOf(rawVote) else emptyList()
+            return SharedGenderTrackState(
+                emaFemaleConf = rawConf,
+                latchedGender = latched,
+                hasReliableScore = true,
+                confirmedFrames = confirmed,
+                lastClassifiedAtMs = nowMs,
+                recentVotes = votes
+            )
+        }
+
+        val prevLatched = prevState.latchedGender
+        val isOppositeStrong = (prevLatched == SharedGender.FEMALE && rawConf <= 0.18f && !isSteepProfile && viewsConsistent) ||
+            (prevLatched == SharedGender.MALE && rawConf >= 0.82f && !isSteepProfile && viewsConsistent)
+
+        val alpha = when {
+            isOppositeStrong -> 0.82f
+            prevState.confirmedFrames == 0 -> 0.55f
+            isSteepProfile -> 0.14f
+            rawVote == SharedGender.UNKNOWN -> 0.20f
+            rawVote == prevLatched -> 0.45f
+            else -> 0.24f
+        }
+
+        val nextEma = (prevState.emaFemaleConf * (1f - alpha) + rawConf * alpha).coerceIn(0f, 1f)
+        val updatedVotes = (prevState.recentVotes + rawVote).takeLast(7)
+        val femaleVotes = updatedVotes.count { it == SharedGender.FEMALE }
+        val maleVotes = updatedVotes.count { it == SharedGender.MALE }
+
+        val canSoftSeedOverride = prevState.confirmedFrames == 0 && (
+            (viewsConsistent && (rawConf >= 0.62f || rawConf <= 0.38f)) ||
+                rawConf >= 0.74f ||
+                rawConf <= 0.26f
+            )
+
+        val nextLatched = when {
+            isOppositeStrong -> if (rawConf >= 0.5f) SharedGender.FEMALE else SharedGender.MALE
+            prevLatched == SharedGender.UNKNOWN -> when {
+                canSoftSeedOverride -> if (rawConf >= 0.5f) SharedGender.FEMALE else SharedGender.MALE
+                femaleVotes >= 2 && maleVotes == 0 && nextEma >= 0.59f -> SharedGender.FEMALE
+                maleVotes >= 2 && femaleVotes == 0 && nextEma <= 0.41f -> SharedGender.MALE
+                femaleVotes >= maleVotes + 2 && nextEma >= 0.61f -> SharedGender.FEMALE
+                maleVotes >= femaleVotes + 2 && nextEma <= 0.39f -> SharedGender.MALE
+                else -> SharedGender.UNKNOWN
+            }
+            prevLatched == SharedGender.FEMALE -> {
+                if (maleVotes >= 3 && femaleVotes <= 1 && nextEma <= 0.35f && !isSteepProfile) {
+                    SharedGender.MALE
+                } else {
+                    SharedGender.FEMALE
+                }
+            }
+            else -> {
+                if (femaleVotes >= 3 && maleVotes <= 1 && nextEma >= 0.65f && !isSteepProfile) {
+                    SharedGender.FEMALE
+                } else {
+                    SharedGender.MALE
+                }
+            }
+        }
+
+        val nextConfirmed = when {
+            nextLatched == SharedGender.UNKNOWN -> 0
+            nextLatched != prevLatched -> 1
+            rawVote == nextLatched || !isSteepProfile -> (prevState.confirmedFrames + 1).coerceAtMost(30)
+            else -> prevState.confirmedFrames
+        }
+
+        return SharedGenderTrackState(
+            emaFemaleConf = nextEma,
+            latchedGender = nextLatched,
+            hasReliableScore = true,
+            confirmedFrames = nextConfirmed,
+            lastClassifiedAtMs = nowMs,
+            recentVotes = updatedVotes
+        )
+    }
+}
+
+object SharedSpeciesFilterRules {
+    private val TOKEN_SPLIT_REGEX = Regex("[^a-z0-9]+")
+
+    private val SPECIFIC_ANIMAL_TOKENS = setOf(
+        "animal", "animals", "pet", "pets", "dog", "dogs", "cat", "cats",
+        "puppy", "puppies", "kitten", "kittens", "bird", "birds", "horse", "horses",
+        "pony", "cow", "cows", "cattle", "sheep", "goat", "deer", "bear", "lion",
+        "tiger", "wolf", "fox", "rabbit", "bunny", "hamster", "squirrel", "monkey",
+        "primate", "ape", "carnivore", "carnivores", "feline", "canine", "canidae",
+        "felidae", "reptile", "turtle", "tortoise", "snake", "lizard", "fish",
+        "insect", "butterfly", "bee", "duck", "owl", "eagle", "hawk", "chicken",
+        "rooster", "livestock", "paw", "snout", "whiskers", "feather", "feathers",
+        "beak", "hoof", "hound", "terrier", "retriever", "poodle", "bulldog",
+        "plush", "stuffed", "teddy", "wildlife", "fauna"
+    )
+
+    private val INANIMATE_OBJECT_TOKENS = setOf(
+        "room", "house", "home", "building", "wall", "floor", "flooring", "ceiling",
+        "roof", "door", "window", "curtain", "drape", "blind", "furniture", "chair",
+        "couch", "sofa", "table", "desk", "bed", "pillow", "cushion", "mattress",
+        "cabinet", "closet", "wardrobe", "drawer", "shelf", "bookshelf", "lamp",
+        "lampshade", "chandelier", "light", "lighting", "carpet", "rug", "wood",
+        "brick", "concrete", "stone", "tile", "glass", "mirror", "television",
+        "tv", "monitor", "screen", "laptop", "computer", "keyboard", "appliance",
+        "refrigerator", "oven", "stove", "sink", "toilet", "bathtub", "kitchen",
+        "bathroom", "bedroom", "living", "office", "hallway", "corridor", "stairs",
+        "staircase", "architecture", "interior", "exterior", "property", "estate",
+        "plant", "tree", "flower", "flowerpot", "houseplant", "grass", "sky",
+        "cloud", "water", "car", "vehicle", "truck", "bus", "bicycle", "motorcycle",
+        "bottle", "cup", "mug", "plate", "bowl", "food", "fruit", "vegetable",
+        "book", "paper", "box", "bag", "statue", "sculpture", "painting", "art",
+        "picture", "frame", "clock", "vase", "toy", "electronics", "gadget"
+    )
+
+    private val BROAD_NON_HUMAN_TOKENS = setOf(
+        "mammal", "mammals", "vertebrate", "vertebrates", "organism", "creature"
+    )
+
+    private val HUMAN_EVIDENCE_TOKENS = setOf(
+        "person", "human", "face", "head", "hair", "beard", "mustache", "smile",
+        "selfie", "man", "woman", "girl", "boy", "child", "people", "portrait",
+        "clothing", "clothes", "shirt", "dress", "jacket", "outerwear", "coat",
+        "hijab", "headscarf", "scarf", "glasses", "sunglasses", "eyewear",
+        "eyebrow", "forehead", "cheek", "chin", "neck", "shoulder", "hand",
+        "arm", "skin", "crowd", "fashion", "eye", "nose", "mouth", "ear",
+        "suit", "necktie", "tie", "tuxedo", "skirt", "gown", "blouse", "abaya"
+    )
+
+    private val STRONG_MALE_CUE_TOKENS = setOf(
+        "beard", "mustache", "goatee", "whiskers"
+    )
+
+    private val BODY_MALE_CUE_TOKENS = setOf(
+        "beard", "mustache", "goatee", "whiskers", "suit", "necktie", "tie", "tuxedo"
+    )
+
+    private val MODERATE_MALE_CUE_TOKENS = setOf(
+        "man", "men", "boy", "gentleman"
+    )
+
+    private val STRONG_FEMALE_CUE_TOKENS = setOf(
+        "hijab", "headscarf", "veil", "lipstick"
+    )
+
+    private val BODY_FEMALE_CUE_TOKENS = setOf(
+        "hijab", "headscarf", "veil", "lipstick", "dress", "gown", "skirt", "miniskirt", "blouse", "abaya", "handbag", "earrings"
+    )
+
+    private val MODERATE_FEMALE_CUE_TOKENS = setOf(
+        "woman", "women", "girl", "lady"
+    )
+
+    fun computeAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {
+        if (labels.isEmpty()) return 0f
+        var maleBias = 0f
+        var femaleBias = 0f
+
+        for (label in labels) {
+            val conf = label.confidence.coerceIn(0f, 1f)
+            if (conf < 0.52f) continue
+            val normalized = label.text.lowercase()
+            val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
+
+            if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
+                maleBias = max(maleBias, 0.24f * conf)
+            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.62f) {
+                maleBias = max(maleBias, 0.14f * conf)
+            }
+
+            if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS }) {
+                femaleBias = max(femaleBias, 0.16f * conf)
+            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.62f) {
+                femaleBias = max(femaleBias, 0.14f * conf)
+            }
+        }
+        return (femaleBias - maleBias).coerceIn(-0.24f, 0.20f)
+    }
+
+    fun computeBodyAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {
+        if (labels.isEmpty()) return 0f
+        var maleBias = 0f
+        var femaleBias = 0f
+
+        for (label in labels) {
+            val conf = label.confidence.coerceIn(0f, 1f)
+            if (conf < 0.54f) continue
+            val normalized = label.text.lowercase()
+            val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
+
+            if (normalized.contains("facial hair") || tokens.any { it in BODY_MALE_CUE_TOKENS }) {
+                maleBias = max(maleBias, 0.22f * conf)
+            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.60f) {
+                maleBias = max(maleBias, 0.18f * conf)
+            }
+
+            if (tokens.any { it in BODY_FEMALE_CUE_TOKENS }) {
+                femaleBias = max(femaleBias, 0.20f * conf)
+            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.60f) {
+                femaleBias = max(femaleBias, 0.18f * conf)
+            }
+        }
+        return (femaleBias - maleBias).coerceIn(-0.24f, 0.22f)
+    }
+
+    fun isNonHumanOrInanimateLabels(
+        labels: List<SharedSubjectLabel>,
+        isSegmentationBlobWithoutFace: Boolean = false
+    ): Boolean {
+        if (labels.isEmpty()) return false
+
+        var maxSpecificAnimalConf = 0f
+        var maxInanimateConf = 0f
+        var maxBroadAnimalConf = 0f
+        var maxHumanConf = 0f
+
+        for (label in labels) {
+            val conf = label.confidence.coerceIn(0f, 1f)
+            if (conf < 0.35f) continue
+            val tokens = label.text.lowercase()
+                .split(TOKEN_SPLIT_REGEX)
+                .filter { it.isNotEmpty() }
+
+            if (tokens.any { it in SPECIFIC_ANIMAL_TOKENS }) {
+                maxSpecificAnimalConf = max(maxSpecificAnimalConf, conf)
+            }
+            if (tokens.any { it in INANIMATE_OBJECT_TOKENS }) {
+                maxInanimateConf = max(maxInanimateConf, conf)
+            }
+            if (tokens.any { it in BROAD_NON_HUMAN_TOKENS }) {
+                maxBroadAnimalConf = max(maxBroadAnimalConf, conf)
+            }
+            if (tokens.any { it in HUMAN_EVIDENCE_TOKENS }) {
+                maxHumanConf = max(maxHumanConf, conf)
+            }
+        }
+
+        if (maxSpecificAnimalConf >= 0.58f && maxHumanConf < 0.75f) {
+            return true
+        }
+        if (maxSpecificAnimalConf >= 0.38f && maxHumanConf < maxSpecificAnimalConf + 0.14f) {
+            return true
+        }
+        if (maxInanimateConf >= 0.40f && maxHumanConf < maxInanimateConf + 0.12f) {
+            return true
+        }
+        if (maxBroadAnimalConf >= 0.52f && maxHumanConf == 0f) {
+            return true
+        }
+        if (isSegmentationBlobWithoutFace && maxHumanConf < 0.42f) {
+            return true
+        }
+        return false
+    }
+}

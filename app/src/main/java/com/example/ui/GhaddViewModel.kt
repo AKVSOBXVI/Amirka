@@ -540,6 +540,7 @@ class GhaddViewModel(
     fun resetLiveVideoTracking() {
         liveVideoTracker.reset()
         liveVideoSceneAnalyzer.reset()
+        detector.resetTrackingState()
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -699,6 +700,7 @@ class GhaddViewModel(
     fun clearBrowserOverlays() {
         browserTracker.reset()
         browserSceneAnalyzer.reset()
+        detector.resetTrackingState()
         _browserRegions.value = emptyList()
         _browserOverlayBitmap.value = null
         _browserStatsText.value = "تصفح مجاني بلا حدود • جاهز للفحص المحلي"

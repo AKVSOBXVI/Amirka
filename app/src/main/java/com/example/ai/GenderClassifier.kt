@@ -6,11 +6,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
-import android.graphics.RectF
-import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
 import com.example.domain.model.PersonFilter
-import com.example.domain.model.StrictPersonFilterEngine
+import com.example.domain.model.toShared
+import com.example.shared.SharedStrictFilterEngine
 import com.google.ai.edge.litert.Accelerator
 import com.google.ai.edge.litert.CompiledModel
 import com.google.ai.edge.litert.Environment
@@ -39,21 +38,13 @@ data class GenderPrediction(
             !viewsConsistent ||
             femaleConfidence in 0.39f..0.61f
 
-    fun matchesFilter(personFilter: PersonFilter): Boolean {
-        if (!hasModelScore || gender == DetectedGender.UNKNOWN) return false
-        val dummyRegion = DetectedFaceRegion(
-            trackingId = null,
-            bounds = RectF(),
-            gender = gender,
-            femaleConfidence = femaleConfidence
+    fun matchesFilter(personFilter: PersonFilter): Boolean =
+        SharedStrictFilterEngine.matchesFilter(
+            gender = gender.toShared(),
+            femaleConfidence = femaleConfidence,
+            hasModelScore = hasModelScore,
+            personFilter = personFilter.toShared()
         )
-        val resolved = StrictPersonFilterEngine.resolveStrictGender(dummyRegion)
-        return when (personFilter) {
-            PersonFilter.WOMEN_ONLY -> resolved == DetectedGender.FEMALE
-            PersonFilter.MEN_ONLY -> resolved == DetectedGender.MALE
-            PersonFilter.WOMEN_AND_MEN -> resolved == DetectedGender.FEMALE || resolved == DetectedGender.MALE
-        }
-    }
 }
 
 interface GenderClassifier : AutoCloseable {
@@ -357,8 +348,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.12f
-        private const val BORDERLINE_HIGH = 0.88f
+        private const val BORDERLINE_LOW = 0.20f
+        private const val BORDERLINE_HIGH = 0.80f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile
