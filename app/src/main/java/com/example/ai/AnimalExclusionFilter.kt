@@ -67,9 +67,10 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
         return runCatching {
             val labels = imageLabeler.process(InputImage.fromBitmap(cropBitmap, 0)).awaitTask()
             val mapped = labels.map { SubjectLabelScore(it.text, it.confidence) }
+            val nonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false)
             SubjectCropAnalysis(
-                isNonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false),
-                auxiliaryGenderBias = computeAuxiliaryGenderBias(mapped)
+                isNonHuman = nonHuman,
+                auxiliaryGenderBias = if (nonHuman) 0f else computeAuxiliaryGenderBias(mapped)
             )
         }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f))
     }
@@ -169,93 +170,4 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
                 val conf = label.confidence.coerceIn(0f, 1f)
                 if (conf < 0.52f) continue
                 val normalized = label.text.lowercase()
-                val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
-
-                if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
-                    maleBias = max(maleBias, 0.24f * conf)
-                } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.62f) {
-                    maleBias = max(maleBias, 0.14f * conf)
-                }
-
-                if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS }) {
-                    femaleBias = max(femaleBias, 0.16f * conf)
-                } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.62f) {
-                    femaleBias = max(femaleBias, 0.14f * conf)
-                }
-            }
-            return (femaleBias - maleBias).coerceIn(-0.24f, 0.20f)
-        }
-
-        fun isAnimalOrNonHumanLabels(labels: List<SubjectLabelScore>): Boolean =
-            isNonHumanOrInanimateLabels(labels, isSegmentationBlobWithoutFace = false)
-
-        fun isNonHumanOrInanimateLabels(
-            labels: List<SubjectLabelScore>,
-            isSegmentationBlobWithoutFace: Boolean = false
-        ): Boolean {
-            if (labels.isEmpty()) return false
-
-            var maxSpecificAnimalConf = 0f
-            var maxInanimateConf = 0f
-            var maxBroadAnimalConf = 0f
-            var maxHumanConf = 0f
-
-            for (label in labels) {
-                val conf = label.confidence.coerceIn(0f, 1f)
-                if (conf < 0.35f) continue
-                val tokens = label.text.lowercase()
-                    .split(TOKEN_SPLIT_REGEX)
-                    .filter { it.isNotEmpty() }
-
-                val hasSpecificAnimal = tokens.any { it in SPECIFIC_ANIMAL_TOKENS }
-                val hasInanimate = tokens.any { it in INANIMATE_OBJECT_TOKENS }
-                val hasBroadAnimal = tokens.any { it in BROAD_NON_HUMAN_TOKENS }
-                val hasHumanEvidence = tokens.any { it in HUMAN_EVIDENCE_TOKENS }
-
-                if (hasSpecificAnimal) {
-                    maxSpecificAnimalConf = max(maxSpecificAnimalConf, conf)
-                }
-                if (hasInanimate) {
-                    maxInanimateConf = max(maxInanimateConf, conf)
-                }
-                if (hasBroadAnimal) {
-                    maxBroadAnimalConf = max(maxBroadAnimalConf, conf)
-                }
-                if (hasHumanEvidence) {
-                    maxHumanConf = max(maxHumanConf, conf)
-                }
-            }
-
-            if (maxSpecificAnimalConf >= 0.60f && maxHumanConf < 0.72f) {
-                return true
-            }
-            if (maxSpecificAnimalConf >= 0.40f && maxHumanConf < maxSpecificAnimalConf + 0.12f) {
-                return true
-            }
-            if (maxInanimateConf >= 0.42f && maxHumanConf < maxInanimateConf + 0.10f) {
-                return true
-            }
-            if (maxBroadAnimalConf >= 0.55f && maxHumanConf == 0f) {
-                return true
-            }
-            // For a faceless segmentation foreground blob, require at least some human evidence
-            // whenever ML Kit ImageLabeling recognizes objects in that crop
-            if (isSegmentationBlobWithoutFace && maxHumanConf < 0.38f) {
-                return true
-            }
-            return false
-        }
-    }
-}
-
-private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
-    addOnSuccessListener { res ->
-        if (cont.isActive) cont.resume(res)
-    }
-    addOnFailureListener { err ->
-        if (cont.isActive) cont.resumeWithException(err)
-    }
-    addOnCanceledListener {
-        cont.cancel()
-    }
-}
+                val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNot
