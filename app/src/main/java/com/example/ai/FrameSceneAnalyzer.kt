@@ -2,6 +2,11 @@ package com.example.ai
 
 import android.graphics.Bitmap
 import android.graphics.RectF
+import com.example.domain.model.DetectedFaceRegion
+import com.example.domain.model.FilteredFaceSelection
+import com.example.domain.model.PersonFilter
+import com.example.domain.model.StrictPersonFilterEngine
+import com.example.domain.model.TemporalGenderStabilizer
 import kotlin.math.abs
 
 enum class SceneChangeType {
@@ -107,6 +112,43 @@ class FrameSceneAnalyzer(
             meanDiff < staticThreshold && maxCellDiff < 6 -> SceneChangeType.STATIC
             else -> SceneChangeType.MOTION
         }
+    }
+
+    /**
+     * يدمج فحص تغيّر المشهد مع التثبيت الزمني والفلترة الصارمة حسب اختيار المستخدم.
+     * عند تغيّر المقطع (SCENE_CUT) يُفرّغ سجل التثبيت حتى لا يلتصق التمويه من المقطع السابق.
+     */
+    fun analyzeAndFilterRegions(
+        bitmap: Bitmap,
+        rawRegions: List<DetectedFaceRegion>,
+        personFilter: PersonFilter,
+        stabilizer: TemporalGenderStabilizer,
+        maskedNormalizedRegions: List<RectF>? = null,
+        minFemaleConfidence: Float = 0.62f,
+        maxFemaleConfidenceForMale: Float = 0.38f
+    ): Pair<SceneChangeType, FilteredFaceSelection> {
+        val sceneChange = if (maskedNormalizedRegions != null) {
+            analyzeOutsideRegions(bitmap, maskedNormalizedRegions)
+        } else {
+            analyze(bitmap)
+        }
+
+        if (sceneChange == SceneChangeType.SCENE_CUT) {
+            stabilizer.clear()
+        }
+
+        val stabilizedRegions = rawRegions.mapIndexed { index, region ->
+            stabilizer.stabilize(region, index)
+        }
+
+        val filtered = StrictPersonFilterEngine.filterRegions(
+            regions = stabilizedRegions,
+            personFilter = personFilter,
+            minFemaleConfidence = minFemaleConfidence,
+            maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+        )
+
+        return sceneChange to filtered
     }
 
     private fun computeSignature(bitmap: Bitmap): IntArray {
