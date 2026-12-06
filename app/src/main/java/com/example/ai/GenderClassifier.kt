@@ -6,7 +6,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
+import com.example.domain.model.PersonFilter
+import com.example.domain.model.StrictPersonFilterEngine
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -28,7 +31,26 @@ data class GenderPrediction(
     val femaleConfidence: Float,
     val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f,
     val viewsConsistent: Boolean = true
-)
+) {
+    /**
+     * يطابق نتيجة التنبؤ مع فلتر المستخدم بدقة، ويرجع false للعناصر غير المؤكدة أو غير المطابقة.
+     */
+    fun matchesFilter(personFilter: PersonFilter): Boolean {
+        if (!hasModelScore || gender == DetectedGender.UNKNOWN) return false
+        val dummyRegion = DetectedFaceRegion(
+            trackingId = null,
+            bounds = android.graphics.RectF(),
+            gender = gender,
+            femaleConfidence = femaleConfidence
+        )
+        val resolved = StrictPersonFilterEngine.resolveStrictGender(dummyRegion)
+        return when (personFilter) {
+            PersonFilter.WOMEN_ONLY -> resolved == DetectedGender.FEMALE
+            PersonFilter.MEN_ONLY -> resolved == DetectedGender.MALE
+            PersonFilter.WOMEN_AND_MEN -> resolved == DetectedGender.FEMALE || resolved == DetectedGender.MALE
+        }
+    }
+}
 
 interface GenderClassifier : AutoCloseable {
     suspend fun warmUp() {}
@@ -220,137 +242,4 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
             inputs.clear()
             outputs.clear()
             inputs += model.createInputBuffers()
-            outputs += model.createOutputBuffers()
-            if (inputs.isNotEmpty() && outputs.isNotEmpty()) {
-                inputs[0].writeFloat(FloatArray(INPUT_ELEMS))
-                model.run(inputs, outputs)
-                outputs[0].readFloat()
-            }
-            model
-        } catch (t: Throwable) {
-            closeBuffersAndModel(model)
-            throw t
-        }
-    }
-
-    private fun preprocessFaceBitmap(source: Bitmap, out: FloatArray) {
-        // Clear previous face pixels so rotated/transparent corners never leak across subjects
-        reusableCanvas.drawColor(Color.rgb(128, 128, 128))
-        reusableCanvas.drawBitmap(source, null, dstRect, resizePaint)
-        reusableInputBitmap.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
-        var outIdx = 0
-        for (i in pixelBuffer.indices) {
-            val p = pixelBuffer[i]
-            out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-            out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-            out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
-        }
-    }
-
-    private fun fillMirroredFromPixelBuffer(out: FloatArray) {
-        var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val rowStart = y * INPUT_WIDTH
-            for (x in INPUT_WIDTH - 1 downTo 0) {
-                val p = pixelBuffer[rowStart + x]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
-            }
-        }
-    }
-
-    /**
-     * Zero-allocation inner-face crop ([14%..86%] vertically & horizontally) sampled from [pixelBuffer]
-     * to reduce background/hair/collar noise when single-pass confidence is uncertain.
-     */
-    private fun fillCenterZoomFromPixelBuffer(out: FloatArray) {
-        val minCoord = 0.13f * (INPUT_WIDTH - 1)
-        val span = 0.74f * (INPUT_WIDTH - 1)
-        val step = span / (INPUT_WIDTH - 1)
-        var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
-            val rowStart = srcY * INPUT_WIDTH
-            for (x in 0 until INPUT_WIDTH) {
-                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
-                val p = pixelBuffer[rowStart + srcX]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
-            }
-        }
-    }
-
-    private fun fillMirroredCenterZoomFromPixelBuffer(out: FloatArray) {
-        val minCoord = 0.13f * (INPUT_WIDTH - 1)
-        val span = 0.74f * (INPUT_WIDTH - 1)
-        val step = span / (INPUT_WIDTH - 1)
-        var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
-            val rowStart = srcY * INPUT_WIDTH
-            for (x in INPUT_WIDTH - 1 downTo 0) {
-                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
-                val p = pixelBuffer[rowStart + srcX]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
-            }
-        }
-    }
-
-    private fun stageModelAsset(context: Context, assetName: String, version: String): File {
-        val dir = context.noBackupFilesDir ?: context.filesDir
-        return File(dir, "$version-$assetName").also { file ->
-            if (!file.isFile || file.length() == 0L) {
-                dir.listFiles()?.forEach { existing ->
-                    if (existing.name.endsWith("-$assetName")) {
-                        existing.delete()
-                    }
-                }
-                val tmp = File("${file.path}.tmp")
-                context.assets.open(assetName).use { input ->
-                    tmp.outputStream().use { output -> input.copyTo(output) }
-                }
-                check(tmp.renameTo(file))
-            }
-        }
-    }
-
-    private fun closeBuffersAndModel(extraModel: CompiledModel? = null) {
-        inputs.forEach { runCatching { it.close() } }
-        outputs.forEach { runCatching { it.close() } }
-        inputs.clear()
-        outputs.clear()
-        runCatching { (extraModel ?: compiledModel)?.close() }
-        if (extraModel == null) compiledModel = null
-    }
-
-    override fun close() {
-        runCatching {
-            executor.execute {
-                closeBuffersAndModel()
-                if (!reusableInputBitmap.isRecycled) {
-                    reusableInputBitmap.recycle()
-                }
-            }
-        }
-        scope.cancel()
-        runCatching { executor.shutdown() }
-    }
-
-    companion object {
-        private const val MODEL_ASSET_NAME = "model_gender_q.tflite"
-        private const val MODEL_VERSION = "v1"
-        private const val INPUT_WIDTH = 128
-        private const val INPUT_HEIGHT = 128
-        private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.12f
-        private const val BORDERLINE_HIGH = 0.88f
-        private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
-
-        @Volatile
-        private var sharedEnvironment: Environment? = null
-    }
-}
+            outputs += model.
