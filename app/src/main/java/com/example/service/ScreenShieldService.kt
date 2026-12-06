@@ -346,7 +346,9 @@ class ScreenShieldService : Service() {
 
             while (isActive) {
                 val activeSettings = currentSettings
-                if (activeSettings.personFilter != lastFilter || activeSettings.blurTarget != lastTarget) {
+                val filterChanged = activeSettings.personFilter != lastFilter
+                val targetChanged = activeSettings.blurTarget != lastTarget
+                if (filterChanged || targetChanged) {
                     lastFilter = activeSettings.personFilter
                     lastTarget = activeSettings.blurTarget
                     motionTracker.reset()
@@ -382,15 +384,7 @@ class ScreenShieldService : Service() {
                     } else {
                         sceneAnalyzer.analyze(frameBitmap)
                     }
-
-                    if (sceneChange == SceneChangeType.SCENE_CUT) {
-                        motionTracker.reset()
-                        haloTracker.reset()
-                        genderStabilizer.clear()
-                        hasActiveDetections = false
-                        activeNormalizedRegions = emptyList()
-                        mainHandler.post { overlayView?.clearOverlay() }
-                    }
+                    val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT
 
                     if (sceneChange == SceneChangeType.STATIC && hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
                         val held = motionTracker.refreshHold(loopStart)
@@ -418,6 +412,28 @@ class ScreenShieldService : Service() {
                         occludedNormalizedRegions = activeNormalizedRegions
                     )
 
+                    val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
+                    val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
+                    val rawFaceNorm = rawDetection.faceRegions.map { r ->
+                        RectF(
+                            (r.bounds.left / fw).coerceIn(0f, 1f),
+                            (r.bounds.top / fh).coerceIn(0f, 1f),
+                            (r.bounds.right / fw).coerceIn(0f, 1f),
+                            (r.bounds.bottom / fh).coerceIn(0f, 1f)
+                        )
+                    }
+                    val overlapsPreviousOnCut = activeNormalizedRegions.any { prev ->
+                        rawFaceNorm.any { curr -> RectF.intersects(prev, curr) }
+                    }
+                    if (isFullSceneCut && (!overlapsPreviousOnCut || rawDetection.rejectedFaceBounds.isNotEmpty())) {
+                        motionTracker.reset()
+                        haloTracker.reset()
+                        genderStabilizer.clear()
+                        hasActiveDetections = false
+                        activeNormalizedRegions = emptyList()
+                        mainHandler.post { overlayView?.clearOverlay() }
+                    }
+
                     val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
                         genderStabilizer.stabilize(region, idx)
                     }
@@ -436,7 +452,7 @@ class ScreenShieldService : Service() {
                         (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
                     }
 
-                    val finalDetection = rawDetection.copy(
+                    val result = rawDetection.copy(
                         faceRegions = filteredRegions,
                         faceBounds = filteredRegions.map { it.bounds },
                         detectedFacesCount = filteredRegions.size,
@@ -444,7 +460,7 @@ class ScreenShieldService : Service() {
                     )
 
                     val extracted = PersonMotionTracker.extractTargetBounds(
-                        result = finalDetection,
+                        result = result,
                         target = activeSettings.blurTarget,
                         frameWidth = frameBitmap.width,
                         frameHeight = frameBitmap.height,
@@ -452,21 +468,24 @@ class ScreenShieldService : Service() {
                             activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                     )
 
-                    if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
-                        allRejected.isNotEmpty()
+                    val rejectedNormBounds = allRejected.map { rb ->
+                        RectF(
+                            (rb.left / fw).coerceIn(0f, 1f),
+                            (rb.top / fh).coerceIn(0f, 1f),
+                            (rb.right / fw).coerceIn(0f, 1f),
+                            (rb.bottom / fh).coerceIn(0f, 1f)
+                        )
+                    }
+
+                    if (isFullSceneCut && rejectedNormBounds.isNotEmpty()) {
+                        motionTracker.reset()
+                        haloTracker.reset()
+                        genderStabilizer.clear()
+                    } else if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
+                        rejectedNormBounds.isNotEmpty()
                     ) {
-                        val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
-                        val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
-                        val rejectedNorm = allRejected.map { rb ->
-                            RectF(
-                                (rb.left / fw).coerceIn(0f, 1f),
-                                (rb.top / fh).coerceIn(0f, 1f),
-                                (rb.right / fw).coerceIn(0f, 1f),
-                                (rb.bottom / fh).coerceIn(0f, 1f)
-                            )
-                        }
-                        motionTracker.evictTracksOverlapping(rejectedNorm, extracted.normalizedBounds)
-                        haloTracker.evictSignaturesOverlapping(rejectedNorm, extracted.normalizedBounds)
+                        motionTracker.evictTracksOverlapping(rejectedNormBounds, extracted.normalizedBounds)
+                        haloTracker.evictSignaturesOverlapping(rejectedNormBounds, extracted.normalizedBounds)
                     }
 
                     val boundsForTracking = if (extracted.normalizedBounds.isNotEmpty()) {
@@ -496,10 +515,11 @@ class ScreenShieldService : Service() {
                     val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.78f else 0.72f
                     val predictedNorm = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
-                    hasActiveDetections = predictedNorm.isNotEmpty()
+                    val shouldRenderBlurLayer = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
+                    hasActiveDetections = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
                     activeNormalizedRegions = predictedNorm
 
-                    val styledLayer = if (predictedNorm.isNotEmpty() && activeSettings.blurStyle != BlurStyle.FROSTED_SOLID) {
+                    val styledLayer = if (shouldRenderBlurLayer && activeSettings.blurStyle != BlurStyle.FROSTED_SOLID) {
                         BlurRenderer.createStyledBackgroundLayer(
                             source = frameBitmap,
                             style = activeSettings.blurStyle,

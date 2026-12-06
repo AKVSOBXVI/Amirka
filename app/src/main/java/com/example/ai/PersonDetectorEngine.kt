@@ -780,21 +780,39 @@ class PersonDetectorEngine(
             }
         }
 
-        fun filterFacesByPersonFilter(
-            regions: List<DetectedFaceRegion>,
-            personFilter: PersonFilter
-        ): List<DetectedFaceRegion> {
-            return if (personFilter == PersonFilter.WOMEN_AND_MEN) {
-                regions
-            } else {
-                StrictPersonFilterEngine.filterRegions(regions, personFilter).acceptedRegions
+        fun shouldBlurFace(gender: DetectedGender, filter: PersonFilter): Boolean {
+            val dummyRegion = DetectedFaceRegion(
+                trackingId = null,
+                bounds = RectF(),
+                gender = gender,
+                femaleConfidence = when (gender) {
+                    DetectedGender.FEMALE -> 1f
+                    DetectedGender.MALE -> 0f
+                    DetectedGender.UNKNOWN -> 0.5f
+                }
+            )
+            val resolved = StrictPersonFilterEngine.resolveStrictGender(dummyRegion)
+            return when (filter) {
+                PersonFilter.WOMEN_ONLY -> resolved == DetectedGender.FEMALE
+                PersonFilter.MEN_ONLY -> resolved == DetectedGender.MALE
+                PersonFilter.WOMEN_AND_MEN -> true
             }
         }
 
-        fun shouldBlurRegion(region: DetectedFaceRegion, personFilter: PersonFilter): Boolean {
-            if (personFilter == PersonFilter.WOMEN_AND_MEN) return true
+        fun filterFacesByPersonFilter(
+            faces: List<DetectedFaceRegion>,
+            filter: PersonFilter
+        ): List<DetectedFaceRegion> {
+            return if (filter == PersonFilter.WOMEN_AND_MEN) {
+                faces
+            } else {
+                StrictPersonFilterEngine.filterRegions(faces, filter).acceptedRegions
+            }
+        }
+
+        fun shouldBlurRegion(region: DetectedFaceRegion, filter: PersonFilter): Boolean {
             val resolved = StrictPersonFilterEngine.resolveStrictGender(region)
-            return when (personFilter) {
+            return when (filter) {
                 PersonFilter.WOMEN_ONLY -> resolved == DetectedGender.FEMALE
                 PersonFilter.MEN_ONLY -> resolved == DetectedGender.MALE
                 PersonFilter.WOMEN_AND_MEN -> true
