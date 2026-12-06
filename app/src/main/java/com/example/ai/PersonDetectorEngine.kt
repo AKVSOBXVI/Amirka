@@ -120,7 +120,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.025f)
+            .setMinFaceSize(0.015f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -137,7 +137,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.025f)
+            .setMinFaceSize(0.015f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -150,7 +150,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.025f)
+            .setMinFaceSize(0.015f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -163,7 +163,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.03f)
+            .setMinFaceSize(0.02f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -230,9 +230,9 @@ class PersonDetectorEngine(
         // while keeping returned face/eye/contour coordinates mapped back to the caller's bitmap size.
         val maxInferSide = when {
             !streamMode -> bitmap.width.coerceAtLeast(bitmap.height)
-            powerProfile == PowerProfile.HIGH_PRECISION -> 1480
-            powerProfile == PowerProfile.BALANCED -> 1200
-            else -> 960
+            powerProfile == PowerProfile.HIGH_PRECISION -> 1560
+            powerProfile == PowerProfile.BALANCED -> 1360
+            else -> 1080
         }
         val srcMax = max(bitmap.width, bitmap.height).coerceAtLeast(1)
         val inferScale = if (srcMax > maxInferSide) maxInferSide.toFloat() / srcMax.toFloat() else 1f
@@ -249,7 +249,7 @@ class PersonDetectorEngine(
 
         val needSegmentation = target == BlurTarget.FULL_PERSON ||
             target == BlurTarget.PERSONS_AND_FACES ||
-            (silhouetteFallbackWhenNoFaces && personFilter == PersonFilter.WOMEN_AND_MEN)
+            silhouetteFallbackWhenNoFaces
 
         val faceDetector = selectFaceDetector(
             target = target,
@@ -482,9 +482,9 @@ class PersonDetectorEngine(
                 }
             }
 
-            // Body/hijab/attire fallback when female face is completely turned away/occluded/unclear
+            // Closed-world body/attire/spatial fallback when face moves too far, turns away, or shrinks
             if (faces.isEmpty() &&
-                personFilter == PersonFilter.WOMEN_ONLY &&
+                personFilter != PersonFilter.WOMEN_AND_MEN &&
                 subjectSpeciesFilter != null &&
                 (silhouetteFallbackWhenNoFaces || target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
             ) {
@@ -507,23 +507,41 @@ class PersonDetectorEngine(
                             if (bodyAnalysis.isNonHuman) continue
 
                             val spatialSeed = findSpatialSnapshot(normBlob, nowMs)
-                            val priorWomanLocked = spatialSeed?.genderState?.latchedGender == DetectedGender.FEMALE &&
-                                (spatialSeed.genderState.confirmedFrames >= 1)
-                            val explicitFemaleBodyOrHijabCue = bodyAnalysis.auxiliaryGenderBias >= 0.10f
+                            val latched = spatialSeed?.genderState?.latchedGender
+                            val confirmed = spatialSeed?.genderState?.confirmedFrames ?: 0
 
-                            if (priorWomanLocked || explicitFemaleBodyOrHijabCue) {
-                                val conf = max(0.68f, (0.58f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.66f, 0.90f))
-                                acceptedRegions.add(
-                                    DetectedFaceRegion(
-                                        trackingId = null,
-                                        bounds = pixelBlob,
-                                        gender = DetectedGender.FEMALE,
-                                        femaleConfidence = conf
+                            if (personFilter == PersonFilter.WOMEN_ONLY) {
+                                val priorWomanLocked = latched == DetectedGender.FEMALE && confirmed >= 1
+                                val explicitFemaleBodyOrHijabCue = bodyAnalysis.auxiliaryGenderBias >= 0.10f
+                                if (priorWomanLocked || explicitFemaleBodyOrHijabCue) {
+                                    val conf = max(0.68f, (0.58f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.66f, 0.90f))
+                                    acceptedRegions.add(
+                                        DetectedFaceRegion(
+                                            trackingId = null,
+                                            bounds = pixelBlob,
+                                            gender = DetectedGender.FEMALE,
+                                            femaleConfidence = conf
+                                        )
                                     )
-                                )
-                                hasAmbiguousFemaleFallback = true
+                                    hasAmbiguousFemaleFallback = true
+                                } else {
+                                    rejectedBounds.add(pixelBlob)
+                                }
                             } else {
-                                rejectedBounds.add(pixelBlob)
+                                // MEN_ONLY: recover only spatially verified locked male subjects (never guess on unverified blobs)
+                                val priorManLocked = latched == DetectedGender.MALE && confirmed >= 1
+                                if (priorManLocked) {
+                                    acceptedRegions.add(
+                                        DetectedFaceRegion(
+                                            trackingId = null,
+                                            bounds = pixelBlob,
+                                            gender = DetectedGender.MALE,
+                                            femaleConfidence = min(0.32f, spatialSeed?.genderState?.emaFemaleConf ?: 0.25f)
+                                        )
+                                    )
+                                } else {
+                                    rejectedBounds.add(pixelBlob)
+                                }
                             }
                         } finally {
                             blobCrop.recycle()
@@ -696,10 +714,10 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) {
             val iter = recentSpatialStates.iterator()
             var best: SpatialTrackSnapshot? = null
-            var bestDist = 0.14f
+            var bestDist = 0.24f
             while (iter.hasNext()) {
                 val snap = iter.next()
-                if (nowMs - snap.timestampMs > 1200L) {
+                if (nowMs - snap.timestampMs > 1600L) {
                     iter.remove()
                     continue
                 }
@@ -708,7 +726,7 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                if (dist < bestDist && ratioW > 0.55f) {
+                if (dist < bestDist && ratioW > 0.35f) {
                     bestDist = dist
                     best = snap
                 }

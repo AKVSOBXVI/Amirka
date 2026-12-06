@@ -200,9 +200,7 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = hadTrackedBefore &&
-                                (settings.personFilter == PersonFilter.WOMEN_AND_MEN ||
-                                    settings.personFilter == PersonFilter.WOMEN_ONLY)
+                            silhouetteFallbackWhenNoFaces = hadTrackedBefore
                         )
 
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
@@ -270,8 +268,8 @@ object VideoProcessor {
                             detectedNormalizedBounds = normalizedDetections,
                             nowElapsedMs = frameIdx * frameStepMs
                         )
-                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else 0.16f
-                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.75f else 0.72f
+                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else 0.14f
+                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
                         lastDetection = detection
                         lastPredictedRects = predictedRects

@@ -1060,4 +1060,57 @@ class PersonTrackingAndBlurTest {
         assertEquals(0, Color.alpha(output.getPixel(71, 199)))
         assertEquals(0, Color.alpha(output.getPixel(149, 199)))
     }
+
+    @Test
+    fun blurRendererFullPersonBlursBodyBlobAsCleanRoundedRectangle() {
+        val w = 180
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(215, 220, 225))
+        }
+        val mask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(mask).drawRect(60f, 40f, 120f, 200f, Paint().apply { color = Color.WHITE })
+
+        val detection = DetectionMaskResult(
+            maskBitmap = mask,
+            faceBounds = emptyList(),
+            personCoveragePercent = 22,
+            detectedFacesCount = 0,
+            processingTimeMs = 5L
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_PERSON,
+            intensity = 0.92f
+        )
+
+        assertNotNull(overlay)
+        // Core body center and straight side zones inside rounded rectangle must be solidly covered
+        assertTrue(Color.alpha(overlay!!.getPixel(90, 120)) >= 240)
+        assertTrue(Color.alpha(overlay.getPixel(90, 75)) >= 240)
+        assertTrue(Color.alpha(overlay.getPixel(90, 165)) >= 240)
+        // Outer corners and surrounding background remain transparent (zero square corner bleed)
+        assertEquals(0, Color.alpha(overlay.getPixel(15, 15)))
+        assertEquals(0, Color.alpha(overlay.getPixel(165, 225)))
+    }
+
+    @Test
+    fun motionTrackerMaintainsLockThroughDistanceShrinkAndSuddenShift() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1100L)
+        val nearSubject = RectF(0.25f, 0.20f, 0.55f, 0.70f)
+        val f1 = tracker.update(listOf(nearSubject), nowElapsedMs = 1000L)
+        assertEquals(1, f1.size)
+        val id = f1.first().trackId
+
+        // Subject rapidly moves further away (shrinks sharply) and shifts right suddenly
+        val distantShiftedSubject = RectF(0.46f, 0.28f, 0.60f, 0.52f)
+        val f2 = tracker.update(listOf(distantShiftedSubject), nowElapsedMs = 1080L)
+        assertEquals(1, f2.size)
+        assertEquals("Shrinking + sudden shift must stay locked to same trackId", id, f2.first().trackId)
+        assertEquals(distantShiftedSubject.left, f2.first().bounds.left, 0.002f)
+    }
 }
+
