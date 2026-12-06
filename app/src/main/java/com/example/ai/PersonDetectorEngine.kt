@@ -266,7 +266,7 @@ class PersonDetectorEngine(
 
         try {
             val inputImage = InputImage.fromBitmap(inferBitmap, 0)
-            val (faces, segResult) = coroutineScope {
+            val (faces, initialSegResult) = coroutineScope {
                 val facesJob = async {
                     runCatching { faceDetector.process(inputImage).awaitResult() }.getOrDefault(emptyList())
                 }
@@ -280,11 +280,25 @@ class PersonDetectorEngine(
                 facesJob.await() to segJob.await()
             }
 
-            if (segResult != null) {
+            if (initialSegResult != null) {
                 val built = buildPersonMaskBitmap(
-                    buffer = segResult.buffer,
-                    maskW = segResult.width,
-                    maskH = segResult.height,
+                    buffer = initialSegResult.buffer,
+                    maskW = initialSegResult.width,
+                    maskH = initialSegResult.height,
+                    targetW = bitmap.width,
+                    targetH = bitmap.height
+                )
+                rawMaskBitmap = built.first
+                rawCoverage = built.second
+            }
+
+            suspend fun ensureBodyMaskComputed() {
+                if (rawMaskBitmap != null) return
+                val seg = runCatching { segmenter.process(inputImage).awaitResult() }.getOrNull() ?: return
+                val built = buildPersonMaskBitmap(
+                    buffer = seg.buffer,
+                    maskW = seg.width,
+                    maskH = seg.height,
                     targetW = bitmap.width,
                     targetH = bitmap.height
                 )
@@ -295,6 +309,7 @@ class PersonDetectorEngine(
             val nowMs = safeElapsedRealtime()
             val frameW = bitmap.width.coerceAtLeast(1).toFloat()
             val frameH = bitmap.height.coerceAtLeast(1).toFloat()
+            var hasAmbiguousFemaleFallback = false
 
             for (face in faces) {
                 val baseRegion = mapMlKitFace(face, invScaleX, invScaleY, frameW, frameH)
@@ -328,6 +343,7 @@ class PersonDetectorEngine(
                 var isHuman = cachedHuman ?: true
                 var auxBias = cachedAuxBias
                 var nextGenderState: TrackedGenderState? = prevGenderState
+                var usedBodyAttireFallback = false
 
                 if (shouldRunHeavyCropAnalysis && (subjectSpeciesFilter != null || genderClassifier != null)) {
                     val crop = extractAlignedFaceCrop(bitmap, baseRegion)
@@ -345,30 +361,57 @@ class PersonDetectorEngine(
 
                             if (isHuman && genderClassifier != null) {
                                 val rawPrediction = genderClassifier.classifyFace(crop)
-                                val calibratedPrediction = if (abs(auxBias) > 0.001f && rawPrediction.hasModelScore) {
-                                    val calibratedConf = (rawPrediction.femaleConfidence + auxBias).coerceIn(0f, 1f)
-                                    val calibratedGender = when {
-                                        !rawPrediction.viewsConsistent && calibratedConf in 0.34f..0.66f -> DetectedGender.UNKNOWN
-                                        calibratedConf >= 0.62f -> DetectedGender.FEMALE
-                                        calibratedConf <= 0.38f -> DetectedGender.MALE
-                                        else -> DetectedGender.UNKNOWN
+                                var totalBias = auxBias
+                                val isAngledOrUnclear = abs(baseRegion.headEulerAngleY) >= 22f || rawPrediction.isAmbiguous
+
+                                if (isAngledOrUnclear && subjectSpeciesFilter != null) {
+                                    val bodyCrop = extractBodyCropForFace(bitmap, baseRegion)
+                                    if (bodyCrop != null) {
+                                        try {
+                                            val bodyAnalysis = subjectSpeciesFilter.analyzeBodySubjectCrop(bodyCrop)
+                                            if (bodyAnalysis.isNonHuman) {
+                                                isHuman = false
+                                                if (trackingId != null) {
+                                                    synchronized(faceHumanCache) { faceHumanCache[trackingId] = false }
+                                                }
+                                            } else if (abs(bodyAnalysis.auxiliaryGenderBias) > 0.001f) {
+                                                totalBias = (totalBias + bodyAnalysis.auxiliaryGenderBias).coerceIn(-0.28f, 0.26f)
+                                                if (bodyAnalysis.auxiliaryGenderBias >= 0.10f) {
+                                                    usedBodyAttireFallback = true
+                                                }
+                                            }
+                                        } finally {
+                                            bodyCrop.recycle()
+                                        }
                                     }
-                                    rawPrediction.copy(
-                                        gender = calibratedGender,
-                                        femaleConfidence = calibratedConf
-                                    )
-                                } else {
-                                    rawPrediction
                                 }
-                                nextGenderState = resolveGenderWithHysteresis(
-                                    prevState = prevGenderState,
-                                    prediction = calibratedPrediction,
-                                    nowMs = nowMs,
-                                    headYawDeg = baseRegion.headEulerAngleY
-                                )
-                                if (trackingId != null) {
-                                    synchronized(genderTrackStates) {
-                                        genderTrackStates[trackingId] = nextGenderState
+
+                                if (isHuman) {
+                                    val calibratedPrediction = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
+                                        val calibratedConf = (rawPrediction.femaleConfidence + totalBias).coerceIn(0f, 1f)
+                                        val calibratedGender = when {
+                                            !rawPrediction.viewsConsistent && calibratedConf in 0.34f..0.66f -> DetectedGender.UNKNOWN
+                                            calibratedConf >= 0.62f -> DetectedGender.FEMALE
+                                            calibratedConf <= 0.38f -> DetectedGender.MALE
+                                            else -> DetectedGender.UNKNOWN
+                                        }
+                                        rawPrediction.copy(
+                                            gender = calibratedGender,
+                                            femaleConfidence = calibratedConf
+                                        )
+                                    } else {
+                                        rawPrediction
+                                    }
+                                    nextGenderState = resolveGenderWithHysteresis(
+                                        prevState = prevGenderState,
+                                        prediction = calibratedPrediction,
+                                        nowMs = nowMs,
+                                        headYawDeg = baseRegion.headEulerAngleY
+                                    )
+                                    if (trackingId != null) {
+                                        synchronized(genderTrackStates) {
+                                            genderTrackStates[trackingId] = nextGenderState
+                                        }
                                     }
                                 }
                             }
@@ -391,13 +434,35 @@ class PersonDetectorEngine(
                     nowMs = nowMs
                 )
 
-                val resolvedRegion = if (nextGenderState != null) {
+                val resolvedRegionBase = if (nextGenderState != null) {
                     baseRegion.copy(
                         gender = nextGenderState.latchedGender,
                         femaleConfidence = nextGenderState.emaFemaleConf
                     )
                 } else {
                     baseRegion
+                }
+
+                val isUnclearVerifiedFemale = resolvedRegionBase.gender == DetectedGender.FEMALE &&
+                    (cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 22f || usedBodyAttireFallback ||
+                        (nextGenderState?.emaFemaleConf ?: 0.5f) in 0.60f..0.72f)
+
+                val resolvedRegion = if (isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
+                    // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear
+                    val b = resolvedRegionBase.bounds
+                    val padW = b.width() * 0.14f
+                    val padTop = b.height() * 0.20f
+                    val padBottom = b.height() * 0.22f
+                    resolvedRegionBase.copy(
+                        bounds = RectF(
+                            (b.left - padW).coerceIn(0f, frameW),
+                            (b.top - padTop).coerceIn(0f, frameH),
+                            (b.right + padW).coerceIn(0f, frameW),
+                            (b.bottom + padBottom).coerceIn(0f, frameH)
+                        )
+                    )
+                } else {
+                    resolvedRegionBase
                 }
 
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
@@ -408,10 +473,67 @@ class PersonDetectorEngine(
                         (nextGenderState.emaFemaleConf >= 0.60f || nextGenderState.emaFemaleConf <= 0.40f)
                     if (isLockedConfidence && shouldBlurRegion(resolvedRegion, personFilter)) {
                         acceptedRegions.add(resolvedRegion)
+                        if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
+                            hasAmbiguousFemaleFallback = true
+                        }
                     } else {
                         rejectedBounds.add(RectF(resolvedRegion.bounds))
                     }
                 }
+            }
+
+            // Body/hijab/attire fallback when female face is completely turned away/occluded/unclear
+            if (faces.isEmpty() &&
+                personFilter == PersonFilter.WOMEN_ONLY &&
+                subjectSpeciesFilter != null &&
+                (silhouetteFallbackWhenNoFaces || target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
+            ) {
+                ensureBodyMaskComputed()
+                val mask = rawMaskBitmap
+                if (mask != null) {
+                    val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.04f)
+                    for (normBlob in blobs) {
+                        val pixelBlob = RectF(
+                            normBlob.left * frameW,
+                            normBlob.top * frameH,
+                            normBlob.right * frameW,
+                            normBlob.bottom * frameH
+                        )
+                        val blobCrop = extractRectCrop(bitmap, pixelBlob) ?: continue
+                        try {
+                            val isNonHumanBlob = subjectSpeciesFilter.isNonHumanOrInanimateBlob(blobCrop)
+                            if (isNonHumanBlob) continue
+                            val bodyAnalysis = subjectSpeciesFilter.analyzeBodySubjectCrop(blobCrop)
+                            if (bodyAnalysis.isNonHuman) continue
+
+                            val spatialSeed = findSpatialSnapshot(normBlob, nowMs)
+                            val priorWomanLocked = spatialSeed?.genderState?.latchedGender == DetectedGender.FEMALE &&
+                                (spatialSeed.genderState.confirmedFrames >= 1)
+                            val explicitFemaleBodyOrHijabCue = bodyAnalysis.auxiliaryGenderBias >= 0.10f
+
+                            if (priorWomanLocked || explicitFemaleBodyOrHijabCue) {
+                                val conf = max(0.68f, (0.58f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.66f, 0.90f))
+                                acceptedRegions.add(
+                                    DetectedFaceRegion(
+                                        trackingId = null,
+                                        bounds = pixelBlob,
+                                        gender = DetectedGender.FEMALE,
+                                        femaleConfidence = conf
+                                    )
+                                )
+                                hasAmbiguousFemaleFallback = true
+                            } else {
+                                rejectedBounds.add(pixelBlob)
+                            }
+                        } finally {
+                            blobCrop.recycle()
+                        }
+                    }
+                }
+            } else if (hasAmbiguousFemaleFallback && rawMaskBitmap == null &&
+                (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
+            ) {
+                ensureBodyMaskComputed()
             }
 
             // Closed-world mask hygiene:
@@ -643,6 +765,21 @@ class PersonDetectorEngine(
         }
         canvas.drawBitmap(bitmap, matrix, Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG))
         return out
+    }
+
+    private fun extractBodyCropForFace(bitmap: Bitmap, region: DetectedFaceRegion): Bitmap? {
+        val bw = bitmap.width.toFloat()
+        val bh = bitmap.height.toFloat()
+        val b = region.bounds
+        val fw = b.width().coerceAtLeast(16f)
+        val fh = b.height().coerceAtLeast(16f)
+        val bodyRect = RectF(
+            (b.centerX() - fw * 1.25f).coerceIn(0f, bw),
+            (b.top - fh * 0.55f).coerceIn(0f, bh),
+            (b.centerX() + fw * 1.25f).coerceIn(0f, bw),
+            (b.bottom + fh * 2.8f).coerceIn(0f, bh)
+        )
+        return extractRectCrop(bitmap, bodyRect)
     }
 
     private fun extractRectCrop(bitmap: Bitmap, rect: RectF): Bitmap? {

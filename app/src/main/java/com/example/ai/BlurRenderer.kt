@@ -277,25 +277,13 @@ object BlurRenderer {
             regionsToRender.isNotEmpty()
 
         if (includePersonMask && detection.maskBitmap != null) {
-            val edgeX = max(3f, width * 0.018f)
-            val edgeY = max(3f, height * 0.015f)
-            val offsets = arrayOf(
-                0f to 0f,
-                -edgeX to 0f,
-                edgeX to 0f,
-                0f to -edgeY,
-                0f to edgeY,
-                -edgeX * 0.7f to -edgeY * 0.7f,
-                edgeX * 0.7f to edgeY * 0.7f
+            // Draw segmentation mask cleanly once without outer multi-offset ghost rings
+            maskCanvas.drawBitmap(
+                detection.maskBitmap,
+                null,
+                RectF(0f, 0f, width.toFloat(), height.toFloat()),
+                maskPaint
             )
-            for ((dx, dy) in offsets) {
-                maskCanvas.drawBitmap(
-                    detection.maskBitmap,
-                    null,
-                    RectF(dx, dy, width + dx, height + dy),
-                    maskPaint
-                )
-            }
         }
 
         when (target) {
@@ -332,12 +320,12 @@ object BlurRenderer {
                 if (target == BlurTarget.EYES_ONLY) {
                     drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = 0f)
                 } else {
-                    drawFeatheredRadialOval(
+                    drawFeatheredPillOval(
                         canvas = maskCanvas,
                         cx = pixelRect.centerX(),
                         cy = pixelRect.centerY(),
-                        rx = pixelRect.width() * 0.58f,
-                        ry = pixelRect.height() * 0.60f
+                        halfW = pixelRect.width() * 0.52f,
+                        halfH = pixelRect.height() * 0.54f
                     )
                 }
             }
@@ -367,14 +355,14 @@ object BlurRenderer {
                 region.headEulerAngleZ
             }
 
-            drawFeatheredHorizontalStrip(canvas, midX, midY, halfW, halfH, eyeAngleDeg)
+            drawFeatheredPillOval(canvas, midX, midY, halfW, halfH, eyeAngleDeg)
         } else if (leftEye != null || rightEye != null) {
             val visibleEye = leftEye ?: rightEye!!
             val halfW = (region.bounds.width() * 0.46f * yawScale).coerceAtLeast(16f)
             val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f).coerceAtLeast(8f)
             val shift = if (leftEye != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
             val centerX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
-            drawFeatheredHorizontalStrip(canvas, centerX, visibleEye.y, halfW, halfH, region.headEulerAngleZ)
+            drawFeatheredPillOval(canvas, centerX, visibleEye.y, halfW, halfH, region.headEulerAngleZ)
         } else {
             drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ, yawScale)
         }
@@ -391,10 +379,53 @@ object BlurRenderer {
         val eyeY = bounds.top + h * 0.39f
         val halfW = (w * 0.46f * yawScale).coerceAtLeast(14f)
         val halfH = (h * 0.145f).coerceAtLeast(7f)
-        drawFeatheredHorizontalStrip(canvas, bounds.centerX(), eyeY, halfW, halfH, angleDeg)
+        drawFeatheredPillOval(canvas, bounds.centerX(), eyeY, halfW, halfH, angleDeg)
     }
 
-    private fun drawFeatheredHorizontalStrip(
+    private fun drawNaturalFaceContourMask(canvas: Canvas, region: DetectedFaceRegion) {
+        val contour = region.faceContour
+        if (contour.size >= 6) {
+            var minX = Float.MAX_VALUE
+            var maxX = -Float.MAX_VALUE
+            var minY = Float.MAX_VALUE
+            var maxY = -Float.MAX_VALUE
+            for (pt in contour) {
+                if (pt.x < minX) minX = pt.x
+                if (pt.x > maxX) maxX = pt.x
+                if (pt.y < minY) minY = pt.y
+                if (pt.y > maxY) maxY = pt.y
+            }
+            val cw = (maxX - minX).coerceAtLeast(region.bounds.width())
+            val ch = (maxY - minY).coerceAtLeast(region.bounds.height())
+            val cx = (minX + maxX) * 0.5f
+            val cy = (minY + maxY) * 0.5f - ch * 0.04f
+            drawFeatheredPillOval(
+                canvas = canvas,
+                cx = cx,
+                cy = cy,
+                halfW = (cw * 0.56f).coerceAtLeast(10f),
+                halfH = (ch * 0.62f).coerceAtLeast(12f),
+                angleDeg = region.headEulerAngleZ
+            )
+        } else {
+            val bounds = region.bounds
+            drawFeatheredPillOval(
+                canvas = canvas,
+                cx = bounds.centerX(),
+                cy = bounds.centerY() - bounds.height() * 0.04f,
+                halfW = (bounds.width() * 0.58f).coerceAtLeast(10f),
+                halfH = (bounds.height() * 0.64f).coerceAtLeast(12f),
+                angleDeg = region.headEulerAngleZ
+            )
+        }
+    }
+
+    /**
+     * Renders a single smooth, C1-continuous elongated oval ("دائرة مستطيلة" / pill-oval)
+     * with solid center coverage and soft edge feathering, eliminating rectangular frames
+     * and outer halo gaps.
+     */
+    private fun drawFeatheredPillOval(
         canvas: Canvas,
         cx: Float,
         cy: Float,
@@ -402,139 +433,129 @@ object BlurRenderer {
         halfH: Float,
         angleDeg: Float = 0f
     ) {
-        val safeHw = halfW.coerceAtLeast(10f)
-        val safeHh = halfH.coerceAtLeast(6f)
-        val horizGrad = LinearGradient(
-            -safeHw,
-            0f,
-            safeHw,
-            0f,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(185, 255, 255, 255),
-                Color.WHITE,
-                Color.WHITE,
-                Color.argb(185, 255, 255, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0.02f, 0.16f, 0.25f, 0.75f, 0.84f, 0.98f),
-            Shader.TileMode.CLAMP
+        val safeHw = halfW.coerceAtLeast(4f)
+        val safeHh = halfH.coerceAtLeast(4f)
+        val colors = intArrayOf(
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(228, 255, 255, 255),
+            Color.argb(115, 255, 255, 255),
+            Color.TRANSPARENT
         )
-        val vertGrad = LinearGradient(
-            0f,
-            -safeHh,
-            0f,
-            safeHh,
-            intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(190, 255, 255, 255),
-                Color.WHITE,
-                Color.WHITE,
-                Color.argb(190, 255, 255, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0.03f, 0.22f, 0.34f, 0.66f, 0.78f, 0.97f),
-            Shader.TileMode.CLAMP
-        )
-        val stripPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = ComposeShader(horizGrad, vertGrad, PorterDuff.Mode.MULTIPLY)
-            style = Paint.Style.FILL
-        }
+        val stops = floatArrayOf(0f, 0.68f, 0.84f, 0.94f, 1f)
 
         canvas.save()
         canvas.translate(cx, cy)
         if (angleDeg != 0f) {
             canvas.rotate(angleDeg)
         }
-        canvas.drawRect(-safeHw, -safeHh, safeHw, safeHh, stripPaint)
-        canvas.restore()
-    }
 
-    private fun drawNaturalFaceContourMask(canvas: Canvas, region: DetectedFaceRegion) {
-        val contour = region.faceContour
-        if (contour.size >= 6) {
-            val cx = contour.map { it.x }.average().toFloat()
-            val cy = contour.map { it.y }.average().toFloat() - region.bounds.height() * 0.04f
-            val expanded = contour.map { pt ->
-                PointF(
-                    cx + (pt.x - cx) * 1.22f,
-                    cy + (pt.y - cy) * 1.24f
+        if (safeHw > safeHh * 1.18f) {
+            // Horizontal elongated pill-oval (e.g., EYES_ONLY strip)
+            val capRx = min(safeHw, safeHh * 1.24f)
+            val capRy = safeHh
+            val spanX = (safeHw - capRx).coerceAtLeast(0f)
+            val capMatrix = Matrix().apply { postScale(capRx, capRy) }
+            val capGrad = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+            val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+            // Left rounded cap
+            capMatrix.setScale(capRx, capRy)
+            capMatrix.postTranslate(-spanX, 0f)
+            capGrad.setLocalMatrix(capMatrix)
+            capPaint.shader = capGrad
+            canvas.save()
+            canvas.clipRect(-safeHw, -capRy, -spanX, capRy)
+            canvas.drawOval(-spanX - capRx, -capRy, -spanX + capRx, capRy, capPaint)
+            canvas.restore()
+
+            // Right rounded cap
+            capMatrix.setScale(capRx, capRy)
+            capMatrix.postTranslate(spanX, 0f)
+            capGrad.setLocalMatrix(capMatrix)
+            canvas.save()
+            canvas.clipRect(spanX, -capRy, safeHw, capRy)
+            canvas.drawOval(spanX - capRx, -capRy, spanX + capRx, capRy, capPaint)
+            canvas.restore()
+
+            // Smooth center band matching cap profile identically at x = ±spanX
+            if (spanX > 0.5f) {
+                val bandGrad = LinearGradient(
+                    0f, -capRy, 0f, capRy,
+                    intArrayOf(
+                        Color.TRANSPARENT,
+                        Color.argb(115, 255, 255, 255),
+                        Color.argb(228, 255, 255, 255),
+                        Color.WHITE,
+                        Color.WHITE,
+                        Color.argb(228, 255, 255, 255),
+                        Color.argb(115, 255, 255, 255),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.03f, 0.08f, 0.16f, 0.84f, 0.92f, 0.97f, 1f),
+                    Shader.TileMode.CLAMP
                 )
+                capPaint.shader = bandGrad
+                canvas.drawRect(-spanX, -capRy, spanX, capRy, capPaint)
             }
-            val path = Path()
-            val count = expanded.size
-            val firstMidX = (expanded[count - 1].x + expanded[0].x) * 0.5f
-            val firstMidY = (expanded[count - 1].y + expanded[0].y) * 0.5f
-            path.moveTo(firstMidX, firstMidY)
-            for (i in 0 until count) {
-                val curr = expanded[i]
-                val next = expanded[(i + 1) % count]
-                val midX = (curr.x + next.x) * 0.5f
-                val midY = (curr.y + next.y) * 0.5f
-                path.quadTo(curr.x, curr.y, midX, midY)
-            }
-            path.close()
+        } else if (safeHh > safeHw * 1.18f) {
+            // Vertical elongated pill-oval (e.g., FULL_FACE / head silhouette)
+            val capRx = safeHw
+            val capRy = min(safeHh, safeHw * 1.24f)
+            val spanY = (safeHh - capRy).coerceAtLeast(0f)
+            val capMatrix = Matrix()
+            val capGrad = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+            val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
-            val featherPx = (max(region.bounds.width(), region.bounds.height()) * 0.16f).coerceIn(6f, 40f)
-            val contourPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.WHITE
-                style = Paint.Style.FILL
-                maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+            // Top rounded cap
+            capMatrix.setScale(capRx, capRy)
+            capMatrix.postTranslate(0f, -spanY)
+            capGrad.setLocalMatrix(capMatrix)
+            capPaint.shader = capGrad
+            canvas.save()
+            canvas.clipRect(-capRx, -safeHh, capRx, -spanY)
+            canvas.drawOval(-capRx, -spanY - capRy, capRx, -spanY + capRy, capPaint)
+            canvas.restore()
+
+            // Bottom rounded cap
+            capMatrix.setScale(capRx, capRy)
+            capMatrix.postTranslate(0f, spanY)
+            capGrad.setLocalMatrix(capMatrix)
+            canvas.save()
+            canvas.clipRect(-capRx, spanY, capRx, safeHh)
+            canvas.drawOval(-capRx, spanY - capRy, capRx, spanY + capRy, capPaint)
+            canvas.restore()
+
+            // Smooth center body matching cap profile identically at y = ±spanY
+            if (spanY > 0.5f) {
+                val bandGrad = LinearGradient(
+                    -capRx, 0f, capRx, 0f,
+                    intArrayOf(
+                        Color.TRANSPARENT,
+                        Color.argb(115, 255, 255, 255),
+                        Color.argb(228, 255, 255, 255),
+                        Color.WHITE,
+                        Color.WHITE,
+                        Color.argb(228, 255, 255, 255),
+                        Color.argb(115, 255, 255, 255),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 0.03f, 0.08f, 0.16f, 0.84f, 0.92f, 0.97f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                capPaint.shader = bandGrad
+                canvas.drawRect(-capRx, -spanY, capRx, spanY, capPaint)
             }
-            canvas.drawPath(path, contourPaint)
         } else {
-            val bounds = region.bounds
-            drawFeatheredRadialOval(
-                canvas = canvas,
-                cx = bounds.centerX(),
-                cy = bounds.centerY() - bounds.height() * 0.06f,
-                rx = (bounds.width() * 0.64f).coerceAtLeast(10f),
-                ry = (bounds.height() * 0.70f).coerceAtLeast(12f),
-                angleDeg = region.headEulerAngleZ
-            )
-        }
-    }
-
-    private fun drawFeatheredRadialOval(
-        canvas: Canvas,
-        cx: Float,
-        cy: Float,
-        rx: Float,
-        ry: Float,
-        angleDeg: Float = 0f
-    ) {
-        val safeRx = rx.coerceAtLeast(2f)
-        val safeRy = ry.coerceAtLeast(2f)
-        val gradient = RadialGradient(
-            0f,
-            0f,
-            1f,
-            intArrayOf(
-                Color.WHITE,
-                Color.argb(252, 255, 255, 255),
-                Color.argb(215, 255, 255, 255),
-                Color.argb(90, 255, 255, 255),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.56f, 0.76f, 0.90f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        val matrix = Matrix().apply {
-            postScale(safeRx, safeRy)
-        }
-        gradient.setLocalMatrix(matrix)
-
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            shader = gradient
-            style = Paint.Style.FILL
+            val gradient = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+            gradient.setLocalMatrix(Matrix().apply { postScale(safeHw, safeHh) })
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                shader = gradient
+                style = Paint.Style.FILL
+            }
+            canvas.drawOval(-safeHw, -safeHh, safeHw, safeHh, paint)
         }
 
-        canvas.save()
-        canvas.translate(cx, cy)
-        if (angleDeg != 0f) {
-            canvas.rotate(angleDeg)
-        }
-        canvas.drawOval(-safeRx, -safeRy, safeRx, safeRy, paint)
         canvas.restore()
     }
 

@@ -994,4 +994,70 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(0f, genericBias, 0.001f)
     }
+
+    @Test
+    fun bodyAuxiliaryBiasDetectsFemaleAttireAndHijabWhileIgnoringGenericClothing() {
+        val hijabDressBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.92f), SubjectLabelScore("Abaya", 0.82f), SubjectLabelScore("Dress", 0.78f))
+        )
+        assertTrue("Female attire/abaya must bias strongly positive, got $hijabDressBias", hijabDressBias >= 0.14f)
+
+        val suitTieBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.90f), SubjectLabelScore("Suit", 0.84f), SubjectLabelScore("Necktie", 0.79f))
+        )
+        assertTrue("Male suit/tie must bias strongly negative, got $suitTieBias", suitTieBias <= -0.14f)
+
+        val genericClothing = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.95f), SubjectLabelScore("Clothing", 0.88f), SubjectLabelScore("Outerwear", 0.80f))
+        )
+        assertEquals(0f, genericClothing, 0.001f)
+    }
+
+    @Test
+    fun shieldOverlayElongatedPillOvalHasZeroOuterFrameLeakAndZeroCorners() {
+        val w = 220
+        val h = 240
+        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val blurredBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(30, 110, 90))
+        }
+        // Vertical elongated face/head region [70..150, 40..200] (80x160)
+        val rect = RectF(70f, 40f, 150f, 200f)
+
+        ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = rect,
+            viewW = w.toFloat(),
+            viewH = h.toFloat(),
+            blurredBmp = blurredBmp,
+            baseColor = Color.rgb(18, 28, 30),
+            centerAlpha = 240,
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            },
+            fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG),
+            srcRect = Rect(),
+            gradMatrix = Matrix(),
+            isHorizontalBand = false,
+            angleDeg = 0f
+        )
+
+        // Core center and upper/lower body of elongated pill-oval must be solidly covered
+        assertTrue(Color.alpha(output.getPixel(110, 120)) >= 245)
+        assertTrue(Color.alpha(output.getPixel(110, 80)) >= 245)
+        assertTrue(Color.alpha(output.getPixel(110, 160)) >= 245)
+
+        // Outer ring/padding zone outside rect MUST remain 100% transparent (no square frame halo)
+        assertEquals(0, Color.alpha(output.getPixel(60, 120)))
+        assertEquals(0, Color.alpha(output.getPixel(160, 120)))
+        assertEquals(0, Color.alpha(output.getPixel(110, 30)))
+        assertEquals(0, Color.alpha(output.getPixel(110, 210)))
+        // All 4 rect corners MUST be 100% transparent
+        assertEquals(0, Color.alpha(output.getPixel(71, 41)))
+        assertEquals(0, Color.alpha(output.getPixel(149, 41)))
+        assertEquals(0, Color.alpha(output.getPixel(71, 199)))
+        assertEquals(0, Color.alpha(output.getPixel(149, 199)))
+    }
 }

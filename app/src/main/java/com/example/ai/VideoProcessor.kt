@@ -201,11 +201,23 @@ object VideoProcessor {
                             streamMode = true,
                             personFilter = settings.personFilter,
                             silhouetteFallbackWhenNoFaces = hadTrackedBefore &&
-                                settings.personFilter == PersonFilter.WOMEN_AND_MEN
+                                (settings.personFilter == PersonFilter.WOMEN_AND_MEN ||
+                                    settings.personFilter == PersonFilter.WOMEN_ONLY)
                         )
 
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
-                            genderStabilizer.stabilize(region, idx)
+                            val stabilized = genderStabilizer.stabilize(region, idx)
+                            if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
+                                when (stabilized.gender) {
+                                    com.example.domain.model.DetectedGender.FEMALE ->
+                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, 0.62f))
+                                    com.example.domain.model.DetectedGender.MALE ->
+                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, 0.38f))
+                                    com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
+                                }
+                            } else {
+                                stabilized
+                            }
                         }
                         val filterSelection = StrictPersonFilterEngine.filterRegions(
                             regions = stabilizedFaces,

@@ -33,6 +33,12 @@ data class GenderPrediction(
     val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f,
     val viewsConsistent: Boolean = true
 ) {
+    val isAmbiguous: Boolean
+        get() = !hasModelScore ||
+            gender == DetectedGender.UNKNOWN ||
+            !viewsConsistent ||
+            femaleConfidence in 0.39f..0.61f
+
     fun matchesFilter(personFilter: PersonFilter): Boolean {
         if (!hasModelScore || gender == DetectedGender.UNKNOWN) return false
         val dummyRegion = DetectedFaceRegion(

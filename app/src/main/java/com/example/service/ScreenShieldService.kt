@@ -12,10 +12,10 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ComposeShader
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
@@ -73,9 +73,11 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class ScreenShieldService : Service() {
 
@@ -408,7 +410,8 @@ class ScreenShieldService : Service() {
                         streamMode = true,
                         personFilter = activeSettings.personFilter,
                         silhouetteFallbackWhenNoFaces = hadActive &&
-                            activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
+                            (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN ||
+                                activeSettings.personFilter == PersonFilter.WOMEN_ONLY),
                         occludedNormalizedRegions = activeNormalizedRegions
                     )
 
@@ -435,7 +438,18 @@ class ScreenShieldService : Service() {
                     }
 
                     val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
-                        genderStabilizer.stabilize(region, idx)
+                        val stabilized = genderStabilizer.stabilize(region, idx)
+                        if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
+                            when (stabilized.gender) {
+                                com.example.domain.model.DetectedGender.FEMALE ->
+                                    stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, 0.62f))
+                                com.example.domain.model.DetectedGender.MALE ->
+                                    stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, 0.38f))
+                                com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
+                            }
+                        } else {
+                            stabilized
+                        }
                     }
                     val filterSelection = StrictPersonFilterEngine.filterRegions(
                         regions = stabilizedRegions,
@@ -726,27 +740,64 @@ object ShieldOverlayRenderer {
         angleDeg: Float = 0f
     ) {
         if (rect.width() <= 1f || rect.height() <= 1f) return
-        val saveCount = canvas.saveLayer(
-            RectF(rect).apply { inset(-max(rect.width(), rect.height()) * 0.35f, -max(rect.width(), rect.height()) * 0.35f) },
-            null
+
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val safeHw = (rect.width() * 0.485f).coerceAtLeast(2f)
+        val safeHh = (rect.height() * 0.485f).coerceAtLeast(2f)
+        val effectiveAngle = if (isHorizontalBand) angleDeg else 0f
+
+        val capRx: Float
+        val capRy: Float
+        if (safeHw > safeHh * 1.18f) {
+            capRx = min(safeHw, safeHh * 1.24f)
+            capRy = safeHh
+        } else if (safeHh > safeHw * 1.18f) {
+            capRx = safeHw
+            capRy = min(safeHh, safeHw * 1.24f)
+        } else {
+            capRx = safeHw
+            capRy = safeHh
+        }
+
+        val rad = Math.toRadians(effectiveAngle.toDouble())
+        val cosA = abs(cos(rad)).toFloat()
+        val sinA = abs(sin(rad)).toFloat()
+        val rotHalfW = safeHw * cosA + safeHh * sinA + 1f
+        val rotHalfH = safeHw * sinA + safeHh * cosA + 1f
+        val maxW = if (viewW > 0f) viewW else cx + rotHalfW
+        val maxH = if (viewH > 0f) viewH else cy + rotHalfH
+        val layerRect = RectF(
+            (cx - rotHalfW).coerceAtLeast(0f),
+            (cy - rotHalfH).coerceAtLeast(0f),
+            (cx + rotHalfW).coerceAtMost(maxW),
+            (cy + rotHalfH).coerceAtMost(maxH)
         )
+        if (layerRect.width() <= 1f || layerRect.height() <= 1f) return
+
+        val pillPath = Path().apply {
+            addRoundRect(RectF(-safeHw, -safeHh, safeHw, safeHh), capRx, capRy, Path.Direction.CW)
+        }
+        if (effectiveAngle != 0f || cx != 0f || cy != 0f) {
+            gradMatrix.reset()
+            if (effectiveAngle != 0f) gradMatrix.postRotate(effectiveAngle)
+            gradMatrix.postTranslate(cx, cy)
+            pillPath.transform(gradMatrix)
+        }
+
+        val saveCount = canvas.saveLayer(layerRect, null)
         try {
+            canvas.save()
+            canvas.clipPath(pillPath)
+
             if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
-                val padX = rect.width() * 0.25f
-                val padY = rect.height() * 0.25f
-                val dstRect = RectF(
-                    (rect.left - padX).coerceAtLeast(0f),
-                    (rect.top - padY).coerceAtLeast(0f),
-                    (rect.right + padX).coerceAtMost(viewW),
-                    (rect.bottom + padY).coerceAtMost(viewH)
-                )
                 srcRect.set(
-                    ((dstRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
-                    ((dstRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
-                    ((dstRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
-                    ((dstRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
+                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
+                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
+                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
+                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
                 )
-                canvas.drawBitmap(blurredBmp, srcRect, dstRect, bitmapPaint)
+                canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
             } else {
                 fallbackPaint.color = Color.argb(
                     centerAlpha.coerceIn(0, 255),
@@ -754,78 +805,119 @@ object ShieldOverlayRenderer {
                     Color.green(baseColor),
                     Color.blue(baseColor)
                 )
-                canvas.drawRect(rect, fallbackPaint)
+                canvas.drawRect(layerRect, fallbackPaint)
             }
 
-            if (isHorizontalBand) {
-                val cx = rect.centerX()
-                val cy = rect.centerY()
-                val safeHw = (rect.width() * 0.5f).coerceAtLeast(6f)
-                val safeHh = (rect.height() * 0.5f).coerceAtLeast(4f)
-                val horizGrad = LinearGradient(
-                    -safeHw,
-                    0f,
-                    safeHw,
-                    0f,
-                    intArrayOf(
-                        Color.TRANSPARENT,
-                        Color.argb(200, 255, 255, 255),
-                        Color.WHITE,
-                        Color.WHITE,
-                        Color.argb(200, 255, 255, 255),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0.02f, 0.16f, 0.26f, 0.74f, 0.84f, 0.98f),
-                    Shader.TileMode.CLAMP
-                )
-                val vertGrad = LinearGradient(
-                    0f,
-                    -safeHh,
-                    0f,
-                    safeHh,
-                    intArrayOf(
-                        Color.TRANSPARENT,
-                        Color.argb(205, 255, 255, 255),
-                        Color.WHITE,
-                        Color.WHITE,
-                        Color.argb(205, 255, 255, 255),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0.03f, 0.22f, 0.34f, 0.66f, 0.78f, 0.97f),
-                    Shader.TileMode.CLAMP
-                )
-                maskDstInPaint.shader = ComposeShader(horizGrad, vertGrad, PorterDuff.Mode.MULTIPLY)
-                canvas.save()
-                canvas.translate(cx, cy)
-                if (angleDeg != 0f) {
-                    canvas.rotate(angleDeg)
-                }
-                canvas.drawRect(-safeHw, -safeHh, safeHw, safeHh, maskDstInPaint)
-                canvas.restore()
-            } else {
-                val rx = (rect.width() * 0.485f).coerceAtLeast(2f)
-                val ry = (rect.height() * 0.485f).coerceAtLeast(2f)
-                val ovalGrad = RadialGradient(
-                    0f,
-                    0f,
-                    1f,
-                    intArrayOf(
-                        Color.WHITE,
-                        Color.argb(252, 255, 255, 255),
-                        Color.argb(215, 255, 255, 255),
-                        Color.argb(95, 255, 255, 255),
-                        Color.TRANSPARENT
-                    ),
-                    floatArrayOf(0f, 0.56f, 0.76f, 0.90f, 1f),
-                    Shader.TileMode.CLAMP
-                )
+            val colors = intArrayOf(
+                Color.WHITE,
+                Color.WHITE,
+                Color.argb(232, 255, 255, 255),
+                Color.argb(120, 255, 255, 255),
+                Color.TRANSPARENT
+            )
+            val stops = floatArrayOf(0f, 0.68f, 0.84f, 0.94f, 1f)
+
+            canvas.save()
+            canvas.translate(cx, cy)
+            if (effectiveAngle != 0f) {
+                canvas.rotate(effectiveAngle)
+            }
+
+            if (safeHw > safeHh * 1.18f) {
+                val spanX = (safeHw - capRx).coerceAtLeast(0f)
+                val capGrad = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+
                 gradMatrix.reset()
-                gradMatrix.postScale(rx, ry)
-                gradMatrix.postTranslate(rect.centerX(), rect.centerY())
+                gradMatrix.setScale(capRx, capRy)
+                gradMatrix.postTranslate(-spanX, 0f)
+                capGrad.setLocalMatrix(gradMatrix)
+                maskDstInPaint.shader = capGrad
+                canvas.save()
+                canvas.clipRect(-safeHw, -capRy, -spanX, capRy)
+                canvas.drawOval(-spanX - capRx, -capRy, -spanX + capRx, capRy, maskDstInPaint)
+                canvas.restore()
+
+                gradMatrix.reset()
+                gradMatrix.setScale(capRx, capRy)
+                gradMatrix.postTranslate(spanX, 0f)
+                capGrad.setLocalMatrix(gradMatrix)
+                maskDstInPaint.shader = capGrad
+                canvas.save()
+                canvas.clipRect(spanX, -capRy, safeHw, capRy)
+                canvas.drawOval(spanX - capRx, -capRy, spanX + capRx, capRy, maskDstInPaint)
+                canvas.restore()
+
+                if (spanX > 0.5f) {
+                    maskDstInPaint.shader = LinearGradient(
+                        0f, -capRy, 0f, capRy,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            Color.argb(120, 255, 255, 255),
+                            Color.argb(232, 255, 255, 255),
+                            Color.WHITE,
+                            Color.WHITE,
+                            Color.argb(232, 255, 255, 255),
+                            Color.argb(120, 255, 255, 255),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.03f, 0.08f, 0.16f, 0.84f, 0.92f, 0.97f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(-spanX, -capRy, spanX, capRy, maskDstInPaint)
+                }
+            } else if (safeHh > safeHw * 1.18f) {
+                val spanY = (safeHh - capRy).coerceAtLeast(0f)
+                val capGrad = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+
+                gradMatrix.reset()
+                gradMatrix.setScale(capRx, capRy)
+                gradMatrix.postTranslate(0f, -spanY)
+                capGrad.setLocalMatrix(gradMatrix)
+                maskDstInPaint.shader = capGrad
+                canvas.save()
+                canvas.clipRect(-capRx, -safeHh, capRx, -spanY)
+                canvas.drawOval(-capRx, -spanY - capRy, capRx, -spanY + capRy, maskDstInPaint)
+                canvas.restore()
+
+                gradMatrix.reset()
+                gradMatrix.setScale(capRx, capRy)
+                gradMatrix.postTranslate(0f, spanY)
+                capGrad.setLocalMatrix(gradMatrix)
+                maskDstInPaint.shader = capGrad
+                canvas.save()
+                canvas.clipRect(-capRx, spanY, capRx, safeHh)
+                canvas.drawOval(-capRx, spanY - capRy, capRx, spanY + capRy, maskDstInPaint)
+                canvas.restore()
+
+                if (spanY > 0.5f) {
+                    maskDstInPaint.shader = LinearGradient(
+                        -capRx, 0f, capRx, 0f,
+                        intArrayOf(
+                            Color.TRANSPARENT,
+                            Color.argb(120, 255, 255, 255),
+                            Color.argb(232, 255, 255, 255),
+                            Color.WHITE,
+                            Color.WHITE,
+                            Color.argb(232, 255, 255, 255),
+                            Color.argb(120, 255, 255, 255),
+                            Color.TRANSPARENT
+                        ),
+                        floatArrayOf(0f, 0.03f, 0.08f, 0.16f, 0.84f, 0.92f, 0.97f, 1f),
+                        Shader.TileMode.CLAMP
+                    )
+                    canvas.drawRect(-capRx, -spanY, capRx, spanY, maskDstInPaint)
+                }
+            } else {
+                val ovalGrad = RadialGradient(0f, 0f, 1f, colors, stops, Shader.TileMode.CLAMP)
+                gradMatrix.reset()
+                gradMatrix.setScale(safeHw, safeHh)
                 ovalGrad.setLocalMatrix(gradMatrix)
                 maskDstInPaint.shader = ovalGrad
-                canvas.drawRect(rect, maskDstInPaint)
+                canvas.drawOval(-safeHw, -safeHh, safeHw, safeHh, maskDstInPaint)
             }
+
+            canvas.restore()
+            canvas.restore()
             maskDstInPaint.shader = null
         } finally {
             canvas.restoreToCount(saveCount)

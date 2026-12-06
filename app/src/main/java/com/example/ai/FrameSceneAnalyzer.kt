@@ -138,7 +138,18 @@ class FrameSceneAnalyzer(
         }
 
         val stabilizedRegions = rawRegions.mapIndexed { index, region ->
-            stabilizer.stabilize(region, index)
+            val stabilized = stabilizer.stabilize(region, index)
+            if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
+                when (stabilized.gender) {
+                    com.example.domain.model.DetectedGender.FEMALE ->
+                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, minFemaleConfidence))
+                    com.example.domain.model.DetectedGender.MALE ->
+                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, maxFemaleConfidenceForMale))
+                    com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
+                }
+            } else {
+                stabilized
+            }
         }
 
         val filtered = StrictPersonFilterEngine.filterRegions(
