@@ -207,9 +207,28 @@ class GhaddViewModel(
         }
     }
 
+    fun setAutoTriggerProtectedApps(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateAutoTriggerProtectedApps(enabled)
+        }
+    }
+
     fun getAppIcon(packageName: String): Drawable? = protectedAppsRepo.loadAppIcon(packageName)
 
     fun launchProtectedApp(packageName: String) {
+        val activeSettings = settings.value
+        val matchingEntry = _protectedApps.value.firstOrNull { it.installedPackage == packageName }
+        val shouldAutoTrigger = activeSettings.autoTriggerProtectedApps &&
+            (matchingEntry == null || matchingEntry.isEnabled)
+
+        if (shouldAutoTrigger) {
+            val currentStatus = ScreenShieldService.status.value
+            if (currentStatus is ScreenShieldStatus.Active && currentStatus.isPaused) {
+                ScreenShieldService.togglePause(appContext)
+                _uiMessages.tryEmit("تم استئناف درع غضّ البصر تلقائياً قبل فتح ${matchingEntry?.displayNameAr ?: "التطبيق"}.")
+            }
+        }
+
         val launched = protectedAppsRepo.launchInstalledApp(packageName)
         if (!launched) {
             _uiMessages.tryEmit("تعذر فتح التطبيق المختار.")
@@ -260,6 +279,13 @@ class GhaddViewModel(
         viewModelScope.launch {
             settingsRepo.updateBlurIntensity(intensity)
             rerenderCurrentImageIfReady(intensity = intensity)
+        }
+    }
+
+    fun setGrayscaleBlur(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateGrayscaleBlur(enabled)
+            rerenderCurrentImageIfReady(grayscale = enabled)
         }
     }
 
@@ -315,7 +341,8 @@ class GhaddViewModel(
                         detection = detection,
                         style = activeSettings.blurStyle,
                         target = activeSettings.blurTarget,
-                        intensity = activeSettings.blurIntensity
+                        intensity = activeSettings.blurIntensity,
+                        grayscale = activeSettings.grayscaleBlur
                     )
                 }
 
@@ -364,7 +391,8 @@ class GhaddViewModel(
                 detection = detection,
                 style = activeSettings.blurStyle,
                 target = target,
-                intensity = activeSettings.blurIntensity
+                intensity = activeSettings.blurIntensity,
+                grayscale = activeSettings.grayscaleBlur
             )
         }
         cachedDetection = detection
@@ -380,7 +408,8 @@ class GhaddViewModel(
 
     private suspend fun rerenderCurrentImageIfReady(
         style: BlurStyle = settings.value.blurStyle,
-        intensity: Float = settings.value.blurIntensity
+        intensity: Float = settings.value.blurIntensity,
+        grayscale: Boolean = settings.value.grayscaleBlur
     ) {
         val current = _imageStudioState.value as? ImageStudioState.Ready ?: return
         val target = cachedTargetUsed ?: settings.value.blurTarget
@@ -390,7 +419,8 @@ class GhaddViewModel(
                 detection = current.detection,
                 style = style,
                 target = target,
-                intensity = intensity
+                intensity = intensity,
+                grayscale = grayscale
             )
         }
         _imageStudioState.value = current.copy(
@@ -531,7 +561,14 @@ class GhaddViewModel(
     private val _liveVideoOverlayBitmap = MutableStateFlow<Bitmap?>(null)
     val liveVideoOverlayBitmap: StateFlow<Bitmap?> = _liveVideoOverlayBitmap.asStateFlow()
 
+    @Volatile
     private var isLiveVideoScanning = false
+    private var lastLiveNonEmptyMs = 0L
+    private var lastLiveInferMs = 0L
+    private var liveConsecutiveSkips = 0
+    private var lastBrowserNonEmptyMs = 0L
+    private var lastBrowserInferMs = 0L
+    private var browserConsecutiveSkips = 0
     private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val browserTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
@@ -541,6 +578,8 @@ class GhaddViewModel(
         liveVideoTracker.reset()
         liveVideoSceneAnalyzer.reset()
         detector.resetTrackingState()
+        lastLiveNonEmptyMs = 0L
+        liveConsecutiveSkips = 0
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -553,13 +592,30 @@ class GhaddViewModel(
         isLiveVideoScanning = true
         viewModelScope.launch {
             try {
-                val sceneChange = liveVideoSceneAnalyzer.analyze(frameBitmap)
-                if (sceneChange == SceneChangeType.STATIC && _liveVideoOverlayBitmap.value != null) {
+                val nowMs = System.nanoTime() / 1_000_000L
+                val activeSettings = settings.value
+                val sceneChange = withContext(Dispatchers.Default) {
+                    liveVideoSceneAnalyzer.analyze(frameBitmap)
+                }
+                val isStaticHold = sceneChange == SceneChangeType.STATIC && _liveVideoOverlayBitmap.value != null
+                val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                    _liveVideoRegions.value.isNotEmpty() &&
+                    lastLiveInferMs > 125L &&
+                    liveConsecutiveSkips < 2
+
+                if (isStaticHold || shouldSmartSkip) {
+                    if (shouldSmartSkip) {
+                        liveConsecutiveSkips++
+                        liveVideoTracker.refreshHold(nowMs)
+                    } else {
+                        liveConsecutiveSkips = 0
+                    }
                     return@launch
                 }
 
-                val activeSettings = settings.value
+                liveConsecutiveSkips = 0
                 val hadOverlay = _liveVideoOverlayBitmap.value != null
+                val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = frameBitmap,
                     target = activeSettings.blurTarget,
@@ -568,6 +624,7 @@ class GhaddViewModel(
                     personFilter = activeSettings.personFilter,
                     silhouetteFallbackWhenNoFaces = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
+                lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
 
                 val extracted = PersonMotionTracker.extractTargetBounds(
                     result = result,
@@ -588,10 +645,21 @@ class GhaddViewModel(
                 if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
                     liveVideoTracker.reset()
                 }
-                val tracked = liveVideoTracker.update(normalized)
-                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
+                val tracked = liveVideoTracker.update(normalized, nowMs)
+                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                 val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
-                val predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                var predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+
+                if (predicted.isNotEmpty()) {
+                    lastLiveNonEmptyMs = nowMs
+                } else if (hadOverlay &&
+                    _liveVideoRegions.value.isNotEmpty() &&
+                    sceneChange != SceneChangeType.SCENE_CUT &&
+                    result.rejectedFaceBounds.isEmpty() &&
+                    (nowMs - lastLiveNonEmptyMs) < PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS
+                ) {
+                    predicted = _liveVideoRegions.value
+                }
 
                 val overlay = withContext(Dispatchers.Default) {
                     BlurRenderer.renderSelectiveOverlayOnly(
@@ -600,7 +668,8 @@ class GhaddViewModel(
                         style = activeSettings.blurStyle,
                         target = activeSettings.blurTarget,
                         intensity = activeSettings.blurIntensity,
-                        trackedNormalizedRegions = predicted
+                        trackedNormalizedRegions = predicted,
+                        grayscale = activeSettings.grayscaleBlur
                     )
                 }
                 result.maskBitmap?.recycle()
@@ -622,13 +691,30 @@ class GhaddViewModel(
         currentBrowserScanJob = viewModelScope.launch {
             _browserIsScanning.value = true
             try {
-                val sceneChange = browserSceneAnalyzer.analyze(snapshotBitmap)
-                if (sceneChange == SceneChangeType.STATIC && _browserOverlayBitmap.value != null) {
+                val nowMs = System.nanoTime() / 1_000_000L
+                val activeSettings = settings.value
+                val sceneChange = withContext(Dispatchers.Default) {
+                    browserSceneAnalyzer.analyze(snapshotBitmap)
+                }
+                val isStaticHold = sceneChange == SceneChangeType.STATIC && _browserOverlayBitmap.value != null
+                val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                    _browserRegions.value.isNotEmpty() &&
+                    lastBrowserInferMs > 160L &&
+                    browserConsecutiveSkips < 2
+
+                if (isStaticHold || shouldSmartSkip) {
+                    if (shouldSmartSkip) {
+                        browserConsecutiveSkips++
+                        browserTracker.refreshHold(nowMs)
+                    } else {
+                        browserConsecutiveSkips = 0
+                    }
                     return@launch
                 }
 
-                val activeSettings = settings.value
+                browserConsecutiveSkips = 0
                 val hadOverlay = _browserOverlayBitmap.value != null
+                val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = snapshotBitmap,
                     target = activeSettings.blurTarget,
@@ -637,6 +723,7 @@ class GhaddViewModel(
                     personFilter = activeSettings.personFilter,
                     silhouetteFallbackWhenNoFaces = hadOverlay && activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                 )
+                lastBrowserInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
 
                 val extracted = PersonMotionTracker.extractTargetBounds(
                     result = result,
@@ -657,10 +744,32 @@ class GhaddViewModel(
                 if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
                     browserTracker.reset()
                 }
-                val tracked = browserTracker.update(normalized)
-                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.14f
+                val tracked = browserTracker.update(normalized, nowMs)
+                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                 val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.55f, padRatio = padRatio) }
-                val rects = predictedNorm.map { pred ->
+
+                val finalPredictedNorm = if (predictedNorm.isNotEmpty()) {
+                    lastBrowserNonEmptyMs = nowMs
+                    predictedNorm
+                } else if (hadOverlay &&
+                    _browserRegions.value.isNotEmpty() &&
+                    sceneChange != SceneChangeType.SCENE_CUT &&
+                    result.rejectedFaceBounds.isEmpty() &&
+                    (nowMs - lastBrowserNonEmptyMs) < PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS
+                ) {
+                    _browserRegions.value.map { r ->
+                        RectF(
+                            (r.left / viewWidth.coerceAtLeast(1)).coerceIn(0f, 1f),
+                            (r.top / viewHeight.coerceAtLeast(1)).coerceIn(0f, 1f),
+                            (r.right / viewWidth.coerceAtLeast(1)).coerceIn(0f, 1f),
+                            (r.bottom / viewHeight.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+
+                val rects = finalPredictedNorm.map { pred ->
                     RectF(
                         pred.left * viewWidth,
                         pred.top * viewHeight,
@@ -676,7 +785,8 @@ class GhaddViewModel(
                         style = activeSettings.blurStyle,
                         target = activeSettings.blurTarget,
                         intensity = activeSettings.blurIntensity,
-                        trackedNormalizedRegions = predictedNorm
+                        trackedNormalizedRegions = finalPredictedNorm,
+                        grayscale = activeSettings.grayscaleBlur
                     )
                 }
                 result.maskBitmap?.recycle()

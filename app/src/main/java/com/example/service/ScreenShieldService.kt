@@ -12,6 +12,8 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -255,7 +257,7 @@ class ScreenShieldService : Service() {
         screenDensity = metrics.densityDpi
 
         val maxSide = max(screenWidth, screenHeight).toFloat()
-        val scale = (760f / maxSide).coerceAtMost(1f)
+        val scale = (640f / maxSide).coerceAtMost(1f)
         captureWidth = ((screenWidth * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
         captureHeight = ((screenHeight * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
     }
@@ -345,268 +347,353 @@ class ScreenShieldService : Service() {
             var lastFilter = initSettings.personFilter
             var lastTarget = initSettings.blurTarget
             var lastRenderedStyle = initSettings.blurStyle
+            var lastRenderedIntensity = initSettings.blurIntensity
+            var lastRenderedGrayscale = initSettings.grayscaleBlur
+            var lastNonEmptyDetectionMs = 0L
+            var lastInferLatencyMs = 0L
+            var consecutiveHeavySkips = 0
 
             while (isActive) {
-                val activeSettings = currentSettings
-                val filterChanged = activeSettings.personFilter != lastFilter
-                val targetChanged = activeSettings.blurTarget != lastTarget
-                if (filterChanged || targetChanged) {
-                    lastFilter = activeSettings.personFilter
-                    lastTarget = activeSettings.blurTarget
-                    motionTracker.reset()
-                    haloTracker.reset()
-                    genderStabilizer.clear()
-                    detector.resetTrackingState()
-                    hasActiveDetections = false
-                    activeNormalizedRegions = emptyList()
-                    mainHandler.post { overlayView?.clearOverlay() }
-                }
-
-                if (isPaused) {
-                    delay(120L)
-                    continue
-                }
-
-                val signal = CompletableDeferred<Unit>()
-                frameSignal = signal
-                withTimeoutOrNull(14L) {
-                    signal.await()
-                }
-
-                val frameBitmap = acquireLatestFrameBitmap()
-                if (frameBitmap == null) {
-                    delay(12L)
-                    continue
-                }
-
-                val loopStart = SystemClock.elapsedRealtime()
-                try {
-                    val sceneChange = if (hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
-                        passiveOutsideAnalyzer.analyzeOutsideRegions(frameBitmap, activeNormalizedRegions)
-                    } else {
-                        sceneAnalyzer.analyze(frameBitmap)
-                    }
-                    val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT
-
-                    if (isFullSceneCut && hasActiveDetections) {
+                    val activeSettings = currentSettings
+                    val filterChanged = activeSettings.personFilter != lastFilter
+                    val targetChanged = activeSettings.blurTarget != lastTarget
+                    if (filterChanged || targetChanged) {
+                        lastFilter = activeSettings.personFilter
+                        lastTarget = activeSettings.blurTarget
                         motionTracker.reset()
                         haloTracker.reset()
                         genderStabilizer.clear()
                         detector.resetTrackingState()
                         hasActiveDetections = false
                         activeNormalizedRegions = emptyList()
+                        lastNonEmptyDetectionMs = 0L
+                        consecutiveHeavySkips = 0
                         mainHandler.post { overlayView?.clearOverlay() }
-                        delay(14L)
+                    }
+
+                    if (isPaused) {
+                        delay(120L)
                         continue
                     }
 
-                    if (sceneChange == SceneChangeType.STATIC && hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
-                        val held = motionTracker.refreshHold(loopStart)
-                        val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
-                        val heldNorm = held.map { it.predictedBounds(leadScale = 0.55f, padRatio = padRatio) }
-                        activeNormalizedRegions = heldNorm
+                    val signal = CompletableDeferred<Unit>()
+                    frameSignal = signal
+                    withTimeoutOrNull(14L) {
+                        signal.await()
+                    }
+
+                    val frameBitmap = acquireLatestFrameBitmap()
+                    if (frameBitmap == null) {
+                        delay(12L)
+                        continue
+                    }
+
+                    val loopStart = SystemClock.elapsedRealtime()
+                    try {
+                        val sceneChange = if (hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
+                            passiveOutsideAnalyzer.analyzeOutsideRegions(frameBitmap, activeNormalizedRegions)
+                        } else {
+                            sceneAnalyzer.analyze(frameBitmap)
+                        }
+                        val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT
+
+                        if (isFullSceneCut && hasActiveDetections) {
+                            motionTracker.reset()
+                            haloTracker.reset()
+                            genderStabilizer.clear()
+                            detector.resetTrackingState()
+                            hasActiveDetections = false
+                            activeNormalizedRegions = emptyList()
+                            lastNonEmptyDetectionMs = 0L
+                            consecutiveHeavySkips = 0
+                            mainHandler.post { overlayView?.clearOverlay() }
+                            delay(14L)
+                            continue
+                        }
+
+                        val styleChangedOnStatic = activeSettings.blurStyle != lastRenderedStyle ||
+                            abs(activeSettings.blurIntensity - lastRenderedIntensity) > 0.04f ||
+                            activeSettings.grayscaleBlur != lastRenderedGrayscale
+
+                        val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) {
+                            0.08f
+                        } else {
+                            PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
+                        }
+                        val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.78f else 0.76f
+                        val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
+
+                        val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
+                            hasActiveDetections &&
+                            activeNormalizedRegions.isNotEmpty() &&
+                            lastInferLatencyMs > (activeSettings.powerProfile.shieldIntervalMs * 1.45f) &&
+                            consecutiveHeavySkips < 2
+
+                        if ((sceneChange == SceneChangeType.STATIC || shouldSmartSkipForLoad) &&
+                            hasActiveDetections &&
+                            activeNormalizedRegions.isNotEmpty()
+                        ) {
+                            if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
+                            val held = motionTracker.refreshHold(loopStart)
+                            val heldNorm = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                                .ifEmpty { activeNormalizedRegions }
+                            activeNormalizedRegions = heldNorm
+                            val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
+                            val refreshedStyled = if (styleChangedOnStatic && !isSolidStyle) {
+                                BlurRenderer.createStyledBackgroundLayer(
+                                    source = frameBitmap,
+                                    style = activeSettings.blurStyle,
+                                    intensity = activeSettings.blurIntensity
+                                )
+                            } else {
+                                null
+                            }
+                            if (styleChangedOnStatic || shouldSmartSkipForLoad) {
+                                lastRenderedStyle = activeSettings.blurStyle
+                                lastRenderedIntensity = activeSettings.blurIntensity
+                                lastRenderedGrayscale = activeSettings.grayscaleBlur
+                                val angles = List(heldNorm.size) { 0f }
+                                mainHandler.post {
+                                    val view = overlayView
+                                    if (view == null) {
+                                        if (refreshedStyled != null && !refreshedStyled.isRecycled) {
+                                            refreshedStyled.recycle()
+                                        }
+                                    } else {
+                                        view.updateTargets(
+                                            normalizedRects = heldNorm,
+                                            anglesDeg = angles,
+                                            isHorizontalBand = isBand,
+                                            blurStyle = lastRenderedStyle,
+                                            blurIntensity = lastRenderedIntensity,
+                                            grayscaleBlur = lastRenderedGrayscale,
+                                            styledBitmap = refreshedStyled,
+                                            keepExistingBitmapIfNull = !isSolidStyle && refreshedStyled == null
+                                        )
+                                    }
+                                }
+                            }
+                            _status.value = ScreenShieldStatus.Active(
+                                isPaused = false,
+                                detectedRegions = heldNorm.size,
+                                lastScanMs = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
+                            )
+                            delay(if (shouldSmartSkipForLoad) 12L else 18L)
+                            continue
+                        }
+
+                        consecutiveHeavySkips = 0
+                        val hadActive = hasActiveDetections
+                        val inferStart = SystemClock.elapsedRealtime()
+                        val rawDetection = detector.detect(
+                            bitmap = frameBitmap,
+                            target = activeSettings.blurTarget,
+                            powerProfile = activeSettings.powerProfile,
+                            streamMode = true,
+                            personFilter = activeSettings.personFilter,
+                            silhouetteFallbackWhenNoFaces = hadActive,
+                            occludedNormalizedRegions = activeNormalizedRegions
+                        )
+                        lastInferLatencyMs = (SystemClock.elapsedRealtime() - inferStart).coerceAtLeast(1L)
+
+                        val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
+                        val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
+                        val rawFaceNorm = rawDetection.faceRegions.map { r ->
+                            RectF(
+                                (r.bounds.left / fw).coerceIn(0f, 1f),
+                                (r.bounds.top / fh).coerceIn(0f, 1f),
+                                (r.bounds.right / fw).coerceIn(0f, 1f),
+                                (r.bounds.bottom / fh).coerceIn(0f, 1f)
+                            )
+                        }
+                        val overlapsOrNearPreviousOnCut = activeNormalizedRegions.any { prev ->
+                            rawFaceNorm.any { curr ->
+                                val dist = kotlin.math.hypot(
+                                    (prev.centerX() - curr.centerX()).toDouble(),
+                                    (prev.centerY() - curr.centerY()).toDouble()
+                                )
+                                RectF.intersects(prev, curr) || dist < 0.38
+                            }
+                        }
+                        if (isFullSceneCut && (!overlapsOrNearPreviousOnCut || rawDetection.rejectedFaceBounds.isNotEmpty())) {
+                            motionTracker.reset()
+                            haloTracker.reset()
+                            genderStabilizer.clear()
+                            hasActiveDetections = false
+                            activeNormalizedRegions = emptyList()
+                            lastNonEmptyDetectionMs = 0L
+                            mainHandler.post { overlayView?.clearOverlay() }
+                        }
+
+                        val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
+                            val stabilized = genderStabilizer.stabilize(region, idx)
+                            if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
+                                when (stabilized.gender) {
+                                    com.example.domain.model.DetectedGender.FEMALE ->
+                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, 0.62f))
+                                    com.example.domain.model.DetectedGender.MALE ->
+                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, 0.38f))
+                                    com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
+                                }
+                            } else {
+                                stabilized
+                            }
+                        }
+                        val filterSelection = StrictPersonFilterEngine.filterRegions(
+                            regions = stabilizedRegions,
+                            personFilter = activeSettings.personFilter
+                        )
+                        val filteredRegions = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            stabilizedRegions
+                        } else {
+                            filterSelection.acceptedRegions
+                        }
+                        val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            rawDetection.rejectedFaceBounds
+                        } else {
+                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                        }
+
+                        val result = rawDetection.copy(
+                            faceRegions = filteredRegions,
+                            faceBounds = filteredRegions.map { it.bounds },
+                            detectedFacesCount = filteredRegions.size,
+                            rejectedFaceBounds = allRejected
+                        )
+
+                        val extracted = PersonMotionTracker.extractTargetBounds(
+                            result = result,
+                            target = activeSettings.blurTarget,
+                            frameWidth = frameBitmap.width,
+                            frameHeight = frameBitmap.height,
+                            allowSilhouetteFallback = hadActive &&
+                                activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
+                        )
+
+                        val rejectedNormBounds = allRejected.map { rb ->
+                            RectF(
+                                (rb.left / fw).coerceIn(0f, 1f),
+                                (rb.top / fh).coerceIn(0f, 1f),
+                                (rb.right / fw).coerceIn(0f, 1f),
+                                (rb.bottom / fh).coerceIn(0f, 1f)
+                            )
+                        }
+
+                        if (isFullSceneCut && rejectedNormBounds.isNotEmpty()) {
+                            motionTracker.reset()
+                            haloTracker.reset()
+                            genderStabilizer.clear()
+                        } else if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
+                            rejectedNormBounds.isNotEmpty()
+                        ) {
+                            motionTracker.evictTracksOverlapping(rejectedNormBounds, extracted.normalizedBounds)
+                            haloTracker.evictSignaturesOverlapping(rejectedNormBounds, extracted.normalizedBounds)
+                        }
+
+                        val boundsForTracking = if (extracted.normalizedBounds.isNotEmpty()) {
+                            extracted.normalizedBounds
+                        } else if (hadActive && activeNormalizedRegions.isNotEmpty()) {
+                            haloTracker.trackViaHalo(
+                                bitmap = frameBitmap,
+                                occludedRegions = activeNormalizedRegions,
+                                target = activeSettings.blurTarget,
+                                nowElapsedMs = loopStart
+                            )
+                        } else {
+                            emptyList()
+                        }
+
+                        val tracked = motionTracker.update(boundsForTracking, loopStart)
+                        if (extracted.normalizedBounds.isNotEmpty()) {
+                            haloTracker.updateSignatures(
+                                bitmap = frameBitmap,
+                                tracks = tracked,
+                                occludedRegions = activeNormalizedRegions,
+                                target = activeSettings.blurTarget
+                            )
+                        }
+
+                        var predictedNorm = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+
+                        // Minimum 200ms anti-flicker debounce hold when detections drop momentarily
+                        if (predictedNorm.isNotEmpty()) {
+                            lastNonEmptyDetectionMs = loopStart
+                        } else if (hadActive &&
+                            activeNormalizedRegions.isNotEmpty() &&
+                            !isFullSceneCut &&
+                            rejectedNormBounds.isEmpty() &&
+                            (loopStart - lastNonEmptyDetectionMs) < PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS
+                        ) {
+                            predictedNorm = activeNormalizedRegions
+                        }
+
+                        val shouldRenderBlurLayer = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
+                        hasActiveDetections = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
+                        activeNormalizedRegions = predictedNorm
+
+                        val styledLayer = if (shouldRenderBlurLayer && !isSolidOverlayStyle(activeSettings.blurStyle)) {
+                            BlurRenderer.createStyledBackgroundLayer(
+                                source = frameBitmap,
+                                style = activeSettings.blurStyle,
+                                intensity = activeSettings.blurIntensity
+                            )
+                        } else {
+                            null
+                        }
+                        rawDetection.maskBitmap?.recycle()
+
+                        val angles = if (isBand && extracted.eyeAnglesDeg.size == predictedNorm.size) {
+                            extracted.eyeAnglesDeg
+                        } else {
+                            List(predictedNorm.size) { 0f }
+                        }
+
+                        lastRenderedStyle = activeSettings.blurStyle
+                        lastRenderedIntensity = activeSettings.blurIntensity
+                        lastRenderedGrayscale = activeSettings.grayscaleBlur
+                        mainHandler.post {
+                            val view = overlayView
+                            if (view == null) {
+                                if (styledLayer != null && !styledLayer.isRecycled) {
+                                    styledLayer.recycle()
+                                }
+                            } else {
+                                view.updateTargets(
+                                    normalizedRects = predictedNorm,
+                                    anglesDeg = angles,
+                                    isHorizontalBand = isBand,
+                                    blurStyle = lastRenderedStyle,
+                                    blurIntensity = lastRenderedIntensity,
+                                    grayscaleBlur = lastRenderedGrayscale,
+                                    styledBitmap = styledLayer
+                                )
+                            }
+                        }
+
+                        val elapsed = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
                         _status.value = ScreenShieldStatus.Active(
                             isPaused = false,
-                            detectedRegions = heldNorm.size,
-                            lastScanMs = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
+                            detectedRegions = predictedNorm.size,
+                            lastScanMs = elapsed
                         )
-                        delay(18L)
-                        continue
-                    }
 
-                    val hadActive = hasActiveDetections
-                    val rawDetection = detector.detect(
-                        bitmap = frameBitmap,
-                        target = activeSettings.blurTarget,
-                        powerProfile = activeSettings.powerProfile,
-                        streamMode = true,
-                        personFilter = activeSettings.personFilter,
-                        silhouetteFallbackWhenNoFaces = hadActive,
-                        occludedNormalizedRegions = activeNormalizedRegions
-                    )
-
-                    val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
-                    val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
-                    val rawFaceNorm = rawDetection.faceRegions.map { r ->
-                        RectF(
-                            (r.bounds.left / fw).coerceIn(0f, 1f),
-                            (r.bounds.top / fh).coerceIn(0f, 1f),
-                            (r.bounds.right / fw).coerceIn(0f, 1f),
-                            (r.bounds.bottom / fh).coerceIn(0f, 1f)
-                        )
-                    }
-                    val overlapsOrNearPreviousOnCut = activeNormalizedRegions.any { prev ->
-                        rawFaceNorm.any { curr ->
-                            val dist = kotlin.math.hypot(
-                                (prev.centerX() - curr.centerX()).toDouble(),
-                                (prev.centerY() - curr.centerY()).toDouble()
-                            )
-                            RectF.intersects(prev, curr) || dist < 0.38
+                        val cadenceDelay = when (activeSettings.powerProfile) {
+                            PowerProfile.HIGH_PRECISION -> 10L
+                            PowerProfile.BALANCED -> 16L
+                            PowerProfile.BATTERY_SAVER -> 24L
                         }
-                    }
-                    if (isFullSceneCut && (!overlapsOrNearPreviousOnCut || rawDetection.rejectedFaceBounds.isNotEmpty())) {
-                        motionTracker.reset()
-                        haloTracker.reset()
-                        genderStabilizer.clear()
-                        hasActiveDetections = false
-                        activeNormalizedRegions = emptyList()
-                        mainHandler.post { overlayView?.clearOverlay() }
-                    }
-
-                    val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
-                        val stabilized = genderStabilizer.stabilize(region, idx)
-                        if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
-                            when (stabilized.gender) {
-                                com.example.domain.model.DetectedGender.FEMALE ->
-                                    stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, 0.62f))
-                                com.example.domain.model.DetectedGender.MALE ->
-                                    stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, 0.38f))
-                                com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
-                            }
-                        } else {
-                            stabilized
+                        delay(cadenceDelay)
+                    } finally {
+                        if (!frameBitmap.isRecycled) {
+                            frameBitmap.recycle()
                         }
-                    }
-                    val filterSelection = StrictPersonFilterEngine.filterRegions(
-                        regions = stabilizedRegions,
-                        personFilter = activeSettings.personFilter
-                    )
-                    val filteredRegions = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        stabilizedRegions
-                    } else {
-                        filterSelection.acceptedRegions
-                    }
-                    val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        rawDetection.rejectedFaceBounds
-                    } else {
-                        (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
-                    }
-
-                    val result = rawDetection.copy(
-                        faceRegions = filteredRegions,
-                        faceBounds = filteredRegions.map { it.bounds },
-                        detectedFacesCount = filteredRegions.size,
-                        rejectedFaceBounds = allRejected
-                    )
-
-                    val extracted = PersonMotionTracker.extractTargetBounds(
-                        result = result,
-                        target = activeSettings.blurTarget,
-                        frameWidth = frameBitmap.width,
-                        frameHeight = frameBitmap.height,
-                        allowSilhouetteFallback = hadActive &&
-                            activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
-                    )
-
-                    val rejectedNormBounds = allRejected.map { rb ->
-                        RectF(
-                            (rb.left / fw).coerceIn(0f, 1f),
-                            (rb.top / fh).coerceIn(0f, 1f),
-                            (rb.right / fw).coerceIn(0f, 1f),
-                            (rb.bottom / fh).coerceIn(0f, 1f)
-                        )
-                    }
-
-                    if (isFullSceneCut && rejectedNormBounds.isNotEmpty()) {
-                        motionTracker.reset()
-                        haloTracker.reset()
-                        genderStabilizer.clear()
-                    } else if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
-                        rejectedNormBounds.isNotEmpty()
-                    ) {
-                        motionTracker.evictTracksOverlapping(rejectedNormBounds, extracted.normalizedBounds)
-                        haloTracker.evictSignaturesOverlapping(rejectedNormBounds, extracted.normalizedBounds)
-                    }
-
-                    val boundsForTracking = if (extracted.normalizedBounds.isNotEmpty()) {
-                        extracted.normalizedBounds
-                    } else if (hadActive && activeNormalizedRegions.isNotEmpty()) {
-                        haloTracker.trackViaHalo(
-                            bitmap = frameBitmap,
-                            occludedRegions = activeNormalizedRegions,
-                            target = activeSettings.blurTarget,
-                            nowElapsedMs = loopStart
-                        )
-                    } else {
-                        emptyList()
-                    }
-
-                    val tracked = motionTracker.update(boundsForTracking, loopStart)
-                    if (extracted.normalizedBounds.isNotEmpty()) {
-                        haloTracker.updateSignatures(
-                            bitmap = frameBitmap,
-                            tracks = tracked,
-                            occludedRegions = activeNormalizedRegions,
-                            target = activeSettings.blurTarget
-                        )
-                    }
-
-                    val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.14f
-                    val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.78f else 0.76f
-                    val predictedNorm = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
-
-                    val shouldRenderBlurLayer = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
-                    hasActiveDetections = result.hasFilteredTargetPeople || predictedNorm.isNotEmpty()
-                    activeNormalizedRegions = predictedNorm
-
-                    val styledLayer = if (shouldRenderBlurLayer && activeSettings.blurStyle != BlurStyle.FROSTED_SOLID) {
-                        BlurRenderer.createStyledBackgroundLayer(
-                            source = frameBitmap,
-                            style = activeSettings.blurStyle,
-                            intensity = activeSettings.blurIntensity
-                        )
-                    } else {
-                        null
-                    }
-                    rawDetection.maskBitmap?.recycle()
-
-                    val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
-                    val angles = if (isBand && extracted.eyeAnglesDeg.size == predictedNorm.size) {
-                        extracted.eyeAnglesDeg
-                    } else {
-                        List(predictedNorm.size) { 0f }
-                    }
-
-                    lastRenderedStyle = activeSettings.blurStyle
-                    mainHandler.post {
-                        val view = overlayView
-                        if (view == null) {
-                            if (styledLayer != null && !styledLayer.isRecycled) {
-                                styledLayer.recycle()
-                            }
-                        } else {
-                            view.updateTargets(
-                                normalizedRects = predictedNorm,
-                                anglesDeg = angles,
-                                isHorizontalBand = isBand,
-                                blurStyle = lastRenderedStyle,
-                                blurIntensity = activeSettings.blurIntensity,
-                                styledBitmap = styledLayer
-                            )
-                        }
-                    }
-
-                    val elapsed = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
-                    _status.value = ScreenShieldStatus.Active(
-                        isPaused = false,
-                        detectedRegions = predictedNorm.size,
-                        lastScanMs = elapsed
-                    )
-
-                    val cadenceDelay = when (activeSettings.powerProfile) {
-                        PowerProfile.HIGH_PRECISION -> 10L
-                        PowerProfile.BALANCED -> 16L
-                        PowerProfile.BATTERY_SAVER -> 24L
-                    }
-                    delay(cadenceDelay)
-                } finally {
-                    if (!frameBitmap.isRecycled) {
-                        frameBitmap.recycle()
                     }
                 }
-            }
         }
     }
+
+    private fun isSolidOverlayStyle(style: BlurStyle): Boolean =
+        style == BlurStyle.FROSTED_SOLID || style == BlurStyle.SOLID_BLACK || style == BlurStyle.SOLID_GRAY
 
     private fun acquireLatestFrameBitmap(): Bitmap? {
         val reader = imageReader ?: return null
@@ -750,6 +837,34 @@ class ScreenShieldService : Service() {
 
 object ShieldOverlayRenderer {
 
+    class OverlayRenderScratch {
+        val layerRect = RectF()
+        val roundRect = RectF()
+        val roundRectPath = Path()
+        val edgeColorsInward = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(120, 255, 255, 255),
+            Color.argb(232, 255, 255, 255),
+            Color.WHITE
+        )
+        val edgeStopsInward = FloatArray(4)
+        val edgeColorsOutward = intArrayOf(
+            Color.WHITE,
+            Color.argb(232, 255, 255, 255),
+            Color.argb(120, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val edgeStopsOutward = FloatArray(4)
+        val cornerColors = intArrayOf(
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(232, 255, 255, 255),
+            Color.argb(120, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val cornerStops = FloatArray(5)
+    }
+
     fun drawBlurredRegion(
         canvas: Canvas,
         rect: RectF,
@@ -764,9 +879,12 @@ object ShieldOverlayRenderer {
         srcRect: Rect,
         gradMatrix: Matrix,
         isHorizontalBand: Boolean = false,
-        angleDeg: Float = 0f
+        angleDeg: Float = 0f,
+        scratch: OverlayRenderScratch? = null
     ) {
         if (rect.width() <= 1f || rect.height() <= 1f) return
+
+        val s = scratch ?: OverlayRenderScratch()
 
         val cx = rect.centerX()
         val cy = rect.centerY()
@@ -791,7 +909,9 @@ object ShieldOverlayRenderer {
         val rotHalfH = safeHw * sinA + safeHh * cosA + 1f
         val maxW = if (viewW > 0f) viewW else cx + rotHalfW
         val maxH = if (viewH > 0f) viewH else cy + rotHalfH
-        val layerRect = RectF(
+
+        val layerRect = s.layerRect
+        layerRect.set(
             (cx - rotHalfW).coerceAtLeast(0f),
             (cy - rotHalfH).coerceAtLeast(0f),
             (cx + rotHalfW).coerceAtMost(maxW),
@@ -799,9 +919,10 @@ object ShieldOverlayRenderer {
         )
         if (layerRect.width() <= 1f || layerRect.height() <= 1f) return
 
-        val roundRectPath = Path().apply {
-            addRoundRect(RectF(-safeHw, -safeHh, safeHw, safeHh), cr, cr, Path.Direction.CW)
-        }
+        val roundRectPath = s.roundRectPath
+        roundRectPath.reset()
+        s.roundRect.set(-safeHw, -safeHh, safeHw, safeHh)
+        roundRectPath.addRoundRect(s.roundRect, cr, cr, Path.Direction.CW)
         if (effectiveAngle != 0f || cx != 0f || cy != 0f) {
             gradMatrix.reset()
             if (effectiveAngle != 0f) gradMatrix.postRotate(effectiveAngle)
@@ -838,71 +959,62 @@ object ShieldOverlayRenderer {
                 canvas.rotate(effectiveAngle)
             }
 
-            val edgeColorsInward = intArrayOf(
-                Color.TRANSPARENT,
-                Color.argb(120, 255, 255, 255),
-                Color.argb(232, 255, 255, 255),
-                Color.WHITE
-            )
-            val edgeStopsInward = floatArrayOf(0f, 1f - mid2, 1f - mid1, 1f - solidRatio)
+            val edgeStopsInward = s.edgeStopsInward
+            edgeStopsInward[0] = 0f
+            edgeStopsInward[1] = 1f - mid2
+            edgeStopsInward[2] = 1f - mid1
+            edgeStopsInward[3] = 1f - solidRatio
 
-            val edgeColorsOutward = intArrayOf(
-                Color.WHITE,
-                Color.argb(232, 255, 255, 255),
-                Color.argb(120, 255, 255, 255),
-                Color.TRANSPARENT
-            )
-            val edgeStopsOutward = floatArrayOf(solidRatio, mid1, mid2, 1f)
+            val edgeStopsOutward = s.edgeStopsOutward
+            edgeStopsOutward[0] = solidRatio
+            edgeStopsOutward[1] = mid1
+            edgeStopsOutward[2] = mid2
+            edgeStopsOutward[3] = 1f
 
-            // 1. Solid inner core (no DST_IN needed since source alpha is kept at 100%, keeping full opacity)
-            // 2. Straight feathered edges via non-overlapping DST_IN gradients
             if (innerW > 0.2f) {
                 maskDstInPaint.shader = LinearGradient(
                     0f, -safeHh, 0f, -innerH,
-                    edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
+                    s.edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
                 )
                 canvas.drawRect(-innerW, -safeHh, innerW, -innerH, maskDstInPaint)
 
                 maskDstInPaint.shader = LinearGradient(
                     0f, innerH, 0f, safeHh,
-                    edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
+                    s.edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
                 )
                 canvas.drawRect(-innerW, innerH, innerW, safeHh, maskDstInPaint)
             }
             if (innerH > 0.2f) {
                 maskDstInPaint.shader = LinearGradient(
                     -safeHw, 0f, -innerW, 0f,
-                    edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
+                    s.edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
                 )
                 canvas.drawRect(-safeHw, -innerH, -innerW, innerH, maskDstInPaint)
 
                 maskDstInPaint.shader = LinearGradient(
                     innerW, 0f, safeHw, 0f,
-                    edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
+                    s.edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
                 )
                 canvas.drawRect(innerW, -innerH, safeHw, innerH, maskDstInPaint)
             }
 
-            // 3. Four C1-matched rounded corners
-            val cornerColors = intArrayOf(
-                Color.WHITE,
-                Color.WHITE,
-                Color.argb(232, 255, 255, 255),
-                Color.argb(120, 255, 255, 255),
-                Color.TRANSPARENT
-            )
-            val cornerStops = floatArrayOf(0f, solidRatio, mid1, mid2, 1f)
+            val cornerStops = s.cornerStops
+            cornerStops[0] = 0f
+            cornerStops[1] = solidRatio
+            cornerStops[2] = mid1
+            cornerStops[3] = mid2
+            cornerStops[4] = 1f
 
-            maskDstInPaint.shader = RadialGradient(-innerW, -innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = RadialGradient(-innerW, -innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
             canvas.drawRect(-safeHw, -safeHh, -innerW, -innerH, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(innerW, -innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = RadialGradient(innerW, -innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
             canvas.drawRect(innerW, -safeHh, safeHw, -innerH, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(-innerW, innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = RadialGradient(-innerW, innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
             canvas.drawRect(-safeHw, innerH, -innerW, safeHh, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(innerW, innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = RadialGradient(innerW, innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
             canvas.drawRect(innerW, innerH, safeHw, safeHh, maskDstInPaint)
 
             canvas.restore()
@@ -916,21 +1028,29 @@ object ShieldOverlayRenderer {
 
 private class ShieldOverlayView(context: Context) : View(context) {
 
-    private var targetRects: List<RectF> = emptyList()
-    private var displayRects: MutableList<RectF> = mutableListOf()
+    private val targetRectPool = mutableListOf<RectF>()
+    private val displayRectPool = mutableListOf<RectF>()
+    private var activeRectCount = 0
+
     private var targetAngles: List<Float> = emptyList()
     private var isBandMode: Boolean = false
     private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
     private var currentIntensity: Float = 0.78f
+    private var currentGrayscale: Boolean = false
     private var styledBitmap: Bitmap? = null
 
+    private val grayscaleFilter = ColorMatrixColorFilter(
+        ColorMatrix().apply { setSaturation(0f) }
+    )
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
     private val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val srcRect = Rect()
+    private val screenRectScratch = RectF()
     private val gradMatrix = Matrix()
+    private val renderScratch = ShieldOverlayRenderer.OverlayRenderScratch()
 
     private val animTick = Runnable { stepLerpAndInvalidate() }
 
@@ -940,29 +1060,45 @@ private class ShieldOverlayView(context: Context) : View(context) {
         isHorizontalBand: Boolean,
         blurStyle: BlurStyle,
         blurIntensity: Float,
-        styledBitmap: Bitmap?
+        grayscaleBlur: Boolean,
+        styledBitmap: Bitmap?,
+        keepExistingBitmapIfNull: Boolean = false
     ) {
-        val oldBitmap = this.styledBitmap
-        this.styledBitmap = styledBitmap
-        if (oldBitmap != null && oldBitmap !== styledBitmap && !oldBitmap.isRecycled) {
-            oldBitmap.recycle()
+        if (!keepExistingBitmapIfNull || styledBitmap != null) {
+            val oldBitmap = this.styledBitmap
+            this.styledBitmap = styledBitmap
+            if (oldBitmap != null && oldBitmap !== styledBitmap && !oldBitmap.isRecycled) {
+                oldBitmap.recycle()
+            }
         }
 
-        targetRects = normalizedRects.map { RectF(it) }
+        val newCount = normalizedRects.size
+        while (targetRectPool.size < newCount) targetRectPool.add(RectF())
+        while (displayRectPool.size < newCount) displayRectPool.add(RectF())
+
+        for (i in 0 until newCount) {
+            targetRectPool[i].set(normalizedRects[i])
+        }
+
+        val countChanged = activeRectCount != newCount
+        activeRectCount = newCount
         targetAngles = anglesDeg
         isBandMode = isHorizontalBand
         currentStyle = blurStyle
         currentIntensity = blurIntensity
+        currentGrayscale = grayscaleBlur
+        bitmapPaint.colorFilter = if (grayscaleBlur) grayscaleFilter else null
 
-        if (targetRects.isEmpty()) {
-            displayRects.clear()
+        if (activeRectCount == 0) {
             removeCallbacks(animTick)
             invalidate()
             return
         }
 
-        if (displayRects.size != targetRects.size) {
-            displayRects = targetRects.map { RectF(it) }.toMutableList()
+        if (countChanged) {
+            for (i in 0 until activeRectCount) {
+                displayRectPool[i].set(targetRectPool[i])
+            }
         } else {
             stepLerpTowardTargets()
         }
@@ -973,8 +1109,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     }
 
     fun clearOverlay() {
-        targetRects = emptyList()
-        displayRects.clear()
+        activeRectCount = 0
         val old = styledBitmap
         styledBitmap = null
         if (old != null && !old.isRecycled) old.recycle()
@@ -983,7 +1118,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     }
 
     private fun stepLerpAndInvalidate() {
-        if (targetRects.isEmpty() || displayRects.size != targetRects.size) return
+        if (activeRectCount == 0) return
         val moved = stepLerpTowardTargets()
         invalidate()
         if (moved) {
@@ -993,9 +1128,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
     private fun stepLerpTowardTargets(): Boolean {
         var anySignificantDelta = false
-        for (i in targetRects.indices) {
-            val cur = displayRects[i]
-            val dst = targetRects[i]
+        for (i in 0 until activeRectCount) {
+            val cur = displayRectPool[i]
+            val dst = targetRectPool[i]
             val delta = max(
                 max(abs(dst.left - cur.left), abs(dst.right - cur.right)),
                 max(abs(dst.top - cur.top), abs(dst.bottom - cur.bottom))
@@ -1020,30 +1155,50 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (displayRects.isEmpty()) return
+        if (activeRectCount == 0) return
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 1f || vh <= 1f) return
 
-        val baseColor = Color.rgb(22, 30, 34)
-        val centerAlpha = ((218f + currentIntensity.coerceIn(0.25f, 1f) * 37f).roundToInt()).coerceIn(218, 255)
-        val bmp = if (currentStyle == BlurStyle.FROSTED_SOLID) null else styledBitmap
+        val intensityNorm = ((currentIntensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val (baseColor, centerAlpha, useBmp) = when (currentStyle) {
+            BlurStyle.SOLID_BLACK -> Triple(
+                Color.rgb(8, 10, 12),
+                (232f + intensityNorm * 23f).roundToInt().coerceIn(232, 255),
+                null
+            )
+            BlurStyle.SOLID_GRAY -> Triple(
+                Color.rgb(108, 114, 120),
+                (224f + intensityNorm * 31f).roundToInt().coerceIn(224, 255),
+                null
+            )
+            BlurStyle.FROSTED_SOLID -> Triple(
+                Color.rgb(22, 30, 34),
+                (218f + intensityNorm * 37f).roundToInt().coerceIn(218, 255),
+                null
+            )
+            BlurStyle.GAUSSIAN, BlurStyle.PIXELATE -> Triple(
+                Color.rgb(22, 30, 34),
+                (218f + intensityNorm * 37f).roundToInt().coerceIn(218, 255),
+                styledBitmap
+            )
+        }
 
-        for (i in displayRects.indices) {
-            val n = displayRects[i]
-            val screenRect = RectF(
+        for (i in 0 until activeRectCount) {
+            val n = displayRectPool[i]
+            screenRectScratch.set(
                 (n.left * vw).coerceIn(0f, vw),
                 (n.top * vh).coerceIn(0f, vh),
                 (n.right * vw).coerceIn(0f, vw),
                 (n.bottom * vh).coerceIn(0f, vh)
             )
-            val angle = targetAngles.getOrElse(i) { 0f }
+            val angle = if (i < targetAngles.size) targetAngles[i] else 0f
             ShieldOverlayRenderer.drawBlurredRegion(
                 canvas = canvas,
-                rect = screenRect,
+                rect = screenRectScratch,
                 viewW = vw,
                 viewH = vh,
-                blurredBmp = bmp,
+                blurredBmp = useBmp,
                 baseColor = baseColor,
                 centerAlpha = centerAlpha,
                 bitmapPaint = bitmapPaint,
@@ -1052,7 +1207,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 srcRect = srcRect,
                 gradMatrix = gradMatrix,
                 isHorizontalBand = isBandMode,
-                angleDeg = angle
+                angleDeg = angle,
+                scratch = renderScratch
             )
         }
     }

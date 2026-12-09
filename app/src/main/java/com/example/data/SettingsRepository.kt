@@ -31,9 +31,11 @@ class SettingsRepository(private val context: Context) {
         val BLUR_TARGET = stringPreferencesKey("blur_target")
         val PERSON_FILTER = stringPreferencesKey("person_filter")
         val BLUR_INTENSITY = floatPreferencesKey("blur_intensity")
+        val GRAYSCALE_BLUR = booleanPreferencesKey("grayscale_blur")
         val POWER_PROFILE = stringPreferencesKey("power_profile")
         val THEME_PREF = stringPreferencesKey("theme_pref")
         val AUTO_SCAN_BROWSER = booleanPreferencesKey("auto_scan_browser")
+        val AUTO_TRIGGER_PROTECTED_APPS = booleanPreferencesKey("auto_trigger_protected_apps")
         val NON_PERSONALIZED_ADS_ONLY = booleanPreferencesKey("non_personalized_ads_only")
         val ENABLED_PROTECTED_APPS = stringSetPreferencesKey("enabled_protected_apps")
 
@@ -55,6 +57,7 @@ class SettingsRepository(private val context: Context) {
                 PersonFilter.entries.firstOrNull { it.name == name }
             } ?: PersonFilter.WOMEN_AND_MEN,
             blurIntensity = prefs[Keys.BLUR_INTENSITY]?.coerceIn(0.25f, 1.0f) ?: 0.78f,
+            grayscaleBlur = prefs[Keys.GRAYSCALE_BLUR] ?: false,
             powerProfile = prefs[Keys.POWER_PROFILE]?.let { name ->
                 PowerProfile.entries.firstOrNull { it.name == name }
             } ?: PowerProfile.BALANCED,
@@ -62,6 +65,7 @@ class SettingsRepository(private val context: Context) {
                 ThemePreference.entries.firstOrNull { it.name == name }
             } ?: ThemePreference.DARK,
             autoScanBrowser = prefs[Keys.AUTO_SCAN_BROWSER] ?: true,
+            autoTriggerProtectedApps = prefs[Keys.AUTO_TRIGGER_PROTECTED_APPS] ?: true,
             nonPersonalizedAdsOnly = prefs[Keys.NON_PERSONALIZED_ADS_ONLY] ?: false,
             enabledProtectedApps = prefs[Keys.ENABLED_PROTECTED_APPS] ?: AppSettings.DEFAULT_PROTECTED_IDS
         )
@@ -92,6 +96,10 @@ class SettingsRepository(private val context: Context) {
         context.privacyDataStore.edit { it[Keys.BLUR_INTENSITY] = intensity.coerceIn(0.25f, 1.0f) }
     }
 
+    suspend fun updateGrayscaleBlur(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.GRAYSCALE_BLUR] = enabled }
+    }
+
     suspend fun updatePowerProfile(profile: PowerProfile) {
         context.privacyDataStore.edit { it[Keys.POWER_PROFILE] = profile.name }
     }
@@ -102,6 +110,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateAutoScanBrowser(enabled: Boolean) {
         context.privacyDataStore.edit { it[Keys.AUTO_SCAN_BROWSER] = enabled }
+    }
+
+    suspend fun updateAutoTriggerProtectedApps(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.AUTO_TRIGGER_PROTECTED_APPS] = enabled }
     }
 
     suspend fun updateNonPersonalizedAdsOnly(enabled: Boolean) {

@@ -16,10 +16,18 @@ import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.ServerTimestamp
 
+import kotlin.math.roundToInt
+
 enum class BlurStyle(val titleAr: String, val subtitleAr: String) {
     GAUSSIAN("ضبابي ناعم", "تمويه غاوسي سلس يحافظ على هدوء الصورة"),
-    PIXELATE("فسيفساء", "نقاط دقيقة لإخفاء الملامح"),
-    FROSTED_SOLID("تعتيم كامل", "غطاء متكامل بلون هادئ دون أي تفاصيل")
+    PIXELATE("بيكسلات", "نقاط فسيفساء دقيقة لإخفاء الملامح"),
+    SOLID_BLACK("لون أسود", "تعتيم أسود كامل دون أي تفاصيل"),
+    SOLID_GRAY("لون رمادي", "تعتيم رمادي هادئ دون أي تفاصيل"),
+    FROSTED_SOLID("تعتيم كامل", "غطاء متكامل بلون هادئ دون أي تفاصيل");
+
+    companion object {
+        val primaryStyles: List<BlurStyle> = listOf(GAUSSIAN, PIXELATE, SOLID_BLACK, SOLID_GRAY)
+    }
 }
 
 enum class BlurTarget(val titleAr: String, val subtitleAr: String) {
@@ -222,17 +230,32 @@ data class AppSettings(
     val blurTarget: BlurTarget = BlurTarget.FULL_FACE,
     val personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN,
     val blurIntensity: Float = 0.78f,
+    val grayscaleBlur: Boolean = false,
     val powerProfile: PowerProfile = PowerProfile.BALANCED,
     val themePreference: ThemePreference = ThemePreference.DARK,
     val autoScanBrowser: Boolean = true,
+    val autoTriggerProtectedApps: Boolean = true,
     val nonPersonalizedAdsOnly: Boolean = false,
     val enabledProtectedApps: Set<String> = DEFAULT_PROTECTED_IDS
 ) {
+    val blurStrengthLevel: Int
+        get() = intensityToLevel(blurIntensity)
+
     companion object {
         val DEFAULT_PROTECTED_IDS = setOf(
             "tiktok", "instagram", "youtube", "telegram",
             "facebook", "snapchat", "whatsapp", "x"
         )
+
+        fun intensityToLevel(intensity: Float): Int {
+            val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+            return (norm * 9f).roundToInt().coerceIn(0, 9) + 1
+        }
+
+        fun levelToIntensity(level: Int): Float {
+            val clamped = level.coerceIn(1, 10)
+            return (0.25f + (clamped - 1) * (0.75f / 9f)).coerceIn(0.25f, 1.0f)
+        }
     }
 }
 

@@ -542,7 +542,8 @@ fun GhaddAlBasarApp(
                                     onClearBrowserOverlays = viewModel::clearBrowserOverlays,
                                     onStopShield = {
                                         viewModel.stopShieldAndShowAdIfReady(context as? Activity)
-                                    }
+                                    },
+                                    onGrayscaleBlurChange = viewModel::setGrayscaleBlur
                                 )
 
                                 PageIndex.APPS -> ProtectedAppsScreen(
@@ -565,7 +566,9 @@ fun GhaddAlBasarApp(
                                     onOpenInternalBrowser = {
                                         shieldTab = ShieldTab.BROWSER
                                         navigateToPage(PageIndex.SHIELD)
-                                    }
+                                    },
+                                    autoTriggerEnabled = settings.autoTriggerProtectedApps,
+                                    onAutoTriggerChange = viewModel::setAutoTriggerProtectedApps
                                 )
 
                                 PageIndex.SETTINGS -> SettingsPlatformsScreen(
@@ -583,6 +586,7 @@ fun GhaddAlBasarApp(
                                     onOpenAdPrivacyOptions = {
                                         (context as? Activity)?.let(viewModel::openAdPrivacyOptions)
                                     },
+                                    onGrayscaleBlurChange = viewModel::setGrayscaleBlur,
                                     onSignOut = onSignOut
                                 )
                             }

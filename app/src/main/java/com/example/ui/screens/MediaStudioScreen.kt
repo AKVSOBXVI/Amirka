@@ -130,6 +130,7 @@ fun MediaStudioScreen(
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
     onBlurIntensityChange: (Float) -> Unit,
+    onGrayscaleBlurChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -243,7 +244,8 @@ fun MediaStudioScreen(
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
-                        onBlurIntensityChange = onBlurIntensityChange
+                        onBlurIntensityChange = onBlurIntensityChange,
+                        onGrayscaleBlurChange = onGrayscaleBlurChange
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -279,7 +281,8 @@ fun MediaStudioScreen(
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
-                        onBlurIntensityChange = onBlurIntensityChange
+                        onBlurIntensityChange = onBlurIntensityChange,
+                        onGrayscaleBlurChange = onGrayscaleBlurChange
                     )
                 }
             }
@@ -330,7 +333,8 @@ private fun PhotoStudioContent(
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
-    onBlurIntensityChange: (Float) -> Unit
+    onBlurIntensityChange: (Float) -> Unit,
+    onGrayscaleBlurChange: (Boolean) -> Unit
 ) {
     if (isExpandedScreen) {
         Row(
@@ -366,7 +370,9 @@ private fun PhotoStudioContent(
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
-                        onBlurIntensityChange = onBlurIntensityChange
+                        onBlurIntensityChange = onBlurIntensityChange,
+                        grayscaleBlur = settings.grayscaleBlur,
+                        onGrayscaleBlurChange = onGrayscaleBlurChange
                     )
                 }
                 item {
@@ -402,7 +408,9 @@ private fun PhotoStudioContent(
                     onBlurStyleChange = onBlurStyleChange,
                     onBlurTargetChange = onBlurTargetChange,
                     onPersonFilterChange = onPersonFilterChange,
-                    onBlurIntensityChange = onBlurIntensityChange
+                    onBlurIntensityChange = onBlurIntensityChange,
+                    grayscaleBlur = settings.grayscaleBlur,
+                    onGrayscaleBlurChange = onGrayscaleBlurChange
                 )
             }
         }
@@ -671,7 +679,8 @@ private fun VideoStudioContent(
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
-    onBlurIntensityChange: (Float) -> Unit
+    onBlurIntensityChange: (Float) -> Unit,
+    onGrayscaleBlurChange: (Boolean) -> Unit
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -975,7 +984,9 @@ private fun VideoStudioContent(
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
-                        onBlurIntensityChange = onBlurIntensityChange
+                        onBlurIntensityChange = onBlurIntensityChange,
+                        grayscaleBlur = settings.grayscaleBlur,
+                        onGrayscaleBlurChange = onGrayscaleBlurChange
                     )
                 }
             }
@@ -996,7 +1007,9 @@ private fun VideoStudioContent(
                     onBlurStyleChange = onBlurStyleChange,
                     onBlurTargetChange = onBlurTargetChange,
                     onPersonFilterChange = onPersonFilterChange,
-                    onBlurIntensityChange = onBlurIntensityChange
+                    onBlurIntensityChange = onBlurIntensityChange,
+                    grayscaleBlur = settings.grayscaleBlur,
+                    onGrayscaleBlurChange = onGrayscaleBlurChange
                 )
             }
         }
@@ -1034,7 +1047,7 @@ private fun LiveTrackedVideoPreviewBox(
         val tv = textureViewRef ?: return@LaunchedEffect
         while (isActive && liveTrackingEnabled && isPlaying) {
             if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
-                val frame = runCatching { tv.getBitmap(480, 320) }.getOrNull()
+                val frame = runCatching { tv.getBitmap(360, 240) }.getOrNull()
                 if (frame != null) {
                     onScanFrame(frame)
                 }

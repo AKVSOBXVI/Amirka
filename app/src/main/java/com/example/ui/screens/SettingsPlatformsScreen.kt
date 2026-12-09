@@ -79,6 +79,7 @@ fun SettingsPlatformsScreen(
     onThemePreferenceChange: (ThemePreference) -> Unit,
     onNonPersonalizedAdsChange: (Boolean) -> Unit,
     onOpenAdPrivacyOptions: () -> Unit,
+    onGrayscaleBlurChange: (Boolean) -> Unit = {},
     onSignOut: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -125,7 +126,9 @@ fun SettingsPlatformsScreen(
                 onBlurStyleChange = onBlurStyleChange,
                 onBlurTargetChange = onBlurTargetChange,
                 onPersonFilterChange = onPersonFilterChange,
-                onBlurIntensityChange = onBlurIntensityChange
+                onBlurIntensityChange = onBlurIntensityChange,
+                grayscaleBlur = settings.grayscaleBlur,
+                onGrayscaleBlurChange = onGrayscaleBlurChange
             )
 
             EmeraldCardSurface(modifier = Modifier.fillMaxWidth()) {

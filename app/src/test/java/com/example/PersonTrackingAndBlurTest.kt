@@ -30,6 +30,7 @@ import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
 import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.PersonFilter
+import com.example.domain.model.PowerProfile
 import com.example.service.ShieldOverlayRenderer
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -1162,5 +1163,164 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(null, overlay)
     }
+
+    @Test
+    fun blurStrengthLevel1To10AndPrimaryStylesMapCleanly() {
+        assertEquals(
+            listOf(BlurStyle.GAUSSIAN, BlurStyle.PIXELATE, BlurStyle.SOLID_BLACK, BlurStyle.SOLID_GRAY),
+            BlurStyle.primaryStyles
+        )
+        for (level in 1..10) {
+            val intensity = AppSettings.levelToIntensity(level)
+            assertTrue(intensity in 0.25f..1.0f)
+            assertEquals(level, AppSettings.intensityToLevel(intensity))
+            val settings = AppSettings(blurIntensity = intensity)
+            assertEquals(level, settings.blurStrengthLevel)
+        }
+        assertEquals(1, AppSettings.intensityToLevel(0.10f))
+        assertEquals(10, AppSettings.intensityToLevel(1.50f))
+    }
+
+    @Test
+    fun solidBlackSolidGrayAndGrayscaleRenderAccuratelyWithoutLeakingOutsideTarget() {
+        val w = 160
+        val h = 160
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            // Vivid colored scene so grayscale vs color and solid covers are clearly measurable
+            eraseColor(Color.rgb(220, 60, 40))
+        }
+        val faceRect = RectF(40f, 40f, 120f, 120f)
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRect),
+            personCoveragePercent = 25,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L
+        )
+
+        val solidBlackOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.SOLID_BLACK,
+            target = BlurTarget.FULL_FACE,
+            intensity = 1.0f
+        )
+        assertNotNull(solidBlackOverlay)
+        val blackCenter = solidBlackOverlay!!.getPixel(80, 80)
+        assertTrue(Color.alpha(blackCenter) >= 245)
+        assertTrue(Color.red(blackCenter) < 25 && Color.green(blackCenter) < 25 && Color.blue(blackCenter) < 25)
+        assertEquals(0, Color.alpha(solidBlackOverlay.getPixel(5, 5)))
+
+        val solidGrayOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.SOLID_GRAY,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f
+        )
+        assertNotNull(solidGrayOverlay)
+        val grayCenter = solidGrayOverlay!!.getPixel(80, 80)
+        assertTrue(Color.alpha(grayCenter) >= 235)
+        assertTrue(
+            kotlin.math.abs(Color.red(grayCenter) - Color.green(grayCenter)) <= 12 &&
+                kotlin.math.abs(Color.green(grayCenter) - Color.blue(grayCenter)) <= 12
+        )
+
+        val grayscalePixelated = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.PIXELATE,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.85f,
+            grayscale = true
+        )
+        val grayTargetPx = grayscalePixelated.getPixel(80, 80)
+        assertEquals(Color.red(grayTargetPx), Color.green(grayTargetPx))
+        assertEquals(Color.green(grayTargetPx), Color.blue(grayTargetPx))
+        // Untouched background corner keeps original vivid red tint
+        val outerPx = grayscalePixelated.getPixel(8, 8)
+        assertTrue(Color.red(outerPx) > Color.blue(outerPx) + 100)
+    }
+
+    @Test
+    fun streamDownscalingRescalesProperlyAndSafetyPaddingWithMin200msHoldWorks() {
+        val (fullW, fullH) = PersonDetectorEngine.computeInferenceDimensions(1920, 1080, PowerProfile.BALANCED, streamMode = false)
+        assertEquals(1920, fullW)
+        assertEquals(1080, fullH)
+
+        val (hpW, hpH) = PersonDetectorEngine.computeInferenceDimensions(1920, 1080, PowerProfile.HIGH_PRECISION, streamMode = true)
+        assertEquals(720, hpW)
+        assertEquals(405, hpH)
+
+        val (balW, balH) = PersonDetectorEngine.computeInferenceDimensions(1920, 1080, PowerProfile.BALANCED, streamMode = true)
+        assertEquals(540, balW)
+        assertEquals(304, balH)
+
+        val (batW, batH) = PersonDetectorEngine.computeInferenceDimensions(1920, 1080, PowerProfile.BATTERY_SAVER, streamMode = true)
+        assertEquals(420, batW)
+        assertEquals(236, batH)
+
+        assertTrue(PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO >= 0.15f)
+        assertTrue(PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS >= 200L)
+
+        // Even if initialized with a tiny grace period, SharedMotionTracker clamps hold >= 200ms
+        val tracker = PersonMotionTracker(maxMissedFrames = 4, holdGracePeriodMs = 50L)
+        val seeded = tracker.update(listOf(RectF(0.30f, 0.30f, 0.50f, 0.60f)), nowElapsedMs = 1000L)
+        assertEquals(1, seeded.size)
+        val padded = seeded.first().predictedBounds(
+            leadScale = 0.76f,
+            padRatio = PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
+        )
+        // Base width = 0.20 -> at least 0.15 * 0.20 = 0.03 padding on each side
+        assertTrue(padded.left <= 0.271f)
+        assertTrue(padded.right >= 0.529f)
+
+        // Transient miss at +150ms (< 200ms) must keep holding cleanly without flicker
+        val held = tracker.update(emptyList(), nowElapsedMs = 1150L)
+        assertEquals(1, held.size)
+    }
+
+    @Test
+    fun shieldOverlayRendererReusesScratchAcrossFramesWithoutArtifacts() {
+        val w = 200
+        val h = 220
+        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val scratch = ShieldOverlayRenderer.OverlayRenderScratch()
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val srcRect = Rect()
+        val gradMatrix = Matrix()
+
+        for (step in 0 until 3) {
+            output.eraseColor(Color.TRANSPARENT)
+            val rect = RectF(60f + step * 4f, 40f, 140f + step * 4f, 180f)
+            ShieldOverlayRenderer.drawBlurredRegion(
+                canvas = canvas,
+                rect = rect,
+                viewW = w.toFloat(),
+                viewH = h.toFloat(),
+                blurredBmp = null,
+                baseColor = Color.rgb(12, 14, 16),
+                centerAlpha = 250,
+                bitmapPaint = bitmapPaint,
+                maskDstInPaint = maskDstInPaint,
+                fallbackPaint = fallbackPaint,
+                srcRect = srcRect,
+                gradMatrix = gradMatrix,
+                isHorizontalBand = false,
+                angleDeg = 0f,
+                scratch = scratch
+            )
+            val cx = rect.centerX().toInt()
+            val cy = rect.centerY().toInt()
+            assertTrue(Color.alpha(output.getPixel(cx, cy)) >= 245)
+            assertEquals(0, Color.alpha(output.getPixel(rect.left.toInt() + 1, rect.top.toInt() + 1)))
+        }
+    }
 }
+
 

@@ -113,6 +113,9 @@ class PersonMotionTracker(
     )
 
     companion object {
+        const val DEFAULT_SAFETY_PADDING_RATIO = 0.15f
+        const val MIN_ANTI_FLICKER_HOLD_MS = 200L
+
         private fun safeElapsedRealtime(): Long =
             try {
                 SystemClock.elapsedRealtime()

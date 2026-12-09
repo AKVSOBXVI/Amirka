@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BlurOn
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Face
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Groups
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.rounded.Man
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.RemoveRedEye
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Woman
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -63,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.PersonFilter
@@ -456,6 +460,8 @@ fun BlurControlsCard(
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
     onBlurIntensityChange: (Float) -> Unit,
+    grayscaleBlur: Boolean = false,
+    onGrayscaleBlurChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     EmeraldCardSurface(modifier = modifier.fillMaxWidth()) {
@@ -552,13 +558,16 @@ fun BlurControlsCard(
                     horizontalSpacing = 8.dp,
                     verticalSpacing = 8.dp
                 ) {
-                    BlurStyle.entries.forEach { style ->
+                    BlurStyle.primaryStyles.forEach { style ->
                         val icon = when (style) {
                             BlurStyle.GAUSSIAN -> Icons.Rounded.BlurOn
                             BlurStyle.PIXELATE -> Icons.Rounded.GridView
+                            BlurStyle.SOLID_BLACK -> Icons.Rounded.VisibilityOff
+                            BlurStyle.SOLID_GRAY -> Icons.Rounded.Shield
                             BlurStyle.FROSTED_SOLID -> Icons.Rounded.Shield
                         }
-                        val selected = blurStyle == style
+                        val selected = blurStyle == style ||
+                            (blurStyle == BlurStyle.FROSTED_SOLID && style == BlurStyle.SOLID_GRAY)
                         FilterChip(
                             selected = selected,
                             onClick = { onBlurStyleChange(style) },
@@ -643,6 +652,7 @@ fun BlurControlsCard(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
 
+            val strengthLevel = AppSettings.intensityToLevel(blurIntensity)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -650,7 +660,7 @@ fun BlurControlsCard(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "شدة التمويه",
+                        text = "قوة التمويه (1 - 10)",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -659,7 +669,7 @@ fun BlurControlsCard(
                         color = MaterialTheme.colorScheme.primaryContainer
                     ) {
                         Text(
-                            text = "${(blurIntensity * 100).roundToInt()}%",
+                            text = "$strengthLevel / 10",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                             fontWeight = FontWeight.Bold,
@@ -668,9 +678,12 @@ fun BlurControlsCard(
                     }
                 }
                 Slider(
-                    value = blurIntensity,
-                    onValueChange = onBlurIntensityChange,
-                    valueRange = 0.25f..1.0f,
+                    value = strengthLevel.toFloat(),
+                    onValueChange = { rawLevel ->
+                        onBlurIntensityChange(AppSettings.levelToIntensity(rawLevel.roundToInt()))
+                    },
+                    valueRange = 1f..10f,
+                    steps = 8,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("blur_intensity_slider"),
@@ -680,6 +693,48 @@ fun BlurControlsCard(
                         inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     )
                 )
+
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DarkMode,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "تدرج رمادي (أبيض وأسود)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "يزيل الألوان داخل منطقة التمويه والبيكسلات",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = grayscaleBlur,
+                        onCheckedChange = onGrayscaleBlurChange,
+                        modifier = Modifier.testTag("grayscale_blur_switch")
+                    )
+                }
             }
         }
     }

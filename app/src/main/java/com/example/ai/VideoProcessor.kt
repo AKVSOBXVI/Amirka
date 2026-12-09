@@ -168,6 +168,8 @@ object VideoProcessor {
             }
 
             var detectedPeopleFrames = 0
+            var consecutiveHeavySkips = 0
+            var lastInferLatencyMs = 0L
             for (frameIdx in 0 until totalFrames) {
                 coroutineContext.ensureActive()
                 val timeUs = frameIdx * frameStepMs * 1000L
@@ -185,17 +187,31 @@ object VideoProcessor {
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
                         genderStabilizer.clear()
                         detector.resetTrackingState()
+                        consecutiveHeavySkips = 0
                     }
                     val hadTrackedBefore = lastPredictedRects.isNotEmpty()
+                    val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
+                        lastDetection != null &&
+                        lastPredictedRects.isNotEmpty() &&
+                        lastInferLatencyMs > (frameStepMs * 1.45f) &&
+                        consecutiveHeavySkips < 2
 
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
 
-                    if (sceneChange == SceneChangeType.STATIC && lastDetection != null) {
+                    if ((sceneChange == SceneChangeType.STATIC || shouldSmartSkipForLoad) && lastDetection != null) {
+                        if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
                         detection = lastDetection
-                        predictedRects = lastPredictedRects
+                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
+                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
+                        predictedRects = motionTracker.refreshHold(frameIdx * frameStepMs)
+                            .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                            .ifEmpty { lastPredictedRects }
+                        lastPredictedRects = predictedRects
                     } else {
+                        consecutiveHeavySkips = 0
                         lastDetection?.maskBitmap?.recycle()
+                        val inferStartMs = System.nanoTime() / 1_000_000L
                         val rawDetection = detector.detect(
                             bitmap = scaledFrame,
                             target = settings.blurTarget,
@@ -204,6 +220,7 @@ object VideoProcessor {
                             personFilter = settings.personFilter,
                             silhouetteFallbackWhenNoFaces = hadTrackedBefore
                         )
+                        lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
                             val stabilized = genderStabilizer.stabilize(region, idx)
@@ -270,7 +287,7 @@ object VideoProcessor {
                             detectedNormalizedBounds = normalizedDetections,
                             nowElapsedMs = frameIdx * frameStepMs
                         )
-                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else 0.14f
+                        val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
                         lastDetection = detection
@@ -287,7 +304,8 @@ object VideoProcessor {
                         style = settings.blurStyle,
                         target = settings.blurTarget,
                         intensity = settings.blurIntensity,
-                        trackedNormalizedRegions = predictedRects
+                        trackedNormalizedRegions = predictedRects,
+                        grayscale = settings.grayscaleBlur
                     )
                     if (scaledFrame !== processedFrame) scaledFrame.recycle()
 

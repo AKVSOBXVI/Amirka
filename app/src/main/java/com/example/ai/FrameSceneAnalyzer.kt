@@ -108,19 +108,28 @@ class FrameSceneAnalyzer(
         return sceneChange to filtered
     }
 
-    private fun computeSignature(bitmap: Bitmap): IntArray {
-        val small = Bitmap.createScaledBitmap(bitmap, 8, 8, false)
-        val pixels = IntArray(64)
-        small.getPixels(pixels, 0, 8, 0, 0, 8, 8)
-        if (small !== bitmap) small.recycle()
+    private val threadLocalLuma = ThreadLocal.withInitial { IntArray(64) }
 
-        val luma = IntArray(64)
-        for (i in 0 until 64) {
-            val c = pixels[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
-            luma[i] = (r * 30 + g * 59 + b * 11) / 100
+    private fun computeSignature(bitmap: Bitmap): IntArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        val luma = threadLocalLuma.get() ?: IntArray(64)
+        if (w <= 0 || h <= 0) {
+            luma.fill(0)
+            return luma
+        }
+
+        var idx = 0
+        for (row in 0 until 8) {
+            val y = ((h * (row * 2 + 1)) / 16).coerceIn(0, h - 1)
+            for (col in 0 until 8) {
+                val x = ((w * (col * 2 + 1)) / 16).coerceIn(0, w - 1)
+                val c = bitmap.getPixel(x, y)
+                val r = (c ushr 16) and 0xFF
+                val g = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                luma[idx++] = (r * 30 + g * 59 + b * 11) / 100
+            }
         }
         return luma
     }

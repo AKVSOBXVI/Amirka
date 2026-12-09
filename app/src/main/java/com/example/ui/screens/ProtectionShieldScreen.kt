@@ -152,6 +152,7 @@ fun ProtectionShieldScreen(
     onScanBrowserSnapshot: (Bitmap, Int, Int) -> Unit,
     onClearBrowserOverlays: () -> Unit,
     onStopShield: () -> Unit,
+    onGrayscaleBlurChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -239,7 +240,8 @@ fun ProtectionShieldScreen(
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
-                        onBlurIntensityChange = onBlurIntensityChange
+                        onBlurIntensityChange = onBlurIntensityChange,
+                        onGrayscaleBlurChange = onGrayscaleBlurChange
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(
@@ -318,11 +320,13 @@ private fun ProtectedBrowserPane(
     var rendererCrashed by remember { mutableStateOf(false) }
     var autoRecoveryAttempts by remember { mutableIntStateOf(0) }
 
+    var lastScrollScanTimeMs by remember { mutableStateOf(0L) }
+
     fun captureAndScanWebView() {
         if (rendererCrashed) return
         val wv = webViewRef ?: return
         if (!wv.isAttachedToWindow || wv.visibility != View.VISIBLE || wv.width <= 0 || wv.height <= 0) return
-        val scale = 0.35f
+        val scale = 0.30f
         val bmpW = (wv.width * scale).toInt().coerceAtLeast(160)
         val bmpH = (wv.height * scale).toInt().coerceAtLeast(240)
         val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
@@ -586,6 +590,17 @@ private fun ProtectedBrowserPane(
                                             rendererCrashed = true
                                         }
                                         return true
+                                    }
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                    setOnScrollChangeListener { _, _, _, _, _ ->
+                                        if (autoScanEnabled && !rendererCrashed && !browserIsScanning) {
+                                            val now = System.nanoTime() / 1_000_000L
+                                            if (now - lastScrollScanTimeMs >= 135L) {
+                                                lastScrollScanTimeMs = now
+                                                captureAndScanWebView()
+                                            }
+                                        }
                                     }
                                 }
                                 loadUrl(lastLoadedUrl)

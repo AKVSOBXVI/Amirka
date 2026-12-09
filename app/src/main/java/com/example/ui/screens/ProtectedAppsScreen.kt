@@ -61,6 +61,18 @@ import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.InfoBannerCard
 import com.example.ui.components.SectionHeader
 
+import android.app.Activity
+import android.content.Context
+import android.media.projection.MediaProjectionManager
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import com.example.service.ScreenShieldService
+
 @Composable
 fun ProtectedAppsScreen(
     apps: List<ProtectedAppEntry>,
@@ -73,6 +85,8 @@ fun ProtectedAppsScreen(
     onRefreshApps: () -> Unit,
     onOpenScreenShieldSetup: () -> Unit,
     onOpenInternalBrowser: () -> Unit,
+    autoTriggerEnabled: Boolean = true,
+    onAutoTriggerChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -86,8 +100,46 @@ fun ProtectedAppsScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val context = LocalContext.current
     val isShieldRunning = shieldStatus is ScreenShieldStatus.Active && !shieldStatus.isPaused
     val installedCount = remember(apps) { apps.count { it.isInstalled } }
+    var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
+
+    val mediaProjectionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val pkg = pendingLaunchPkg
+        pendingLaunchPkg = null
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            ScreenShieldService.start(context, result.resultCode, result.data!!)
+        }
+        if (pkg != null) {
+            onLaunchApp(pkg)
+        }
+    }
+
+    val handleProtectedAppLaunch: (ProtectedAppEntry) -> Unit = { entry ->
+        val pkg = entry.installedPackage
+        if (pkg != null) {
+            val shouldRequestProjection = autoTriggerEnabled &&
+                entry.isEnabled &&
+                shieldStatus is ScreenShieldStatus.Inactive &&
+                Settings.canDrawOverlays(context)
+            if (shouldRequestProjection) {
+                pendingLaunchPkg = pkg
+                val launchedConsent = runCatching {
+                    val manager = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    mediaProjectionLauncher.launch(manager.createScreenCaptureIntent())
+                }.isSuccess
+                if (!launchedConsent) {
+                    pendingLaunchPkg = null
+                    onLaunchApp(pkg)
+                }
+            } else {
+                onLaunchApp(pkg)
+            }
+        }
+    }
 
     LazyColumn(
         modifier = modifier
@@ -183,6 +235,31 @@ fun ProtectedAppsScreen(
                             )
                         }
                     }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "التشغيل التلقائي عند فتح التطبيقات",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "يستأنف الدرع أو يطلب التفعيل الفوري عند فتح أي تطبيق مفعّل في القائمة",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = autoTriggerEnabled,
+                            onCheckedChange = onAutoTriggerChange,
+                            modifier = Modifier.testTag("auto_trigger_apps_switch")
+                        )
+                    }
                 }
             }
         }
@@ -270,7 +347,7 @@ fun ProtectedAppsScreen(
                                 isShieldRunning = isShieldRunning,
                                 loadIcon = loadIcon,
                                 onToggle = { enabled -> onToggleApp(app.id, enabled) },
-                                onLaunch = { app.installedPackage?.let(onLaunchApp) },
+                                onLaunch = { handleProtectedAppLaunch(app) },
                                 onUninstalledClick = { onUninstalledAppClick(app) },
                                 modifier = Modifier.weight(1f)
                             )
@@ -288,7 +365,7 @@ fun ProtectedAppsScreen(
                         isShieldRunning = isShieldRunning,
                         loadIcon = loadIcon,
                         onToggle = { enabled -> onToggleApp(app.id, enabled) },
-                        onLaunch = { app.installedPackage?.let(onLaunchApp) },
+                        onLaunch = { handleProtectedAppLaunch(app) },
                         onUninstalledClick = { onUninstalledAppClick(app) }
                     )
                 }

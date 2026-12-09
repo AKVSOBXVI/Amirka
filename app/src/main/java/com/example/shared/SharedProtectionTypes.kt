@@ -66,6 +66,8 @@ enum class SharedBlurTarget {
 enum class SharedBlurStyle {
     GAUSSIAN,
     PIXELATE,
+    SOLID_BLACK,
+    SOLID_GRAY,
     FROSTED_SOLID
 }
 

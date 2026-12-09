@@ -229,19 +229,15 @@ class PersonDetectorEngine(
         val start = SystemClock.elapsedRealtime()
         ensureMlKitAccelerationStoreReady(appContext)
 
-        // Scale inference input appropriately in streamMode so distant/medium faces stay detectable
-        // while keeping returned face/eye/contour coordinates mapped back to the caller's bitmap size.
-        val maxInferSide = when {
-            !streamMode -> bitmap.width.coerceAtLeast(bitmap.height)
-            powerProfile == PowerProfile.HIGH_PRECISION -> 1560
-            powerProfile == PowerProfile.BALANCED -> 1360
-            else -> 1080
-        }
-        val srcMax = max(bitmap.width, bitmap.height).coerceAtLeast(1)
-        val inferScale = if (srcMax > maxInferSide) maxInferSide.toFloat() / srcMax.toFloat() else 1f
-        val inferBitmap = if (inferScale < 0.98f) {
-            val iw = max(64, (bitmap.width * inferScale).roundToInt())
-            val ih = max(64, (bitmap.height * inferScale).roundToInt())
+        // Downscale inference input in streamMode for real-time speed with minimal CPU/memory load,
+        // while keeping returned face/eye/contour coordinates accurately rescaled back to caller bitmap size.
+        val (iw, ih) = computeInferenceDimensions(
+            srcW = bitmap.width,
+            srcH = bitmap.height,
+            powerProfile = powerProfile,
+            streamMode = streamMode
+        )
+        val inferBitmap = if (iw != bitmap.width || ih != bitmap.height) {
             Bitmap.createScaledBitmap(bitmap, iw, ih, true)
         } else {
             bitmap
@@ -1046,6 +1042,30 @@ class PersonDetectorEngine(
                 lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
                 recentVotes = sharedNext.recentVotes.map { it.toAndroid() }
             )
+        }
+
+        fun computeInferenceDimensions(
+            srcW: Int,
+            srcH: Int,
+            powerProfile: PowerProfile,
+            streamMode: Boolean
+        ): Pair<Int, Int> {
+            val safeW = srcW.coerceAtLeast(1)
+            val safeH = srcH.coerceAtLeast(1)
+            if (!streamMode) return safeW to safeH
+
+            val maxInferSide = when (powerProfile) {
+                PowerProfile.HIGH_PRECISION -> 720
+                PowerProfile.BALANCED -> 540
+                PowerProfile.BATTERY_SAVER -> 420
+            }
+            val srcMax = max(safeW, safeH)
+            if (srcMax <= maxInferSide) return safeW to safeH
+
+            val inferScale = maxInferSide.toFloat() / srcMax.toFloat()
+            val iw = max(64, (safeW * inferScale).roundToInt())
+            val ih = max(64, (safeH * inferScale).roundToInt())
+            return iw to ih
         }
 
         private fun safeElapsedRealtime(): Long =
