@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Face
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
@@ -462,6 +464,12 @@ fun BlurControlsCard(
     onBlurIntensityChange: (Float) -> Unit,
     grayscaleBlur: Boolean = false,
     onGrayscaleBlurChange: (Boolean) -> Unit = {},
+    aiObservationLevel: AiObservationLevel = AiObservationLevel.HUMAN_PRECISION,
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
+    confidenceThreshold: Float = AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
+    onConfidenceThresholdChange: (Float) -> Unit = {},
+    immediateClearOnAbsence: Boolean = true,
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     EmeraldCardSurface(modifier = modifier.fillMaxWidth()) {
@@ -733,6 +741,143 @@ fun BlurControlsCard(
                         checked = grayscaleBlur,
                         onCheckedChange = onGrayscaleBlurChange,
                         modifier = Modifier.testTag("grayscale_blur_switch")
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoFixHigh,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "دقة وملاحظة الذكاء الاصطناعي",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                WrappingFlowRow(
+                    horizontalSpacing = 8.dp,
+                    verticalSpacing = 8.dp
+                ) {
+                    AiObservationLevel.entries.forEach { level ->
+                        val selected = aiObservationLevel == level
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onAiObservationLevelChange(level) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("ai_observation_${level.name.lowercase()}"),
+                            label = { Text(level.titleAr) },
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
+                                selectedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                            ),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        )
+                    }
+                }
+
+                Text(
+                    text = aiObservationLevel.subtitleAr,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                val clampedConfidence = confidenceThreshold.coerceIn(
+                    AppSettings.MIN_CONFIDENCE_THRESHOLD,
+                    AppSettings.MAX_CONFIDENCE_THRESHOLD
+                )
+                val confidencePct = (clampedConfidence * 100f).roundToInt()
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "عتبة الثقة",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "$confidencePct%",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    Slider(
+                        value = clampedConfidence,
+                        onValueChange = { rawValue ->
+                            val snapped = ((rawValue * 20f).roundToInt() / 20f).coerceIn(
+                                AppSettings.MIN_CONFIDENCE_THRESHOLD,
+                                AppSettings.MAX_CONFIDENCE_THRESHOLD
+                            )
+                            onConfidenceThresholdChange(snapped)
+                        },
+                        valueRange = AppSettings.MIN_CONFIDENCE_THRESHOLD..AppSettings.MAX_CONFIDENCE_THRESHOLD,
+                        steps = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("confidence_threshold_slider"),
+                        colors = SliderDefaults.colors(
+                            thumbColor = MaterialTheme.colorScheme.primary,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        )
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "إلغاء فوري عند غياب الهدف",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "يزيل التمويه فوراً عند اختفاء العنصر أو تغيير المشهد",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = immediateClearOnAbsence,
+                        onCheckedChange = onImmediateClearOnAbsenceChange,
+                        modifier = Modifier.testTag("immediate_clear_switch")
                     )
                 }
             }

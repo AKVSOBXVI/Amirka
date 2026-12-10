@@ -77,6 +77,34 @@ enum class SharedSceneChange {
     SCENE_CUT
 }
 
+enum class SharedObservationLevel(
+    val requiredConsecutiveFrames: Int,
+    val ttlMs: Long,
+    val absenceConfirmFrames: Int
+) {
+    FAST_RESPONSE(requiredConsecutiveFrames = 1, ttlMs = 360L, absenceConfirmFrames = 3),
+    BALANCED_AUDIT(requiredConsecutiveFrames = 2, ttlMs = 320L, absenceConfirmFrames = 3),
+    HUMAN_PRECISION(requiredConsecutiveFrames = 3, ttlMs = 260L, absenceConfirmFrames = 2)
+}
+
+data class SharedContextualDiffResult(
+    val changeType: SharedSceneChange,
+    val meanLumaDiff: Float,
+    val meanChromaDiff: Float,
+    val backgroundScrollDelta: Float,
+    val newEntryDetected: Boolean,
+    val regionVisualChanges: List<Boolean> = emptyList()
+)
+
+data class SharedFacialDetailSignals(
+    val lowerFaceTextureContrast: Float = 0f,
+    val lightingAsymmetry: Float = 0f,
+    val sharpnessScore: Float = 10f
+) {
+    val detailQualityOk: Boolean
+        get() = sharpnessScore >= 4.2f && lightingAsymmetry < 0.34f
+}
+
 data class SharedSubjectLabel(
     val text: String,
     val confidence: Float

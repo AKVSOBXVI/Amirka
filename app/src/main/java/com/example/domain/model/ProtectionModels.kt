@@ -8,6 +8,7 @@ import com.example.shared.NormPoint
 import com.example.shared.NormRect
 import com.example.shared.SharedFaceCandidate
 import com.example.shared.SharedGender
+import com.example.shared.SharedObservationLevel
 import com.example.shared.SharedPersonFilter
 import com.example.shared.SharedStrictFilterEngine
 import com.example.shared.SharedTemporalGenderStabilizer
@@ -96,11 +97,27 @@ internal fun PersonFilter.toShared(): SharedPersonFilter = when (this) {
 internal fun RectF.toNormRect(): NormRect = NormRect(left, top, right, bottom)
 internal fun NormRect.toRectF(): RectF = RectF(left, top, right, bottom)
 
+internal fun AiObservationLevel.toShared(): SharedObservationLevel = when (this) {
+    AiObservationLevel.FAST_RESPONSE -> SharedObservationLevel.FAST_RESPONSE
+    AiObservationLevel.BALANCED_AUDIT -> SharedObservationLevel.BALANCED_AUDIT
+    AiObservationLevel.HUMAN_PRECISION -> SharedObservationLevel.HUMAN_PRECISION
+}
+
 /**
  * محرك فلترة صارم يمنع الخلط بين الرجل والمرأة والجمادات والحيوانات،
  * ويعتمد على عتبات ثقة واضحة مشتركة مع iOS و iPadOS لتقليل الأخطاء العشوائية.
  */
 object StrictPersonFilterEngine {
+
+    fun resolveThresholdsForSettings(
+        personFilter: PersonFilter,
+        observationLevel: AiObservationLevel,
+        confidenceThreshold: Float
+    ): Pair<Float, Float> = SharedStrictFilterEngine.resolveThresholds(
+        personFilter = personFilter.toShared(),
+        observationLevel = observationLevel.toShared(),
+        confidenceThreshold = confidenceThreshold
+    )
 
     /**
      * يحسم نوع الوجه اعتماداً على التصنيف والاحتمالية مع عتبة أمان صارمة.
@@ -219,6 +236,36 @@ enum class PowerProfile(
     )
 }
 
+enum class AiObservationLevel(
+    val titleAr: String,
+    val subtitleAr: String,
+    val requiredConsecutiveFrames: Int,
+    val ttlMs: Long,
+    val absenceConfirmFrames: Int
+) {
+    FAST_RESPONSE(
+        titleAr = "استجابة سريعة",
+        subtitleAr = "تمويه فوري بمجرد الرصد الأولي",
+        requiredConsecutiveFrames = 1,
+        ttlMs = 360L,
+        absenceConfirmFrames = 3
+    ),
+    BALANCED_AUDIT(
+        titleAr = "تدقيق متوازن",
+        subtitleAr = "يتحقق من اتساق الملامح عبر إطارين قبل التثبيت",
+        requiredConsecutiveFrames = 2,
+        ttlMs = 320L,
+        absenceConfirmFrames = 3
+    ),
+    HUMAN_PRECISION(
+        titleAr = "رؤية بشرية دقيقة (فقط الهدف)",
+        subtitleAr = "مقارنة سياقية عميقة وتثبيت متعدد الإطارات لمنع تمويه الرجال بالخطأ",
+        requiredConsecutiveFrames = 3,
+        ttlMs = 260L,
+        absenceConfirmFrames = 2
+    )
+}
+
 enum class ThemePreference(val titleAr: String) {
     SYSTEM("تلقائي حسب النظام"),
     LIGHT("الوضع الفاتح"),
@@ -236,12 +283,24 @@ data class AppSettings(
     val autoScanBrowser: Boolean = true,
     val autoTriggerProtectedApps: Boolean = true,
     val nonPersonalizedAdsOnly: Boolean = false,
-    val enabledProtectedApps: Set<String> = DEFAULT_PROTECTED_IDS
+    val enabledProtectedApps: Set<String> = DEFAULT_PROTECTED_IDS,
+    val aiObservationLevel: AiObservationLevel = AiObservationLevel.HUMAN_PRECISION,
+    val confidenceThreshold: Float = 0.75f,
+    val immediateClearOnAbsence: Boolean = true
 ) {
     val blurStrengthLevel: Int
         get() = intensityToLevel(blurIntensity)
 
+    val effectiveAbsenceConfirmFrames: Int
+        get() = if (immediateClearOnAbsence) 1 else aiObservationLevel.absenceConfirmFrames
+
+    val effectiveStaleBoxTtlMs: Long
+        get() = if (immediateClearOnAbsence) 200L else aiObservationLevel.ttlMs
+
     companion object {
+        const val MIN_CONFIDENCE_THRESHOLD = 0.55f
+        const val MAX_CONFIDENCE_THRESHOLD = 0.90f
+        const val DEFAULT_CONFIDENCE_THRESHOLD = 0.75f
         val DEFAULT_PROTECTED_IDS = setOf(
             "tiktok", "instagram", "youtube", "telegram",
             "facebook", "snapchat", "whatsapp", "x"

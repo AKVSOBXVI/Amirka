@@ -12,6 +12,24 @@ object SharedStrictFilterEngine {
     const val DEFAULT_MIN_FEMALE_CONFIDENCE = 0.62f
     const val DEFAULT_MAX_FEMALE_FOR_MALE = 0.38f
 
+    fun resolveThresholds(
+        personFilter: SharedPersonFilter,
+        observationLevel: SharedObservationLevel,
+        confidenceThreshold: Float
+    ): Pair<Float, Float> {
+        if (personFilter == SharedPersonFilter.WOMEN_AND_MEN) {
+            return DEFAULT_MIN_FEMALE_CONFIDENCE to DEFAULT_MAX_FEMALE_FOR_MALE
+        }
+        val base = confidenceThreshold.coerceIn(0.55f, 0.90f)
+        val minFem = when (observationLevel) {
+            SharedObservationLevel.FAST_RESPONSE -> (base - 0.04f).coerceIn(0.58f, 0.90f)
+            SharedObservationLevel.BALANCED_AUDIT -> base.coerceIn(0.62f, 0.92f)
+            SharedObservationLevel.HUMAN_PRECISION -> (base + 0.03f).coerceIn(0.70f, 0.94f)
+        }
+        val maxFemForMale = (1f - minFem).coerceIn(0.06f, 0.42f)
+        return minFem to maxFemForMale
+    }
+
     fun resolveStrictGender(
         gender: SharedGender,
         femaleConfidence: Float,

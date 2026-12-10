@@ -245,19 +245,43 @@ class SharedMotionTracker(
 }
 
 /**
- * Pure Kotlin 8x8 perceptual luminance scene detector usable over any pixel source
- * (Android Bitmap or iOS CVPixelBuffer).
+ * Pure Kotlin perceptual luminance + chroma contextual scene detector usable over any pixel source
+ * (Android Bitmap or iOS CVPixelBuffer). Compares successive frames globally and regionally to
+ * distinguish static holds, new subject entries, subject disappearance, rapid scrolling, and scene cuts.
  */
+data class SharedContextualSignature(
+    val gridSize: Int,
+    val luma: IntArray,
+    val chromaRG: IntArray,
+    val chromaBY: IntArray
+) {
+    init {
+        val total = gridSize * gridSize
+        require(luma.size == total && chromaRG.size == total && chromaBY.size == total) {
+            "Expected $total samples for ${gridSize}x${gridSize} contextual signature"
+        }
+    }
+
+    fun copy(): SharedContextualSignature = SharedContextualSignature(
+        gridSize = gridSize,
+        luma = luma.copyOf(),
+        chromaRG = chromaRG.copyOf(),
+        chromaBY = chromaBY.copyOf()
+    )
+}
+
 class SharedSceneChangeDetector(
     private val staticThreshold: Float = 3.5f,
     private val sceneCutThreshold: Float = 26.0f
 ) {
     private var previousSignature: IntArray? = null
     private var previousOutsideSignature: IntArray? = null
+    private var previousContextual: SharedContextualSignature? = null
 
     fun reset() {
         previousSignature = null
         previousOutsideSignature = null
+        previousContextual = null
     }
 
     fun analyzeLuma8x8(luma64: IntArray): SharedSceneChange {
@@ -339,6 +363,141 @@ class SharedSceneChangeDetector(
             meanDiff < staticThreshold && maxCellDiff < 6 -> SharedSceneChange.STATIC
             else -> SharedSceneChange.MOTION
         }
+    }
+
+    /**
+     * Full contextual frame comparison using luminance + chrominance on a fine grid,
+     * tracking global cuts, background scroll, localized new subject entries, and
+     * per-region visual changes for each previously tracked target box.
+     */
+    fun analyzeContextualDiff(
+        current: SharedContextualSignature,
+        trackedRegions: List<NormRect>,
+        maskedOverlayRegions: List<NormRect> = emptyList()
+    ): SharedContextualDiffResult {
+        val prev = previousContextual
+        previousContextual = current.copy()
+        if (prev == null || prev.gridSize != current.gridSize) {
+            return SharedContextualDiffResult(
+                changeType = SharedSceneChange.SCENE_CUT,
+                meanLumaDiff = 255f,
+                meanChromaDiff = 255f,
+                backgroundScrollDelta = 0f,
+                newEntryDetected = true,
+                regionVisualChanges = List(trackedRegions.size) { true }
+            )
+        }
+
+        val g = current.gridSize
+        val totalCells = g * g
+        val cellPad = 0.035f
+        var bgTotalLuma = 0f
+        var bgTotalChroma = 0f
+        var bgCells = 0
+        var bgMaxCellDelta = 0f
+        var bgChangedCells = 0
+        var bgHighEntryCells = 0
+
+        val cellCombinedDiff = FloatArray(totalCells)
+
+        for (row in 0 until g) {
+            val cy = (row + 0.5f) / g.toFloat()
+            for (col in 0 until g) {
+                val cx = (col + 0.5f) / g.toFloat()
+                val idx = row * g + col
+                val dLuma = abs(current.luma[idx] - prev.luma[idx]).toFloat()
+                val dChroma = (abs(current.chromaRG[idx] - prev.chromaRG[idx]) +
+                    abs(current.chromaBY[idx] - prev.chromaBY[idx])) * 0.5f
+                val combined = max(dLuma, dChroma * 0.85f)
+                cellCombinedDiff[idx] = combined
+
+                val insideOverlayMask = maskedOverlayRegions.any { r ->
+                    cx >= (r.left - cellPad) && cx <= (r.right + cellPad) &&
+                        cy >= (r.top - cellPad) && cy <= (r.bottom + cellPad)
+                }
+                if (!insideOverlayMask) {
+                    bgTotalLuma += dLuma
+                    bgTotalChroma += dChroma
+                    bgCells++
+                    if (combined > bgMaxCellDelta) bgMaxCellDelta = combined
+                    if (dLuma >= 16f || dChroma >= 18f) bgChangedCells++
+                    val insideTracked = trackedRegions.any { r ->
+                        cx >= (r.left - cellPad) && cx <= (r.right + cellPad) &&
+                            cy >= (r.top - cellPad) && cy <= (r.bottom + cellPad)
+                    }
+                    if (!insideTracked && combined >= 18f) {
+                        bgHighEntryCells++
+                    }
+                }
+            }
+        }
+
+        if (bgCells == 0) {
+            for (idx in 0 until totalCells) {
+                val dLuma = abs(current.luma[idx] - prev.luma[idx]).toFloat()
+                val dChroma = (abs(current.chromaRG[idx] - prev.chromaRG[idx]) +
+                    abs(current.chromaBY[idx] - prev.chromaBY[idx])) * 0.5f
+                val combined = cellCombinedDiff[idx]
+                bgTotalLuma += dLuma
+                bgTotalChroma += dChroma
+                bgCells++
+                if (combined > bgMaxCellDelta) bgMaxCellDelta = combined
+                if (dLuma >= 16f || dChroma >= 18f) bgChangedCells++
+            }
+        }
+
+        val meanLumaDiff = bgTotalLuma / bgCells.coerceAtLeast(1)
+        val meanChromaDiff = bgTotalChroma / bgCells.coerceAtLeast(1)
+        val meanCombinedDiff = max(meanLumaDiff, meanChromaDiff * 0.85f)
+
+        val isStructuralCut = bgCells >= 16 &&
+            bgChangedCells >= (bgCells * 0.64f) &&
+            meanCombinedDiff >= 15.0f
+
+        val newEntryDetected = bgHighEntryCells >= 3 || (bgHighEntryCells >= 2 && bgMaxCellDelta >= 26f)
+
+        val changeType = when {
+            meanLumaDiff >= sceneCutThreshold ||
+                meanChromaDiff >= (sceneCutThreshold * 0.80f) ||
+                isStructuralCut -> SharedSceneChange.SCENE_CUT
+            !newEntryDetected &&
+                meanLumaDiff < staticThreshold &&
+                meanChromaDiff < (staticThreshold * 1.4f) &&
+                bgMaxCellDelta < 7.5f -> SharedSceneChange.STATIC
+            else -> SharedSceneChange.MOTION
+        }
+
+        val regionChanges = trackedRegions.map { region ->
+            var rSum = 0f
+            var rCount = 0
+            var rChanged = 0
+            for (row in 0 until g) {
+                val cy = (row + 0.5f) / g.toFloat()
+                if (cy < region.top - 0.03f || cy > region.bottom + 0.03f) continue
+                for (col in 0 until g) {
+                    val cx = (col + 0.5f) / g.toFloat()
+                    if (cx < region.left - 0.03f || cx > region.right + 0.03f) continue
+                    val d = cellCombinedDiff[row * g + col]
+                    rSum += d
+                    rCount++
+                    if (d >= 16f) rChanged++
+                }
+            }
+            if (rCount == 0) {
+                meanCombinedDiff >= 14f
+            } else {
+                (rSum / rCount) >= 14f || rChanged >= max(1, (rCount * 0.45f).toInt())
+            }
+        }
+
+        return SharedContextualDiffResult(
+            changeType = changeType,
+            meanLumaDiff = meanLumaDiff,
+            meanChromaDiff = meanChromaDiff,
+            backgroundScrollDelta = meanCombinedDiff,
+            newEntryDetected = newEntryDetected,
+            regionVisualChanges = regionChanges
+        )
     }
 }
 

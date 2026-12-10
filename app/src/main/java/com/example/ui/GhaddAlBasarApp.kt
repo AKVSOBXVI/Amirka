@@ -543,7 +543,10 @@ fun GhaddAlBasarApp(
                                     onStopShield = {
                                         viewModel.stopShieldAndShowAdIfReady(context as? Activity)
                                     },
-                                    onGrayscaleBlurChange = viewModel::setGrayscaleBlur
+                                    onGrayscaleBlurChange = viewModel::setGrayscaleBlur,
+                                    onAiObservationLevelChange = viewModel::setAiObservationLevel,
+                                    onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
+                                    onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence
                                 )
 
                                 PageIndex.APPS -> ProtectedAppsScreen(
@@ -587,6 +590,9 @@ fun GhaddAlBasarApp(
                                         (context as? Activity)?.let(viewModel::openAdPrivacyOptions)
                                     },
                                     onGrayscaleBlurChange = viewModel::setGrayscaleBlur,
+                                    onAiObservationLevelChange = viewModel::setAiObservationLevel,
+                                    onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
+                                    onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
                                     onSignOut = onSignOut
                                 )
                             }

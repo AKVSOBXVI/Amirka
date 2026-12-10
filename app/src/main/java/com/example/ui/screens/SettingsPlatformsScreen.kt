@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ads.AdConsentUiState
 import com.example.domain.model.AccountUiState
+import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
@@ -80,6 +81,9 @@ fun SettingsPlatformsScreen(
     onNonPersonalizedAdsChange: (Boolean) -> Unit,
     onOpenAdPrivacyOptions: () -> Unit,
     onGrayscaleBlurChange: (Boolean) -> Unit = {},
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
+    onConfidenceThresholdChange: (Float) -> Unit = {},
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     onSignOut: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -128,7 +132,13 @@ fun SettingsPlatformsScreen(
                 onPersonFilterChange = onPersonFilterChange,
                 onBlurIntensityChange = onBlurIntensityChange,
                 grayscaleBlur = settings.grayscaleBlur,
-                onGrayscaleBlurChange = onGrayscaleBlurChange
+                onGrayscaleBlurChange = onGrayscaleBlurChange,
+                aiObservationLevel = settings.aiObservationLevel,
+                onAiObservationLevelChange = onAiObservationLevelChange,
+                confidenceThreshold = settings.confidenceThreshold,
+                onConfidenceThresholdChange = onConfidenceThresholdChange,
+                immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
             )
 
             EmeraldCardSurface(modifier = Modifier.fillMaxWidth()) {

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
@@ -38,6 +39,9 @@ class SettingsRepository(private val context: Context) {
         val AUTO_TRIGGER_PROTECTED_APPS = booleanPreferencesKey("auto_trigger_protected_apps")
         val NON_PERSONALIZED_ADS_ONLY = booleanPreferencesKey("non_personalized_ads_only")
         val ENABLED_PROTECTED_APPS = stringSetPreferencesKey("enabled_protected_apps")
+        val AI_OBSERVATION_LEVEL = stringPreferencesKey("ai_observation_level")
+        val CONFIDENCE_THRESHOLD = floatPreferencesKey("confidence_threshold")
+        val IMMEDIATE_CLEAR_ON_ABSENCE = booleanPreferencesKey("immediate_clear_on_absence")
 
         val PHOTOS_PROTECTED = intPreferencesKey("photos_protected")
         val VIDEOS_PROTECTED = intPreferencesKey("videos_protected")
@@ -67,7 +71,15 @@ class SettingsRepository(private val context: Context) {
             autoScanBrowser = prefs[Keys.AUTO_SCAN_BROWSER] ?: true,
             autoTriggerProtectedApps = prefs[Keys.AUTO_TRIGGER_PROTECTED_APPS] ?: true,
             nonPersonalizedAdsOnly = prefs[Keys.NON_PERSONALIZED_ADS_ONLY] ?: false,
-            enabledProtectedApps = prefs[Keys.ENABLED_PROTECTED_APPS] ?: AppSettings.DEFAULT_PROTECTED_IDS
+            enabledProtectedApps = prefs[Keys.ENABLED_PROTECTED_APPS] ?: AppSettings.DEFAULT_PROTECTED_IDS,
+            aiObservationLevel = prefs[Keys.AI_OBSERVATION_LEVEL]?.let { name ->
+                AiObservationLevel.entries.firstOrNull { it.name == name }
+            } ?: AiObservationLevel.HUMAN_PRECISION,
+            confidenceThreshold = prefs[Keys.CONFIDENCE_THRESHOLD]?.coerceIn(
+                AppSettings.MIN_CONFIDENCE_THRESHOLD,
+                AppSettings.MAX_CONFIDENCE_THRESHOLD
+            ) ?: AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
+            immediateClearOnAbsence = prefs[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] ?: true
         )
     }
 
@@ -125,6 +137,23 @@ class SettingsRepository(private val context: Context) {
             val current = prefs[Keys.ENABLED_PROTECTED_APPS] ?: AppSettings.DEFAULT_PROTECTED_IDS
             prefs[Keys.ENABLED_PROTECTED_APPS] = if (enabled) current + appId else current - appId
         }
+    }
+
+    suspend fun updateAiObservationLevel(level: AiObservationLevel) {
+        context.privacyDataStore.edit { it[Keys.AI_OBSERVATION_LEVEL] = level.name }
+    }
+
+    suspend fun updateConfidenceThreshold(threshold: Float) {
+        context.privacyDataStore.edit {
+            it[Keys.CONFIDENCE_THRESHOLD] = threshold.coerceIn(
+                AppSettings.MIN_CONFIDENCE_THRESHOLD,
+                AppSettings.MAX_CONFIDENCE_THRESHOLD
+            )
+        }
+    }
+
+    suspend fun updateImmediateClearOnAbsence(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] = enabled }
     }
 
     suspend fun recordPhotoProtected(detectedItems: Int) {

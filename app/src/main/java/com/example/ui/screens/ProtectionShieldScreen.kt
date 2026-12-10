@@ -100,6 +100,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
@@ -153,6 +154,9 @@ fun ProtectionShieldScreen(
     onClearBrowserOverlays: () -> Unit,
     onStopShield: () -> Unit,
     onGrayscaleBlurChange: (Boolean) -> Unit = {},
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
+    onConfidenceThresholdChange: (Float) -> Unit = {},
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -241,7 +245,10 @@ fun ProtectionShieldScreen(
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
                         onBlurIntensityChange = onBlurIntensityChange,
-                        onGrayscaleBlurChange = onGrayscaleBlurChange
+                        onGrayscaleBlurChange = onGrayscaleBlurChange,
+                        onAiObservationLevelChange = onAiObservationLevelChange,
+                        onConfidenceThresholdChange = onConfidenceThresholdChange,
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(

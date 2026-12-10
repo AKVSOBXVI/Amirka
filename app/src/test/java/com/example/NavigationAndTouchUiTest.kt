@@ -7,12 +7,14 @@ import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -235,5 +237,67 @@ class NavigationAndTouchUiTest {
         composeRule.onNodeWithText("نطاق الدعم على iPhone و iPad").assertIsDisplayed()
 
         assertTrue(composeRule.onAllNodesWithTag("settings_download_apk_button").fetchSemanticsNodes().isEmpty())
+    }
+
+    @Test
+    fun aiPrecisionObservationControls_renderWithDefaultsAndRespondToClicks() {
+        val viewModel = launchAuthenticatedApp()
+
+        composeRule.onNodeWithTag("nav_settings").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("ai_observation_human_precision")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("دقة وملاحظة الذكاء الاصطناعي").assertIsDisplayed()
+        composeRule.onNodeWithText("رؤية بشرية دقيقة (فقط الهدف)").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("confidence_threshold_slider")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("عتبة الثقة").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("immediate_clear_switch")
+            .performScrollTo()
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("إلغاء فوري عند غياب الهدف").assertIsDisplayed()
+
+        // Switch observation level and toggle immediate clear switch cleanly
+        composeRule.onNodeWithTag("ai_observation_balanced_audit")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            viewModel.settings.value.aiObservationLevel == com.example.domain.model.AiObservationLevel.BALANCED_AUDIT
+        }
+        composeRule.onNodeWithTag("ai_observation_balanced_audit").assertIsSelected()
+
+        composeRule.onNodeWithTag("ai_observation_human_precision")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            viewModel.settings.value.aiObservationLevel == com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+        }
+        composeRule.onNodeWithTag("ai_observation_human_precision").assertIsSelected()
+
+        composeRule.onNodeWithTag("immediate_clear_switch")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            !viewModel.settings.value.immediateClearOnAbsence
+        }
+
+        composeRule.onNodeWithTag("immediate_clear_switch")
+            .performScrollTo()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            viewModel.settings.value.immediateClearOnAbsence
+        }
     }
 }

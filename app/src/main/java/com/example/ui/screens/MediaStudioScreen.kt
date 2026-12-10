@@ -87,6 +87,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.ai.MediaStorageHelper
+import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
@@ -131,6 +132,9 @@ fun MediaStudioScreen(
     onPersonFilterChange: (PersonFilter) -> Unit,
     onBlurIntensityChange: (Float) -> Unit,
     onGrayscaleBlurChange: (Boolean) -> Unit = {},
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
+    onConfidenceThresholdChange: (Float) -> Unit = {},
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -245,7 +249,10 @@ fun MediaStudioScreen(
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
                         onBlurIntensityChange = onBlurIntensityChange,
-                        onGrayscaleBlurChange = onGrayscaleBlurChange
+                        onGrayscaleBlurChange = onGrayscaleBlurChange,
+                        onAiObservationLevelChange = onAiObservationLevelChange,
+                        onConfidenceThresholdChange = onConfidenceThresholdChange,
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -282,7 +289,10 @@ fun MediaStudioScreen(
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
                         onBlurIntensityChange = onBlurIntensityChange,
-                        onGrayscaleBlurChange = onGrayscaleBlurChange
+                        onGrayscaleBlurChange = onGrayscaleBlurChange,
+                        onAiObservationLevelChange = onAiObservationLevelChange,
+                        onConfidenceThresholdChange = onConfidenceThresholdChange,
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                     )
                 }
             }
@@ -334,7 +344,10 @@ private fun PhotoStudioContent(
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
     onBlurIntensityChange: (Float) -> Unit,
-    onGrayscaleBlurChange: (Boolean) -> Unit
+    onGrayscaleBlurChange: (Boolean) -> Unit,
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit,
+    onConfidenceThresholdChange: (Float) -> Unit,
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit
 ) {
     if (isExpandedScreen) {
         Row(
@@ -372,7 +385,13 @@ private fun PhotoStudioContent(
                         onPersonFilterChange = onPersonFilterChange,
                         onBlurIntensityChange = onBlurIntensityChange,
                         grayscaleBlur = settings.grayscaleBlur,
-                        onGrayscaleBlurChange = onGrayscaleBlurChange
+                        onGrayscaleBlurChange = onGrayscaleBlurChange,
+                        aiObservationLevel = settings.aiObservationLevel,
+                        onAiObservationLevelChange = onAiObservationLevelChange,
+                        confidenceThreshold = settings.confidenceThreshold,
+                        onConfidenceThresholdChange = onConfidenceThresholdChange,
+                        immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                     )
                 }
                 item {
@@ -410,7 +429,13 @@ private fun PhotoStudioContent(
                     onPersonFilterChange = onPersonFilterChange,
                     onBlurIntensityChange = onBlurIntensityChange,
                     grayscaleBlur = settings.grayscaleBlur,
-                    onGrayscaleBlurChange = onGrayscaleBlurChange
+                    onGrayscaleBlurChange = onGrayscaleBlurChange,
+                    aiObservationLevel = settings.aiObservationLevel,
+                    onAiObservationLevelChange = onAiObservationLevelChange,
+                    confidenceThreshold = settings.confidenceThreshold,
+                    onConfidenceThresholdChange = onConfidenceThresholdChange,
+                    immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                 )
             }
         }
@@ -680,7 +705,10 @@ private fun VideoStudioContent(
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
     onBlurIntensityChange: (Float) -> Unit,
-    onGrayscaleBlurChange: (Boolean) -> Unit
+    onGrayscaleBlurChange: (Boolean) -> Unit,
+    onAiObservationLevelChange: (AiObservationLevel) -> Unit,
+    onConfidenceThresholdChange: (Float) -> Unit,
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -987,7 +1015,13 @@ private fun VideoStudioContent(
                         onPersonFilterChange = onPersonFilterChange,
                         onBlurIntensityChange = onBlurIntensityChange,
                         grayscaleBlur = settings.grayscaleBlur,
-                        onGrayscaleBlurChange = onGrayscaleBlurChange
+                        onGrayscaleBlurChange = onGrayscaleBlurChange,
+                        aiObservationLevel = settings.aiObservationLevel,
+                        onAiObservationLevelChange = onAiObservationLevelChange,
+                        confidenceThreshold = settings.confidenceThreshold,
+                        onConfidenceThresholdChange = onConfidenceThresholdChange,
+                        immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                     )
                 }
             }
@@ -1010,7 +1044,13 @@ private fun VideoStudioContent(
                     onPersonFilterChange = onPersonFilterChange,
                     onBlurIntensityChange = onBlurIntensityChange,
                     grayscaleBlur = settings.grayscaleBlur,
-                    onGrayscaleBlurChange = onGrayscaleBlurChange
+                    onGrayscaleBlurChange = onGrayscaleBlurChange,
+                    aiObservationLevel = settings.aiObservationLevel,
+                    onAiObservationLevelChange = onAiObservationLevelChange,
+                    confidenceThreshold = settings.confidenceThreshold,
+                    onConfidenceThresholdChange = onConfidenceThresholdChange,
+                    immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
                 )
             }
         }

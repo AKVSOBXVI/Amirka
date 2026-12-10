@@ -1425,6 +1425,161 @@ class PersonTrackingAndBlurTest {
         )
         assertTrue("Expected negative male bias >= 0.12 for clean-shaven man, got $cleanShavenManBias", cleanShavenManBias <= -0.12f)
     }
+
+    @Test
+    fun facialDetailAnalyzerDetectsStubbleTextureHarshLightingAndBlurriness() {
+        val size = 128
+
+        // 1. Sharp evenly lit face with smooth forehead/cheeks & textured darker chin/jaw stubble
+        val stubblePixels = IntArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                val baseVal = when {
+                    y in 78..112 && x in 40..87 -> {
+                        // High-frequency stubble micro-contrast + darker chin
+                        if (((x + y) % 2) == 0) 128 else 72
+                    }
+                    y in 28..99 && x in 28..99 -> {
+                        // Mild realistic skin gradient so global sharpness passes
+                        if ((x % 4) == 0) 182 else 196
+                    }
+                    else -> 195
+                }
+                stubblePixels[y * size + x] = Color.rgb(baseVal, baseVal, baseVal)
+            }
+        }
+        val stubbleReport = com.example.ai.FacialDetailAnalyzer.analyze128x128Pixels(stubblePixels)
+        assertTrue("Sharp stubble face should pass detailQualityOk", stubbleReport.detailQualityOk)
+        assertFalse("Evenly lit face should not be lightingSkewed", stubbleReport.lightingSkewed)
+        assertTrue("Lower jaw/chin micro-contrast should raise male cue score, got ${stubbleReport.lowerFaceMaleCueScore}", stubbleReport.lowerFaceMaleCueScore > 0.20f)
+        assertTrue("Male stubble cue should apply negative female detailBias, got ${stubbleReport.detailBias}", stubbleReport.detailBias < -0.02f)
+
+        // 2. Extreme bilateral cheek lighting asymmetry (left shadow vs right bright light)
+        val harshShadowPixels = IntArray(size * size) { idx ->
+            val x = idx % size
+            val v = if (x < 64) 40 else 220
+            Color.rgb(v, v, v)
+        }
+        val shadowReport = com.example.ai.FacialDetailAnalyzer.analyze128x128Pixels(harshShadowPixels)
+        assertTrue(shadowReport.lightingSkewed)
+        assertFalse(shadowReport.detailQualityOk)
+
+        // 3. Uniform blurry crop with near-zero edge gradients
+        val blurryPixels = IntArray(size * size) { Color.rgb(140, 130, 125) }
+        val blurryReport = com.example.ai.FacialDetailAnalyzer.analyze128x128Pixels(blurryPixels)
+        assertFalse(blurryReport.detailQualityOk)
+    }
+
+    @Test
+    fun humanPrecisionConsensusAndImmediateClearSettingsBehaveStrictly() {
+        val defaultHuman = AppSettings()
+        assertEquals(com.example.domain.model.AiObservationLevel.HUMAN_PRECISION, defaultHuman.aiObservationLevel)
+        assertEquals(0.75f, defaultHuman.confidenceThreshold, 0.001f)
+        assertTrue(defaultHuman.immediateClearOnAbsence)
+        assertEquals(1, defaultHuman.effectiveAbsenceConfirmFrames)
+        assertEquals(200L, defaultHuman.effectiveStaleBoxTtlMs)
+
+        val delayedClear = defaultHuman.copy(immediateClearOnAbsence = false)
+        assertEquals(2, delayedClear.effectiveAbsenceConfirmFrames)
+        assertEquals(260L, delayedClear.effectiveStaleBoxTtlMs)
+
+        val face = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = RectF(100f, 100f, 220f, 240f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.88f
+        )
+
+        // Under HUMAN_PRECISION (slider = 0.78 -> effective min = 0.81), 2 frames must NOT accept
+        val twoFrames = TrackedGenderState(
+            emaFemaleConf = 0.88f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 2,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = face,
+                genderState = twoFrames,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+
+        // Mixed vote inside 3 frames must NOT accept in HUMAN_PRECISION
+        val mixedThree = TrackedGenderState(
+            emaFemaleConf = 0.86f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.MALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = face,
+                genderState = mixedThree,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+
+        // Confidence below boosted 0.81 threshold must NOT accept in HUMAN_PRECISION
+        val belowThreshold = TrackedGenderState(
+            emaFemaleConf = 0.79f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = face.copy(femaleConfidence = 0.79f),
+                genderState = belowThreshold,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+
+        // Unanimous 3 frames above boosted threshold (0.85 >= 0.81) accepts cleanly
+        val unanimousStrong = TrackedGenderState(
+            emaFemaleConf = 0.85f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = face.copy(femaleConfidence = 0.85f),
+                genderState = unanimousStrong,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+
+        // FAST_RESPONSE accepts on 1 frame cleanly when confidence satisfies lowered threshold (0.75 - 0.04 = 0.71)
+        val singleFast = TrackedGenderState(
+            emaFemaleConf = 0.73f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 1,
+            recentVotes = listOf(DetectedGender.FEMALE)
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = face.copy(femaleConfidence = 0.73f),
+                genderState = singleFast,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.FAST_RESPONSE,
+                confidenceThreshold = 0.75f
+            )
+        )
+    }
 }
 
 

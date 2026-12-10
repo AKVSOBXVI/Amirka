@@ -26,17 +26,161 @@ import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
 
+data class FacialDetailReport(
+    val lowerFaceTextureContrast: Float,
+    val lightingAsymmetry: Float,
+    val sharpnessScore: Float,
+    val detailQualityOk: Boolean,
+    val lightingSkewed: Boolean,
+    val lowerFaceMaleCueScore: Float,
+    val detailBias: Float
+)
+
+object FacialDetailAnalyzer {
+    private const val SIZE = 128
+
+    fun analyze128x128Pixels(pixels: IntArray): FacialDetailReport {
+        if (pixels.size < SIZE * SIZE) {
+            return FacialDetailReport(
+                lowerFaceTextureContrast = 0f,
+                lightingAsymmetry = 0f,
+                sharpnessScore = 10f,
+                detailQualityOk = true,
+                lightingSkewed = false,
+                lowerFaceMaleCueScore = 0f,
+                detailBias = 0f
+            )
+        }
+
+        // 1. Bilateral cheek luminance asymmetry (left cheek vs right cheek)
+        var leftSum = 0L
+        var leftCount = 0
+        var rightSum = 0L
+        var rightCount = 0
+        for (y in 46..78) {
+            val row = y * SIZE
+            for (x in 30..58) {
+                leftSum += luma(pixels[row + x])
+                leftCount++
+            }
+            for (x in 69..97) {
+                rightSum += luma(pixels[row + x])
+                rightCount++
+            }
+        }
+        val leftMean = if (leftCount > 0) leftSum.toFloat() / leftCount else 128f
+        val rightMean = if (rightCount > 0) rightSum.toFloat() / rightCount else 128f
+        val lightingAsymmetry = (abs(leftMean - rightMean) / 255f).coerceIn(0f, 1f)
+
+        // 2. Central sharpness via finite-difference gradient energy
+        var gradSum = 0L
+        var gradCount = 0
+        for (y in 28..99 step 2) {
+            val row = y * SIZE
+            val nextRow = (y + 1) * SIZE
+            for (x in 28..99 step 2) {
+                val c = luma(pixels[row + x])
+                val rx = luma(pixels[row + x + 1])
+                val dy = luma(pixels[nextRow + x])
+                gradSum += abs(c - rx) + abs(c - dy)
+                gradCount++
+            }
+        }
+        val sharpnessScore = if (gradCount > 0) gradSum.toFloat() / gradCount else 0f
+
+        // 3. Upper cheek/forehead smooth reference texture vs lower jaw/chin/upper-lip micro-contrast
+        var upperGradSum = 0L
+        var upperLumaSum = 0L
+        var upperCount = 0
+        for (y in 34..54) {
+            val row = y * SIZE
+            for (x in 38..89) {
+                val c = luma(pixels[row + x])
+                val rx = luma(pixels[row + x + 1])
+                val dx2 = luma(pixels[row + x + 2])
+                upperGradSum += abs(c - rx) + abs(c - dx2) / 2
+                upperLumaSum += c
+                upperCount++
+            }
+        }
+        val upperGradMean = if (upperCount > 0) upperGradSum.toFloat() / upperCount else 1f
+        val upperLumaMean = if (upperCount > 0) upperLumaSum.toFloat() / upperCount else 128f
+
+        var lowerGradSum = 0L
+        var lowerLumaSum = 0L
+        var lowerCount = 0
+        for (y in 78..112) {
+            val row = y * SIZE
+            for (x in 40..87) {
+                val c = luma(pixels[row + x])
+                val rx = luma(pixels[row + x + 1])
+                val dx2 = luma(pixels[row + x + 2])
+                lowerGradSum += abs(c - rx) + abs(c - dx2) / 2
+                lowerLumaSum += c
+                lowerCount++
+            }
+        }
+        val lowerGradMean = if (lowerCount > 0) lowerGradSum.toFloat() / lowerCount else 0f
+        val lowerLumaMean = if (lowerCount > 0) lowerLumaSum.toFloat() / lowerCount else 128f
+
+        val textureRatio = lowerGradMean / max(upperGradMean, 2.5f)
+        val lowerDarkDrop = ((upperLumaMean - lowerLumaMean) / 255f).coerceIn(0f, 1f)
+        val lowerFaceTextureContrast = (textureRatio * 0.45f + lowerDarkDrop * 1.4f).coerceIn(0f, 3f)
+
+        val detailQualityOk = sharpnessScore >= 4.2f && lightingAsymmetry < 0.34f
+        val lightingSkewed = lightingAsymmetry >= 0.24f
+
+        // Strong jaw/chin micro-contrast & darkening when sharp & evenly lit points toward stubble/beard texture
+        val rawMaleCue = when {
+            sharpnessScore < 4.5f -> 0f
+            textureRatio >= 1.55f && lowerDarkDrop >= 0.08f ->
+                ((textureRatio - 1.35f) * 0.45f + lowerDarkDrop * 1.8f).coerceIn(0f, 1f)
+            textureRatio >= 1.38f && lowerGradMean >= 8.5f ->
+                ((textureRatio - 1.30f) * 0.38f + lowerDarkDrop * 1.2f).coerceIn(0f, 0.75f)
+            else -> 0f
+        }
+        val detailBias = if (lightingSkewed) {
+            (-rawMaleCue * 0.06f).coerceIn(-0.14f, 0.04f)
+        } else if (rawMaleCue > 0.08f) {
+            (-rawMaleCue * 0.14f).coerceIn(-0.14f, 0.04f)
+        } else {
+            0f
+        }
+
+        return FacialDetailReport(
+            lowerFaceTextureContrast = lowerFaceTextureContrast,
+            lightingAsymmetry = lightingAsymmetry,
+            sharpnessScore = sharpnessScore,
+            detailQualityOk = detailQualityOk,
+            lightingSkewed = lightingSkewed,
+            lowerFaceMaleCueScore = rawMaleCue,
+            detailBias = detailBias
+        )
+    }
+
+    private fun luma(argb: Int): Int {
+        val r = (argb ushr 16) and 0xFF
+        val g = (argb ushr 8) and 0xFF
+        val b = argb and 0xFF
+        return (r * 30 + g * 59 + b * 11) / 100
+    }
+}
+
 data class GenderPrediction(
     val gender: DetectedGender,
     val femaleConfidence: Float,
     val hasModelScore: Boolean = gender != DetectedGender.UNKNOWN || abs(femaleConfidence - 0.5f) > 0.001f,
-    val viewsConsistent: Boolean = true
+    val viewsConsistent: Boolean = true,
+    val detailQualityOk: Boolean = true,
+    val lightingSkewed: Boolean = false,
+    val lowerFaceMaleCueScore: Float = 0f
 ) {
     val isAmbiguous: Boolean
         get() = !hasModelScore ||
             gender == DetectedGender.UNKNOWN ||
             !viewsConsistent ||
-            femaleConfidence in 0.39f..0.61f
+            femaleConfidence in 0.39f..0.61f ||
+            ((!detailQualityOk || lightingSkewed) && femaleConfidence in 0.25f..0.78f)
 
     fun matchesFilter(personFilter: PersonFilter): Boolean =
         SharedStrictFilterEngine.matchesFilter(
@@ -50,7 +194,7 @@ data class GenderPrediction(
 interface GenderClassifier : AutoCloseable {
     override fun close() {}
     suspend fun warmUp() {}
-    suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction
+    suspend fun classifyFace(faceCrop: Bitmap, highScrutiny: Boolean = true): GenderPrediction
 }
 
 class LiteRtGenderClassifier(context: Context) : GenderClassifier {
@@ -83,10 +227,10 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         }
     }
 
-    override suspend fun classifyFace(faceCrop: Bitmap): GenderPrediction =
+    override suspend fun classifyFace(faceCrop: Bitmap, highScrutiny: Boolean): GenderPrediction =
         withContext(litertDispatcher) {
             if (faceCrop.width < 12 || faceCrop.height < 12) {
-                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)
+                return@withContext GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false, detailQualityOk = false)
             }
             if (!initAttempted) {
                 initModelOnExecutor()
@@ -98,6 +242,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
             try {
                 preprocessFaceBitmap(faceCrop, floatInput)
+                val detailReport = FacialDetailAnalyzer.analyze128x128Pixels(pixelBuffer)
                 var femaleProb = runInferenceForProb(model, floatInput) ?: return@withContext GenderPrediction(
                     DetectedGender.UNKNOWN,
                     0.5f,
@@ -105,7 +250,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 )
 
                 var hasScaleDisagreement = false
-                if (femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
+                if (highScrutiny || femaleProb in BORDERLINE_LOW..BORDERLINE_HIGH) {
                     val origProb = femaleProb
                     fillMirroredFromPixelBuffer(floatInput)
                     val mirroredProb = runInferenceForProb(model, floatInput)
@@ -122,20 +267,24 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                         else -> null
                     }
                     femaleProb = if (innerAvg != null) {
-                        val crossesZeroBoundary = (outerAvg >= 0.54f && innerAvg <= 0.44f) ||
-                            (outerAvg <= 0.46f && innerAvg >= 0.56f)
-                        val wideDisagreement = abs(outerAvg - innerAvg) >= 0.22f
+                        val crossesZeroBoundary = (outerAvg >= 0.52f && innerAvg <= 0.46f) ||
+                            (outerAvg <= 0.48f && innerAvg >= 0.54f)
+                        val wideDisagreement = abs(outerAvg - innerAvg) >= 0.18f
                         if (crossesZeroBoundary || wideDisagreement) {
                             hasScaleDisagreement = true
                         }
-                        (outerAvg * 0.38f + innerAvg * 0.62f).coerceIn(0f, 1f)
+                        (outerAvg * 0.34f + innerAvg * 0.66f + detailReport.detailBias).coerceIn(0f, 1f)
                     } else {
-                        outerAvg.coerceIn(0f, 1f)
+                        (outerAvg + detailReport.detailBias).coerceIn(0f, 1f)
                     }
+                } else {
+                    femaleProb = (femaleProb + detailReport.detailBias).coerceIn(0f, 1f)
                 }
 
                 val gender = when {
-                    hasScaleDisagreement && femaleProb in 0.28f..0.72f -> DetectedGender.UNKNOWN
+                    hasScaleDisagreement && femaleProb in 0.26f..0.76f -> DetectedGender.UNKNOWN
+                    highScrutiny && (!detailReport.detailQualityOk || detailReport.lightingSkewed) && femaleProb in 0.28f..0.78f ->
+                        DetectedGender.UNKNOWN
                     femaleProb >= 0.64f -> DetectedGender.FEMALE
                     femaleProb <= 0.36f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
@@ -144,7 +293,10 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     gender = gender,
                     femaleConfidence = femaleProb,
                     hasModelScore = true,
-                    viewsConsistent = !hasScaleDisagreement
+                    viewsConsistent = !hasScaleDisagreement,
+                    detailQualityOk = detailReport.detailQualityOk,
+                    lightingSkewed = detailReport.lightingSkewed,
+                    lowerFaceMaleCueScore = detailReport.lowerFaceMaleCueScore
                 )
             } catch (_: Throwable) {
                 GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)

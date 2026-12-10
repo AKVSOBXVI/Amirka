@@ -134,17 +134,28 @@ class ScreenShieldService : Service() {
     private var currentSettings = AppSettings()
     private lateinit var detector: PersonDetectorEngine
 
-    private val motionTracker = PersonMotionTracker(
-        maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
-        holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
-        strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+    private var motionTracker = PersonMotionTracker(
+        maxMissedFrames = currentSettings.effectiveAbsenceConfirmFrames,
+        holdGracePeriodMs = currentSettings.effectiveStaleBoxTtlMs,
+        strictExpirationTtlMs = currentSettings.effectiveStaleBoxTtlMs
     )
-    private val haloTracker = HaloMotionTracker(
-        maxBlindFollowMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+    private var haloTracker = HaloMotionTracker(
+        maxBlindFollowMs = currentSettings.effectiveStaleBoxTtlMs
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 28.0f)
+
+    private fun reconfigureTrackersForSettings(s: AppSettings) {
+        val absenceFrames = s.effectiveAbsenceConfirmFrames
+        val ttlMs = s.effectiveStaleBoxTtlMs
+        motionTracker = PersonMotionTracker(
+            maxMissedFrames = absenceFrames,
+            holdGracePeriodMs = ttlMs,
+            strictExpirationTtlMs = ttlMs
+        )
+        haloTracker = HaloMotionTracker(maxBlindFollowMs = ttlMs)
+    }
 
     private var windowManager: WindowManager? = null
     private var overlayView: ShieldOverlayView? = null
@@ -393,6 +404,9 @@ class ScreenShieldService : Service() {
 
             var lastFilter = initSettings.personFilter
             var lastTarget = initSettings.blurTarget
+            var lastObsLevel = initSettings.aiObservationLevel
+            var lastConfThreshold = initSettings.confidenceThreshold
+            var lastImmediateClear = initSettings.immediateClearOnAbsence
             var lastRenderedStyle = initSettings.blurStyle
             var lastRenderedIntensity = initSettings.blurIntensity
             var lastRenderedGrayscale = initSettings.grayscaleBlur
@@ -401,18 +415,29 @@ class ScreenShieldService : Service() {
             var consecutiveEmptyDetectorScans = 0
             var lastInferLatencyMs = 0L
             var consecutiveHeavySkips = 0
+            reconfigureTrackersForSettings(initSettings)
 
             while (isActive) {
                     val activeSettings = currentSettings
                     val filterChanged = activeSettings.personFilter != lastFilter
                     val targetChanged = activeSettings.blurTarget != lastTarget
-                    if (filterChanged || targetChanged) {
+                    val obsChanged = activeSettings.aiObservationLevel != lastObsLevel
+                    val confChanged = abs(activeSettings.confidenceThreshold - lastConfThreshold) > 0.01f
+                    val immediateClearChanged = activeSettings.immediateClearOnAbsence != lastImmediateClear
+
+                    if (filterChanged || targetChanged || obsChanged || confChanged || immediateClearChanged) {
                         lastFilter = activeSettings.personFilter
                         lastTarget = activeSettings.blurTarget
+                        lastObsLevel = activeSettings.aiObservationLevel
+                        lastConfThreshold = activeSettings.confidenceThreshold
+                        lastImmediateClear = activeSettings.immediateClearOnAbsence
+                        reconfigureTrackersForSettings(activeSettings)
                         motionTracker.reset()
                         haloTracker.reset()
                         genderStabilizer.clear()
                         detector.resetTrackingState()
+                        sceneAnalyzer.reset()
+                        passiveOutsideAnalyzer.reset()
                         hasActiveDetections = false
                         activeNormalizedRegions = emptyList()
                         lastNonEmptyDetectionMs = 0L
@@ -441,12 +466,15 @@ class ScreenShieldService : Service() {
 
                     val loopStart = SystemClock.elapsedRealtime()
                     try {
-                        val sceneChange = if (hasActiveDetections && activeNormalizedRegions.isNotEmpty()) {
-                            passiveOutsideAnalyzer.analyzeOutsideRegions(frameBitmap, activeNormalizedRegions)
-                        } else {
-                            sceneAnalyzer.analyze(frameBitmap)
-                        }
+                        val maskedRegions = if (hasActiveDetections) activeNormalizedRegions else emptyList()
+                        val diff = sceneAnalyzer.analyzeContextualDiff(
+                            bitmap = frameBitmap,
+                            trackedNormalizedRegions = activeNormalizedRegions,
+                            maskedOverlayRegions = maskedRegions
+                        )
+                        val sceneChange = diff.changeType
                         val isFullSceneCut = sceneChange == SceneChangeType.SCENE_CUT
+                        val significantScrollOrEntry = diff.newEntryDetected || diff.backgroundScrollDelta >= 12f
 
                         if (isFullSceneCut && hasActiveDetections) {
                             motionTracker.reset()
@@ -475,13 +503,14 @@ class ScreenShieldService : Service() {
                         val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
 
                         val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
+                            !significantScrollOrEntry &&
                             hasActiveDetections &&
                             activeNormalizedRegions.isNotEmpty() &&
                             consecutiveEmptyDetectorScans == 0 &&
                             lastInferLatencyMs > (activeSettings.powerProfile.shieldIntervalMs * 1.45f) &&
                             consecutiveHeavySkips < 1
 
-                        if ((sceneChange == SceneChangeType.STATIC || shouldSmartSkipForLoad) &&
+                        if (((sceneChange == SceneChangeType.STATIC && !significantScrollOrEntry) || shouldSmartSkipForLoad) &&
                             hasActiveDetections &&
                             activeNormalizedRegions.isNotEmpty()
                         ) {
@@ -555,21 +584,19 @@ class ScreenShieldService : Service() {
                             powerProfile = activeSettings.powerProfile,
                             streamMode = true,
                             personFilter = activeSettings.personFilter,
-                            silhouetteFallbackWhenNoFaces = hadActive,
-                            occludedNormalizedRegions = activeNormalizedRegions
+                            silhouetteFallbackWhenNoFaces = hadActive && !activeSettings.immediateClearOnAbsence,
+                            occludedNormalizedRegions = activeNormalizedRegions,
+                            aiObservationLevel = activeSettings.aiObservationLevel,
+                            confidenceThreshold = activeSettings.confidenceThreshold,
+                            immediateClearOnAbsence = activeSettings.immediateClearOnAbsence
                         )
                         lastInferLatencyMs = (SystemClock.elapsedRealtime() - inferStart).coerceAtLeast(1L)
 
-                        val minFemConf = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            0.62f
-                        } else {
-                            PersonDetectorEngine.STREAM_MIN_FEMALE_CONFIDENCE
-                        }
-                        val maxFemForMale = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            0.38f
-                        } else {
-                            PersonDetectorEngine.STREAM_MAX_FEMALE_FOR_MALE
-                        }
+                        val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
+                            personFilter = activeSettings.personFilter,
+                            observationLevel = activeSettings.aiObservationLevel,
+                            confidenceThreshold = activeSettings.confidenceThreshold
+                        )
 
                         val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
                             val stabilized = genderStabilizer.stabilize(region, idx)
@@ -615,6 +642,7 @@ class ScreenShieldService : Service() {
                             frameWidth = frameBitmap.width,
                             frameHeight = frameBitmap.height,
                             allowSilhouetteFallback = hadActive &&
+                                !activeSettings.immediateClearOnAbsence &&
                                 activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                         )
 
@@ -641,17 +669,25 @@ class ScreenShieldService : Service() {
                             consecutiveEmptyDetectorScans++
                         }
 
+                        val effectiveTtlMs = activeSettings.effectiveStaleBoxTtlMs
+                        val effectiveAbsenceFrames = activeSettings.effectiveAbsenceConfirmFrames
                         val withinStaleBoxTtl = lastDetectorConfirmedMs > 0L &&
-                            (loopStart - lastDetectorConfirmedMs) < PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
-                        val staleTargetConfirmedGone = consecutiveEmptyDetectorScans >= PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES ||
+                            (loopStart - lastDetectorConfirmedMs) < effectiveTtlMs
+                        val clearedByVisualDiff = activeSettings.immediateClearOnAbsence &&
+                            extracted.normalizedBounds.isEmpty() &&
+                            (diff.backgroundScrollDelta >= 12f || diff.regionVisualChanges.any { it })
+                        val staleTargetConfirmedGone = clearedByVisualDiff ||
+                            consecutiveEmptyDetectorScans >= effectiveAbsenceFrames ||
                             (lastDetectorConfirmedMs > 0L && !withinStaleBoxTtl)
 
                         val boundsForTracking = if (extracted.normalizedBounds.isNotEmpty()) {
                             extracted.normalizedBounds
-                        } else if (hadActive &&
+                        } else if (!activeSettings.immediateClearOnAbsence &&
+                            hadActive &&
                             activeNormalizedRegions.isNotEmpty() &&
                             !staleTargetConfirmedGone &&
-                            rejectedNormBounds.isEmpty()
+                            rejectedNormBounds.isEmpty() &&
+                            diff.backgroundScrollDelta < 16f
                         ) {
                             haloTracker.trackViaHalo(
                                 bitmap = frameBitmap,
@@ -686,6 +722,7 @@ class ScreenShieldService : Service() {
                         if (extracted.normalizedBounds.isNotEmpty()) {
                             lastNonEmptyDetectionMs = loopStart
                         } else if (predictedNorm.isEmpty() &&
+                            !activeSettings.immediateClearOnAbsence &&
                             hadActive &&
                             activeNormalizedRegions.isNotEmpty() &&
                             !isFullSceneCut &&
@@ -1230,8 +1267,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
     }
 
     companion object {
-        private const val OVERLAY_UI_WATCHDOG_TTL_MS = 420L
-        private const val OVERLAY_WATCHDOG_CHECK_MS = 160L
+        private const val OVERLAY_UI_WATCHDOG_TTL_MS = 320L
+        private const val OVERLAY_WATCHDOG_CHECK_MS = 120L
     }
 
     private fun stepLerpAndInvalidate() {

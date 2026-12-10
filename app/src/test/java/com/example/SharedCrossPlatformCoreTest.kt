@@ -207,4 +207,93 @@ class SharedCrossPlatformCoreTest {
         assertEquals(SharedSceneChange.STATIC, scene.analyzeLuma8x8(checkerA))
         assertEquals(SharedSceneChange.SCENE_CUT, scene.analyzeLuma8x8(checkerB))
     }
+
+    @Test
+    fun contextualSceneDiffDetectsChromaCutsNewEntriesAndRegionChanges() {
+        val detector = SharedSceneChangeDetector(staticThreshold = 3.5f, sceneCutThreshold = 26.0f)
+        val g = 12
+        val total = g * g
+
+        fun makeSig(lumaVal: Int, rgVal: Int, byVal: Int) = com.example.shared.SharedContextualSignature(
+            gridSize = g,
+            luma = IntArray(total) { lumaVal },
+            chromaRG = IntArray(total) { rgVal },
+            chromaBY = IntArray(total) { byVal }
+        )
+
+        val trackedLeft = NormRect(0.10f, 0.20f, 0.35f, 0.60f)
+        val base = makeSig(128, -20, 10)
+
+        val first = detector.analyzeContextualDiff(base, listOf(trackedLeft))
+        assertEquals(SharedSceneChange.SCENE_CUT, first.changeType)
+        assertTrue(first.newEntryDetected)
+
+        val second = detector.analyzeContextualDiff(base, listOf(trackedLeft))
+        assertEquals(SharedSceneChange.STATIC, second.changeType)
+        assertFalse(second.newEntryDetected)
+        assertEquals(listOf(false), second.regionVisualChanges)
+
+        // Localized new entry in upper-right corner (outside trackedLeft) triggers MOTION + newEntryDetected
+        val withNewEntry = base.copy()
+        for (r in 1..3) {
+            for (c in 8..10) {
+                withNewEntry.luma[r * g + c] = 220
+            }
+        }
+        val entryResult = detector.analyzeContextualDiff(withNewEntry, listOf(trackedLeft))
+        assertEquals(SharedSceneChange.MOTION, entryResult.changeType)
+        assertTrue(entryResult.newEntryDetected)
+        assertFalse(entryResult.regionVisualChanges.first())
+
+        // Visual disappearance/change inside trackedLeft marks regionVisualChanges[0] = true
+        val regionChanged = withNewEntry.copy()
+        for (r in 3..6) {
+            for (c in 1..3) {
+                regionChanged.luma[r * g + c] = 20
+            }
+        }
+        val regionResult = detector.analyzeContextualDiff(regionChanged, listOf(trackedLeft))
+        assertTrue(regionResult.regionVisualChanges.first())
+
+        // Chroma-only scene cut (identical luma, flipped chromaRG) triggers SCENE_CUT
+        val chromaCut = makeSig(128, 85, -35)
+        val chromaCutResult = detector.analyzeContextualDiff(chromaCut, emptyList())
+        assertEquals(SharedSceneChange.SCENE_CUT, chromaCutResult.changeType)
+        assertTrue(chromaCutResult.meanChromaDiff >= 25f)
+    }
+
+    @Test
+    fun strictFilterEngineResolvesObservationLevelThresholdsAccurately() {
+        val (humanMinFem, humanMaxMale) = SharedStrictFilterEngine.resolveThresholds(
+            personFilter = SharedPersonFilter.WOMEN_ONLY,
+            observationLevel = com.example.shared.SharedObservationLevel.HUMAN_PRECISION,
+            confidenceThreshold = 0.75f
+        )
+        assertEquals(0.78f, humanMinFem, 0.001f)
+        assertEquals(0.22f, humanMaxMale, 0.001f)
+
+        val (balancedMinFem, balancedMaxMale) = SharedStrictFilterEngine.resolveThresholds(
+            personFilter = SharedPersonFilter.WOMEN_ONLY,
+            observationLevel = com.example.shared.SharedObservationLevel.BALANCED_AUDIT,
+            confidenceThreshold = 0.75f
+        )
+        assertEquals(0.75f, balancedMinFem, 0.001f)
+        assertEquals(0.25f, balancedMaxMale, 0.001f)
+
+        val (fastMinFem, fastMaxMale) = SharedStrictFilterEngine.resolveThresholds(
+            personFilter = SharedPersonFilter.MEN_ONLY,
+            observationLevel = com.example.shared.SharedObservationLevel.FAST_RESPONSE,
+            confidenceThreshold = 0.75f
+        )
+        assertEquals(0.71f, fastMinFem, 0.001f)
+        assertEquals(0.29f, fastMaxMale, 0.001f)
+
+        val (bothMinFem, bothMaxMale) = SharedStrictFilterEngine.resolveThresholds(
+            personFilter = SharedPersonFilter.WOMEN_AND_MEN,
+            observationLevel = com.example.shared.SharedObservationLevel.HUMAN_PRECISION,
+            confidenceThreshold = 0.85f
+        )
+        assertEquals(SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE, bothMinFem, 0.001f)
+        assertEquals(SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE, bothMaxMale, 0.001f)
+    }
 }

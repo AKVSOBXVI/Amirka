@@ -8,6 +8,7 @@ import com.example.domain.model.PersonFilter
 import com.example.domain.model.StrictPersonFilterEngine
 import com.example.domain.model.TemporalGenderStabilizer
 import com.example.domain.model.toNormRect
+import com.example.shared.SharedContextualSignature
 import com.example.shared.SharedSceneChange
 import com.example.shared.SharedSceneChangeDetector
 
@@ -17,11 +18,21 @@ enum class SceneChangeType {
     SCENE_CUT
 }
 
+data class SceneDiffAnalysis(
+    val changeType: SceneChangeType,
+    val meanLumaDiff: Float,
+    val meanChromaDiff: Float,
+    val backgroundScrollDelta: Float,
+    val newEntryDetected: Boolean,
+    val regionVisualChanges: List<Boolean> = emptyList()
+)
+
 /**
- * Ultra-lightweight 8x8 perceptual luminance analyzer (< 0.2ms per frame) used to:
- * 1) Skip redundant ML Kit inference on static frames (battery & CPU savings).
- * 2) Detect rapid clip transitions (TikTok / Reels / Shorts swipes) so previous clip blur
- *    is immediately cleared and a fresh analysis starts on the new clip.
+ * Ultra-lightweight perceptual luminance & chrominance contextual scene analyzer (< 0.25ms per frame):
+ * 1) Compares each frame with its predecessor to identify what actually changed (new entry,
+ *    target disappearance, background scroll, or scene cut) instead of treating frames in isolation.
+ * 2) Skips redundant inference only when neither background nor target regions show meaningful delta.
+ * 3) Clears stale overlays immediately when targets leave or scenes switch.
  */
 class FrameSceneAnalyzer(
     staticThreshold: Float = 3.5f,
@@ -52,6 +63,31 @@ class FrameSceneAnalyzer(
         val signature = computeSignature(bitmap)
         val normMasks = maskedNormalizedRegions.map { it.toNormRect() }
         return sharedDetector.analyzeLuma8x8OutsideRegions(signature, normMasks).toSceneChangeType()
+    }
+
+    /**
+     * Performs full 12x12 contextual luminance+chroma comparison against the previous frame,
+     * evaluating background scroll, localized new subject entries, and per-region visual changes.
+     */
+    fun analyzeContextualDiff(
+        bitmap: Bitmap,
+        trackedNormalizedRegions: List<RectF>,
+        maskedOverlayRegions: List<RectF> = emptyList()
+    ): SceneDiffAnalysis {
+        val sig = computeContextualSignature(bitmap)
+        val res = sharedDetector.analyzeContextualDiff(
+            current = sig,
+            trackedRegions = trackedNormalizedRegions.map { it.toNormRect() },
+            maskedOverlayRegions = maskedOverlayRegions.map { it.toNormRect() }
+        )
+        return SceneDiffAnalysis(
+            changeType = res.changeType.toSceneChangeType(),
+            meanLumaDiff = res.meanLumaDiff,
+            meanChromaDiff = res.meanChromaDiff,
+            backgroundScrollDelta = res.backgroundScrollDelta,
+            newEntryDetected = res.newEntryDetected,
+            regionVisualChanges = res.regionVisualChanges
+        )
     }
 
     private fun SharedSceneChange.toSceneChangeType(): SceneChangeType = when (this) {
@@ -132,5 +168,34 @@ class FrameSceneAnalyzer(
             }
         }
         return luma
+    }
+
+    private fun computeContextualSignature(bitmap: Bitmap): SharedContextualSignature {
+        val g = 12
+        val total = g * g
+        val luma = IntArray(total)
+        val chromaRG = IntArray(total)
+        val chromaBY = IntArray(total)
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) {
+            return SharedContextualSignature(g, luma, chromaRG, chromaBY)
+        }
+        var idx = 0
+        for (row in 0 until g) {
+            val y = ((h * (row * 2 + 1)) / (g * 2)).coerceIn(0, h - 1)
+            for (col in 0 until g) {
+                val x = ((w * (col * 2 + 1)) / (g * 2)).coerceIn(0, w - 1)
+                val c = bitmap.getPixel(x, y)
+                val r = (c ushr 16) and 0xFF
+                val gr = (c ushr 8) and 0xFF
+                val b = c and 0xFF
+                luma[idx] = (r * 30 + gr * 59 + b * 11) / 100
+                chromaRG[idx] = r - gr
+                chromaBY[idx] = b - ((r + gr) shr 1)
+                idx++
+            }
+        }
+        return SharedContextualSignature(g, luma, chromaRG, chromaBY)
     }
 }

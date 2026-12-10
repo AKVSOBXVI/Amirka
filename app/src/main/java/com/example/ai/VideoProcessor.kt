@@ -84,10 +84,12 @@ object VideoProcessor {
         if (outFile.exists()) outFile.delete()
 
         val retriever = MediaMetadataRetriever()
+        val absenceConfirmFrames = settings.effectiveAbsenceConfirmFrames
+        val staleBoxTtlMs = settings.effectiveStaleBoxTtlMs
         val motionTracker = PersonMotionTracker(
-            maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
-            holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
-            strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+            maxMissedFrames = absenceConfirmFrames,
+            holdGracePeriodMs = staleBoxTtlMs,
+            strictExpirationTtlMs = staleBoxTtlMs
         )
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
@@ -190,7 +192,11 @@ object VideoProcessor {
                     }
 
                     val frameTimeMs = frameIdx * frameStepMs
-                    val sceneChange = sceneAnalyzer.analyze(scaledFrame)
+                    val diff = sceneAnalyzer.analyzeContextualDiff(
+                        bitmap = scaledFrame,
+                        trackedNormalizedRegions = lastPredictedRects
+                    )
+                    val sceneChange = diff.changeType
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
                         motionTracker.reset()
                         genderStabilizer.clear()
@@ -203,7 +209,12 @@ object VideoProcessor {
                         consecutiveHeavySkips = 0
                     }
                     val hadTrackedBefore = lastPredictedRects.isNotEmpty()
+                    val regionOrEntryChanged = diff.newEntryDetected ||
+                        diff.backgroundScrollDelta >= 12f ||
+                        diff.regionVisualChanges.any { it }
+
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
+                        !regionOrEntryChanged &&
                         lastDetection != null &&
                         lastPredictedRects.isNotEmpty() &&
                         consecutiveEmptyDetectorFrames == 0 &&
@@ -213,7 +224,9 @@ object VideoProcessor {
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
 
-                    if ((sceneChange == SceneChangeType.STATIC || shouldSmartSkipForLoad) && lastDetection != null) {
+                    if (((sceneChange == SceneChangeType.STATIC && !regionOrEntryChanged) || shouldSmartSkipForLoad) &&
+                        lastDetection != null
+                    ) {
                         if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
                         detection = lastDetection
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
@@ -235,20 +248,18 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = hadTrackedBefore
+                            silhouetteFallbackWhenNoFaces = hadTrackedBefore && !settings.immediateClearOnAbsence,
+                            aiObservationLevel = settings.aiObservationLevel,
+                            confidenceThreshold = settings.confidenceThreshold,
+                            immediateClearOnAbsence = settings.immediateClearOnAbsence
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
-                        val minFemConf = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            0.62f
-                        } else {
-                            PersonDetectorEngine.STREAM_MIN_FEMALE_CONFIDENCE
-                        }
-                        val maxFemForMale = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            0.38f
-                        } else {
-                            PersonDetectorEngine.STREAM_MAX_FEMALE_FOR_MALE
-                        }
+                        val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
+                            personFilter = settings.personFilter,
+                            observationLevel = settings.aiObservationLevel,
+                            confidenceThreshold = settings.confidenceThreshold
+                        )
 
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
                             val stabilized = genderStabilizer.stabilize(region, idx)
@@ -294,6 +305,7 @@ object VideoProcessor {
                             frameWidth = encWidth,
                             frameHeight = encHeight,
                             allowSilhouetteFallback = hadTrackedBefore &&
+                                !settings.immediateClearOnAbsence &&
                                 settings.personFilter == PersonFilter.WOMEN_AND_MEN
                         )
                         val normalizedDetections = extracted.normalizedBounds
@@ -319,8 +331,12 @@ object VideoProcessor {
                         }
 
                         val expiredByTtl = lastDetectorConfirmedMs > 0L &&
-                            (frameTimeMs - lastDetectorConfirmedMs) >= PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
-                        val staleGone = consecutiveEmptyDetectorFrames >= PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES ||
+                            (frameTimeMs - lastDetectorConfirmedMs) >= staleBoxTtlMs
+                        val clearedByVisualDiff = settings.immediateClearOnAbsence &&
+                            normalizedDetections.isEmpty() &&
+                            diff.regionVisualChanges.any { it }
+                        val staleGone = clearedByVisualDiff ||
+                            consecutiveEmptyDetectorFrames >= absenceConfirmFrames ||
                             expiredByTtl
 
                         val trackedRegions = if (staleGone) {
