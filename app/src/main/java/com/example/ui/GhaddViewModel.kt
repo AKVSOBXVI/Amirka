@@ -56,6 +56,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.abs
 
 class GhaddViewModel(
     application: Application,
@@ -619,10 +620,12 @@ class GhaddViewModel(
     @Volatile
     private var isLiveVideoScanning = false
     private var lastLiveNonEmptyMs = 0L
+    private var lastLiveDetectorRunMs = 0L
     private var lastLiveInferMs = 0L
     private var liveConsecutiveSkips = 0
     private var liveConsecutiveEmpty = 0
     private var lastBrowserNonEmptyMs = 0L
+    private var lastBrowserDetectorRunMs = 0L
     private var lastBrowserInferMs = 0L
     private var browserConsecutiveSkips = 0
     private var browserConsecutiveEmpty = 0
@@ -645,11 +648,14 @@ class GhaddViewModel(
     private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 26.0f)
     private var lastBrowserNormalizedRegions: List<RectF> = emptyList()
 
+    fun canScanLiveVideoFrame(): Boolean = !isLiveVideoScanning
+
     fun resetLiveVideoTracking() {
         liveVideoTracker.reset()
         liveVideoSceneAnalyzer.reset()
         detector.resetTrackingState()
         lastLiveNonEmptyMs = 0L
+        lastLiveDetectorRunMs = 0L
         liveConsecutiveSkips = 0
         liveConsecutiveEmpty = 0
         _liveVideoRegions.value = emptyList()
@@ -689,6 +695,7 @@ class GhaddViewModel(
                     liveVideoTracker.reset()
                     detector.resetTrackingState()
                     lastLiveNonEmptyMs = 0L
+                    lastLiveDetectorRunMs = 0L
                     liveConsecutiveSkips = 0
                     liveConsecutiveEmpty = 0
                     _liveVideoRegions.value = emptyList()
@@ -699,10 +706,18 @@ class GhaddViewModel(
                     diff.backgroundScrollDelta >= 12f ||
                     diff.regionVisualChanges.any { it }
 
+                val hasMovingLiveTrack = liveVideoTracker.currentTracks().any {
+                    abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                }
+                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 120L else 180L
                 val isStaticHold = sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
-                    _liveVideoOverlayBitmap.value != null
+                    _liveVideoOverlayBitmap.value != null &&
+                    lastLiveDetectorRunMs > 0L &&
+                    (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
                 val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                    !activeSettings.immediateClearOnAbsence &&
+                    !hasMovingLiveTrack &&
                     !regionOrEntryChanged &&
                     _liveVideoRegions.value.isNotEmpty() &&
                     liveConsecutiveEmpty == 0 &&
@@ -726,6 +741,7 @@ class GhaddViewModel(
 
                 liveConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveVideoOverlayBitmap.value != null
+                lastLiveDetectorRunMs = nowMs
                 val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = frameBitmap,
@@ -782,7 +798,7 @@ class GhaddViewModel(
                     liveVideoTracker.update(normalized, nowMs)
                 }
                 val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
-                val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
+                val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                 var predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
                 if (predicted.isEmpty() &&
@@ -860,6 +876,7 @@ class GhaddViewModel(
                     browserTracker.reset()
                     detector.resetTrackingState()
                     lastBrowserNonEmptyMs = 0L
+                    lastBrowserDetectorRunMs = 0L
                     browserConsecutiveSkips = 0
                     browserConsecutiveEmpty = 0
                     lastBrowserNormalizedRegions = emptyList()
@@ -871,10 +888,17 @@ class GhaddViewModel(
                     diff.backgroundScrollDelta >= 12f ||
                     diff.regionVisualChanges.any { it }
 
+                val hasMovingBrowserTrack = browserTracker.currentTracks().any {
+                    abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                }
                 val isStaticHold = sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
-                    _browserOverlayBitmap.value != null
+                    _browserOverlayBitmap.value != null &&
+                    lastBrowserDetectorRunMs > 0L &&
+                    (nowMs - lastBrowserDetectorRunMs) < 220L
                 val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                    !activeSettings.immediateClearOnAbsence &&
+                    !hasMovingBrowserTrack &&
                     !regionOrEntryChanged &&
                     _browserRegions.value.isNotEmpty() &&
                     browserConsecutiveEmpty == 0 &&
@@ -899,6 +923,7 @@ class GhaddViewModel(
 
                 browserConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _browserOverlayBitmap.value != null
+                lastBrowserDetectorRunMs = nowMs
                 val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = snapshotBitmap,
@@ -955,7 +980,7 @@ class GhaddViewModel(
                     browserTracker.update(normalized, nowMs)
                 }
                 val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
-                val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.55f, padRatio = padRatio) }
+                val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.68f, padRatio = padRatio) }
 
                 val finalPredictedNorm = if (predictedNorm.isNotEmpty()) {
                     predictedNorm
@@ -1032,6 +1057,7 @@ class GhaddViewModel(
         browserSceneAnalyzer.reset()
         detector.resetTrackingState()
         lastBrowserNonEmptyMs = 0L
+        lastBrowserDetectorRunMs = 0L
         browserConsecutiveSkips = 0
         browserConsecutiveEmpty = 0
         lastBrowserNormalizedRegions = emptyList()

@@ -135,6 +135,7 @@ fun MediaStudioScreen(
     onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
     onConfidenceThresholdChange: (Float) -> Unit = {},
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
+    canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -292,7 +293,8 @@ fun MediaStudioScreen(
                         onGrayscaleBlurChange = onGrayscaleBlurChange,
                         onAiObservationLevelChange = onAiObservationLevelChange,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
-                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        canScanLiveVideoFrame = canScanLiveVideoFrame
                     )
                 }
             }
@@ -708,7 +710,8 @@ private fun VideoStudioContent(
     onGrayscaleBlurChange: (Boolean) -> Unit,
     onAiObservationLevelChange: (AiObservationLevel) -> Unit,
     onConfidenceThresholdChange: (Float) -> Unit,
-    onImmediateClearOnAbsenceChange: (Boolean) -> Unit
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
+    canScanLiveVideoFrame: () -> Boolean = { true }
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -809,7 +812,8 @@ private fun VideoStudioContent(
                                 uri = Uri.parse(videoState.sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
-                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 2L).coerceIn(45L, 110L),
+                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 3L).coerceIn(20L, 48L),
+                                canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
                                 onResetTracking = onResetLiveVideoTracking
                             )
@@ -1063,6 +1067,7 @@ private fun LiveTrackedVideoPreviewBox(
     liveTrackingEnabled: Boolean,
     overlayBitmap: Bitmap?,
     scanIntervalMs: Long,
+    canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit
 ) {
@@ -1112,7 +1117,7 @@ private fun LiveTrackedVideoPreviewBox(
     LaunchedEffect(liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs) {
         val tv = textureViewRef ?: return@LaunchedEffect
         while (isActive && liveTrackingEnabled && isPlaying) {
-            if (tv.isAvailable && tv.width > 0 && tv.height > 0) {
+            if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
                 val frame = runCatching { tv.getBitmap(360, 240) }.getOrNull()
                 if (frame != null) {
                     onScanFrame(frame)

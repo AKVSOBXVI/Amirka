@@ -124,9 +124,8 @@ class SharedMotionTracker(
                 val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
 
                 val alpha = when {
-                    existing.framesMissed > 0 || displacement >= 0.025f -> 1.0f
-                    displacement < 0.012f -> 0.44f
-                    else -> 0.92f
+                    existing.framesMissed > 0 || displacement >= 0.010f -> 1.0f
+                    else -> 0.72f
                 }
 
                 val smoothedBounds = if (alpha >= 0.99f) {
@@ -139,8 +138,16 @@ class SharedMotionTracker(
                         bottom = existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
                     )
                 }
-                val smoothVx = existing.velocityX * 0.30f + dx * 0.70f
-                val smoothVy = existing.velocityY * 0.30f + dy * 0.70f
+                val smoothVx = if (dx * existing.velocityX < 0f) {
+                    dx
+                } else {
+                    existing.velocityX * 0.25f + dx * 0.75f
+                }
+                val smoothVy = if (dy * existing.velocityY < 0f) {
+                    dy
+                } else {
+                    existing.velocityY * 0.25f + dy * 0.75f
+                }
 
                 updatedTracks.add(
                     SharedTrackedRegion(
@@ -155,11 +162,15 @@ class SharedMotionTracker(
             } else {
                 val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
                 val shouldKeepTrack = if (strictExpirationTtlMs != null) {
-                    val effectiveMaxTtl = min(holdGracePeriodMs.coerceAtLeast(200L), strictExpirationTtlMs)
-                    val withinTtl = elapsedSinceSeen < effectiveMaxTtl
-                    val withinMinAntiFlicker = elapsedSinceSeen < 200L
-                    val withinConfirmBudget = existing.framesMissed < maxMissedFrames
-                    withinTtl && (withinConfirmBudget || withinMinAntiFlicker)
+                    if (maxMissedFrames <= 1) {
+                        false
+                    } else {
+                        val effectiveMaxTtl = min(holdGracePeriodMs.coerceAtLeast(200L), strictExpirationTtlMs)
+                        val withinTtl = elapsedSinceSeen < effectiveMaxTtl
+                        val withinMinAntiFlicker = elapsedSinceSeen < 200L
+                        val withinConfirmBudget = existing.framesMissed < maxMissedFrames
+                        withinTtl && (withinConfirmBudget || withinMinAntiFlicker)
+                    }
                 } else {
                     val withinFrameBudget = existing.framesMissed < maxMissedFrames
                     val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs

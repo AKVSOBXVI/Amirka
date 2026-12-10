@@ -296,4 +296,36 @@ class SharedCrossPlatformCoreTest {
         assertEquals(SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE, bothMinFem, 0.001f)
         assertEquals(SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE, bothMaxMale, 0.001f)
     }
+
+    @Test
+    fun sharedMotionTrackerSnapsOnDirectionReversalAndClearsExitedPersonImmediately() {
+        val immediateTracker = SharedMotionTracker(
+            maxMissedFrames = 1,
+            holdGracePeriodMs = 200L,
+            strictExpirationTtlMs = 200L
+        )
+        val personA = NormRect(0.10f, 0.20f, 0.28f, 0.70f)
+        val personB = NormRect(0.60f, 0.20f, 0.78f, 0.70f)
+
+        val seeded = immediateTracker.update(listOf(personA, personB), nowElapsedMs = 1000L)
+        assertEquals(2, seeded.size)
+
+        // Person A moves right then abruptly reverses left -> velocityX snaps negative without EMA drag
+        val movedRight = immediateTracker.update(
+            listOf(NormRect(0.20f, 0.20f, 0.38f, 0.70f), personB),
+            nowElapsedMs = 1020L
+        )
+        val trackARight = movedRight.first { it.bounds.centerX < 0.45f }
+        assertTrue(trackARight.velocityX > 0.05f)
+
+        // Woman B disappears while Woman A reverses left: B must vanish on THAT exact frame (no 200ms ghost box!)
+        val reversedAndBExited = immediateTracker.update(
+            listOf(NormRect(0.12f, 0.20f, 0.30f, 0.70f)),
+            nowElapsedMs = 1040L
+        )
+        assertEquals(1, reversedAndBExited.size)
+        assertEquals(trackARight.trackId, reversedAndBExited.first().trackId)
+        assertTrue("Expected immediate negative velocityX on reversal, got ${reversedAndBExited.first().velocityX}", reversedAndBExited.first().velocityX < -0.05f)
+        assertEquals(0.12f, reversedAndBExited.first().bounds.left, 0.001f)
+    }
 }

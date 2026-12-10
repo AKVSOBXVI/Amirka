@@ -1580,6 +1580,27 @@ class PersonTrackingAndBlurTest {
             )
         )
     }
+
+    @Test
+    fun immediateClearMotionTrackerDropsExitedSubjectInSingleFrameWhileKeepingActiveSubject() {
+        val settings = AppSettings(immediateClearOnAbsence = true)
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = settings.effectiveAbsenceConfirmFrames,
+            holdGracePeriodMs = settings.effectiveStaleBoxTtlMs,
+            strictExpirationTtlMs = settings.effectiveStaleBoxTtlMs
+        )
+        val leftWoman = RectF(0.12f, 0.18f, 0.32f, 0.72f)
+        val rightWoman = RectF(0.62f, 0.18f, 0.82f, 0.72f)
+        val frame1 = tracker.update(listOf(leftWoman, rightWoman), nowElapsedMs = 3000L)
+        assertEquals(2, frame1.size)
+
+        // Left woman moves quickly right while right woman leaves screen -> right woman clears immediately at +16ms
+        val movedLeftWoman = RectF(0.24f, 0.18f, 0.44f, 0.72f)
+        val frame2 = tracker.update(listOf(movedLeftWoman), nowElapsedMs = 3016L)
+        assertEquals(1, frame2.size)
+        assertEquals(0.24f, frame2.first().bounds.left, 0.001f)
+        assertTrue(frame2.first().velocityX > 0.05f)
+    }
 }
 
 

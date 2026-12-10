@@ -546,7 +546,8 @@ fun GhaddAlBasarApp(
                                     onGrayscaleBlurChange = viewModel::setGrayscaleBlur,
                                     onAiObservationLevelChange = viewModel::setAiObservationLevel,
                                     onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
-                                    onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence
+                                    onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
+                                    canScanLiveVideoFrame = viewModel::canScanLiveVideoFrame
                                 )
 
                                 PageIndex.APPS -> ProtectedAppsScreen(

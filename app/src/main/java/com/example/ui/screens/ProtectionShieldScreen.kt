@@ -157,6 +157,7 @@ fun ProtectionShieldScreen(
     onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
     onConfidenceThresholdChange: (Float) -> Unit = {},
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
+    canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -248,7 +249,8 @@ fun ProtectionShieldScreen(
                         onGrayscaleBlurChange = onGrayscaleBlurChange,
                         onAiObservationLevelChange = onAiObservationLevelChange,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
-                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        canScanLiveVideoFrame = canScanLiveVideoFrame
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(
@@ -361,7 +363,7 @@ private fun ProtectedBrowserPane(
 
     LaunchedEffect(autoScanEnabled, scanIntervalMs, webViewRef, rendererCrashed) {
         while (isActive && autoScanEnabled && !rendererCrashed && webViewRef != null) {
-            delay(scanIntervalMs.coerceAtLeast(500L))
+            delay(scanIntervalMs.coerceIn(160L, 300L))
             captureAndScanWebView()
         }
     }
@@ -580,7 +582,7 @@ private fun ProtectedBrowserPane(
                                                 if (!rendererCrashed && view === webViewRef && view.isAttachedToWindow) {
                                                     captureAndScanWebView()
                                                 }
-                                            }, 450L)
+                                            }, 180L)
                                         }
                                     }
 
@@ -612,7 +614,7 @@ private fun ProtectedBrowserPane(
                                     setOnScrollChangeListener { _, _, _, _, _ ->
                                         if (autoScanEnabled && !rendererCrashed && !browserIsScanning) {
                                             val now = System.nanoTime() / 1_000_000L
-                                            if (now - lastScrollScanTimeMs >= 135L) {
+                                            if (now - lastScrollScanTimeMs >= 45L) {
                                                 lastScrollScanTimeMs = now
                                                 captureAndScanWebView()
                                             }

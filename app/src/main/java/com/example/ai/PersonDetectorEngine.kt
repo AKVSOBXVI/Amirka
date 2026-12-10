@@ -368,7 +368,7 @@ class PersonDetectorEngine(
                         prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
-                val refreshIntervalMs = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 140L else 160L
+                val refreshIntervalMs = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 95L else 115L
                 val shouldRunHeavyCropAnalysis = !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
                     (cachedHuman == null ||
                         prevGenderState == null ||

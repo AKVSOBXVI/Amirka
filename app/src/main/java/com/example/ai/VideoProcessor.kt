@@ -22,6 +22,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -178,6 +179,7 @@ object VideoProcessor {
             var detectedPeopleFrames = 0
             var consecutiveHeavySkips = 0
             var lastInferLatencyMs = 0L
+            var lastDetectorRunMs = -1000L
             for (frameIdx in 0 until totalFrames) {
                 coroutineContext.ensureActive()
                 val timeUs = frameIdx * frameStepMs * 1000L
@@ -205,6 +207,7 @@ object VideoProcessor {
                         lastDetection = null
                         lastPredictedRects = emptyList()
                         lastDetectorConfirmedMs = 0L
+                        lastDetectorRunMs = -1000L
                         consecutiveEmptyDetectorFrames = 0
                         consecutiveHeavySkips = 0
                     }
@@ -213,7 +216,12 @@ object VideoProcessor {
                         diff.backgroundScrollDelta >= 12f ||
                         diff.regionVisualChanges.any { it }
 
+                    val hasMovingTrack = motionTracker.currentTracks().any {
+                        abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                    }
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
+                        !settings.immediateClearOnAbsence &&
+                        !hasMovingTrack &&
                         !regionOrEntryChanged &&
                         lastDetection != null &&
                         lastPredictedRects.isNotEmpty() &&
@@ -221,16 +229,20 @@ object VideoProcessor {
                         lastInferLatencyMs > (frameStepMs * 1.45f) &&
                         consecutiveHeavySkips < 1
 
+                    val maxStaticHoldWithoutVerifyMs = if (settings.immediateClearOnAbsence) 120L else 180L
+                    val canStaticHold = sceneChange == SceneChangeType.STATIC &&
+                        !regionOrEntryChanged &&
+                        lastDetectorRunMs >= 0L &&
+                        (frameTimeMs - lastDetectorRunMs) < maxStaticHoldWithoutVerifyMs
+
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
 
-                    if (((sceneChange == SceneChangeType.STATIC && !regionOrEntryChanged) || shouldSmartSkipForLoad) &&
-                        lastDetection != null
-                    ) {
+                    if ((canStaticHold || shouldSmartSkipForLoad) && lastDetection != null) {
                         if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
                         detection = lastDetection
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
-                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
+                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         val held = if (sceneChange == SceneChangeType.STATIC) {
                             motionTracker.refreshHold(frameTimeMs)
                         } else {
@@ -241,6 +253,7 @@ object VideoProcessor {
                     } else {
                         consecutiveHeavySkips = 0
                         lastDetection?.maskBitmap?.recycle()
+                        lastDetectorRunMs = frameTimeMs
                         val inferStartMs = System.nanoTime() / 1_000_000L
                         val rawDetection = detector.detect(
                             bitmap = scaledFrame,
@@ -349,7 +362,7 @@ object VideoProcessor {
                             )
                         }
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
-                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
+                        val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
                         if (predictedRects.isEmpty() && staleGone) {
                             lastDetectorConfirmedMs = 0L
