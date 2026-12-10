@@ -70,6 +70,7 @@ object BlurRenderer {
     ): Boolean {
         return detection.faceRegions.isNotEmpty() ||
             detection.faceBounds.isNotEmpty() ||
+            detection.limbRegions.isNotEmpty() ||
             trackedNormalizedRegions.isNotEmpty() ||
             (detection.maskBitmap != null &&
                 !detection.maskBitmap.isRecycled &&
@@ -91,6 +92,10 @@ object BlurRenderer {
             regions = detection.faceRegions,
             personFilter = personFilter
         )
+        val filteredLimbs = StrictPersonFilterEngine.filterLimbRegions(
+            limbs = detection.limbRegions,
+            personFilter = personFilter
+        )
         val filteredDetection = detection.copy(
             faceRegions = selection.acceptedRegions,
             faceBounds = if (detection.faceRegions.isNotEmpty()) {
@@ -99,7 +104,8 @@ object BlurRenderer {
                 detection.faceBounds
             },
             detectedFacesCount = selection.acceptedRegions.size,
-            rejectedFaceBounds = (detection.rejectedFaceBounds + selection.rejectedBounds).distinct()
+            rejectedFaceBounds = (detection.rejectedFaceBounds + selection.rejectedBounds).distinct(),
+            limbRegions = filteredLimbs
         )
         return renderBlurredBitmap(
             source = source,
@@ -127,6 +133,10 @@ object BlurRenderer {
             regions = detection.faceRegions,
             personFilter = personFilter
         )
+        val filteredLimbs = StrictPersonFilterEngine.filterLimbRegions(
+            limbs = detection.limbRegions,
+            personFilter = personFilter
+        )
         val filteredDetection = detection.copy(
             faceRegions = selection.acceptedRegions,
             faceBounds = if (detection.faceRegions.isNotEmpty()) {
@@ -135,7 +145,8 @@ object BlurRenderer {
                 detection.faceBounds
             },
             detectedFacesCount = selection.acceptedRegions.size,
-            rejectedFaceBounds = (detection.rejectedFaceBounds + selection.rejectedBounds).distinct()
+            rejectedFaceBounds = (detection.rejectedFaceBounds + selection.rejectedBounds).distinct(),
+            limbRegions = filteredLimbs
         )
         return renderSelectiveOverlayOnly(
             source = source,
@@ -351,8 +362,24 @@ object BlurRenderer {
             }
         }
 
+        if (detection.limbRegions.isNotEmpty()) {
+            for (limb in detection.limbRegions) {
+                drawFeatheredRoundedRect(
+                    canvas = maskCanvas,
+                    cx = limb.centerX,
+                    cy = limb.centerY,
+                    halfW = limb.halfLength,
+                    halfH = limb.halfThickness,
+                    angleDeg = limb.angleDeg,
+                    scratch = scratch,
+                    featherRatio = 0.16f
+                )
+            }
+        }
+
         if (trackedNormalizedRegions.isNotEmpty() &&
             regionsToRender.isEmpty() &&
+            detection.limbRegions.isEmpty() &&
             (!includePersonMask || maskBmp == null || detection.personCoveragePercent < 2)
         ) {
             for (normRect in trackedNormalizedRegions) {
@@ -369,8 +396,8 @@ object BlurRenderer {
                         canvas = maskCanvas,
                         cx = pixelRect.centerX(),
                         cy = pixelRect.centerY(),
-                        halfW = pixelRect.width() * 0.50f,
-                        halfH = pixelRect.height() * 0.50f,
+                        halfW = pixelRect.width() * 0.47f,
+                        halfH = pixelRect.height() * 0.48f,
                         scratch = scratch
                     )
                 }
@@ -442,29 +469,33 @@ object BlurRenderer {
                 if (pt.y < minY) minY = pt.y
                 if (pt.y > maxY) maxY = pt.y
             }
-            val cw = (maxX - minX).coerceAtLeast(region.bounds.width())
-            val ch = (maxY - minY).coerceAtLeast(region.bounds.height())
+            val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.80f)
+            val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.84f)
             val cx = (minX + maxX) * 0.5f
-            val cy = (minY + maxY) * 0.5f - ch * 0.04f
+            val cy = (minY + maxY) * 0.5f + ch * 0.015f
             drawFeatheredRoundedRect(
                 canvas = canvas,
                 cx = cx,
                 cy = cy,
-                halfW = (cw * 0.56f).coerceAtLeast(10f),
-                halfH = (ch * 0.62f).coerceAtLeast(12f),
+                halfW = (cw * 0.485f).coerceAtLeast(8f),
+                halfH = (ch * 0.485f).coerceAtLeast(10f),
                 angleDeg = region.headEulerAngleZ,
-                scratch = scratch
+                scratch = scratch,
+                featherRatio = 0.13f,
+                cornerRatio = 0.52f
             )
         } else {
             val bounds = region.bounds
             drawFeatheredRoundedRect(
                 canvas = canvas,
                 cx = bounds.centerX(),
-                cy = bounds.centerY() - bounds.height() * 0.04f,
-                halfW = (bounds.width() * 0.58f).coerceAtLeast(10f),
-                halfH = (bounds.height() * 0.64f).coerceAtLeast(12f),
+                cy = bounds.centerY() + bounds.height() * 0.025f,
+                halfW = (bounds.width() * 0.44f).coerceAtLeast(8f),
+                halfH = (bounds.height() * 0.46f).coerceAtLeast(10f),
                 angleDeg = region.headEulerAngleZ,
-                scratch = scratch
+                scratch = scratch,
+                featherRatio = 0.13f,
+                cornerRatio = 0.52f
             )
         }
     }
@@ -480,13 +511,15 @@ object BlurRenderer {
         halfW: Float,
         halfH: Float,
         angleDeg: Float = 0f,
-        scratch: FeatheredDrawScratch = FeatheredDrawScratch()
+        scratch: FeatheredDrawScratch = FeatheredDrawScratch(),
+        featherRatio: Float = 0.20f,
+        cornerRatio: Float = 0.44f
     ) {
         val safeHw = halfW.coerceAtLeast(4f)
         val safeHh = halfH.coerceAtLeast(4f)
         val minor = min(safeHw, safeHh)
-        val cr = (minor * 0.44f).coerceAtLeast(2f)
-        val feather = (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
+        val cr = (minor * cornerRatio.coerceIn(0.25f, 0.85f)).coerceAtLeast(2f)
+        val feather = (minor * featherRatio.coerceIn(0.08f, 0.30f)).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
         val innerW = (safeHw - cr).coerceAtLeast(0f)
         val innerH = (safeHh - cr).coerceAtLeast(0f)
 

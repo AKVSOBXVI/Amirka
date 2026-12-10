@@ -76,6 +76,32 @@ data class FilteredFaceSelection(
         get() = acceptedRegions.map { it.bounds }
 }
 
+enum class LimbCategory {
+    HAND_ARM,
+    LEG_FOOT
+}
+
+data class LimbBlurRegion(
+    val centerX: Float,
+    val centerY: Float,
+    val halfLength: Float,
+    val halfThickness: Float,
+    val angleDeg: Float,
+    val category: LimbCategory,
+    val gender: DetectedGender = DetectedGender.UNKNOWN,
+    val femaleConfidence: Float = 0.5f,
+    val confirmedHuman: Boolean = (gender != DetectedGender.UNKNOWN)
+) {
+    fun boundingRect(): RectF {
+        val rad = Math.toRadians(angleDeg.toDouble())
+        val cosA = kotlin.math.abs(kotlin.math.cos(rad)).toFloat()
+        val sinA = kotlin.math.abs(kotlin.math.sin(rad)).toFloat()
+        val extX = halfLength * cosA + halfThickness * sinA
+        val extY = halfLength * sinA + halfThickness * cosA
+        return RectF(centerX - extX, centerY - extY, centerX + extX, centerY + extY)
+    }
+}
+
 internal fun DetectedGender.toShared(): SharedGender = when (this) {
     DetectedGender.FEMALE -> SharedGender.FEMALE
     DetectedGender.MALE -> SharedGender.MALE
@@ -170,6 +196,29 @@ object StrictPersonFilterEngine {
             acceptedRegions = accepted,
             rejectedBounds = rejected
         )
+    }
+
+    fun filterLimbRegions(
+        limbs: List<LimbBlurRegion>,
+        personFilter: PersonFilter,
+        minFemaleConfidence: Float = SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE,
+        maxFemaleConfidenceForMale: Float = SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE
+    ): List<LimbBlurRegion> {
+        if (limbs.isEmpty()) return emptyList()
+        return limbs.filter { limb ->
+            val resolved = SharedStrictFilterEngine.resolveStrictGender(
+                gender = limb.gender.toShared(),
+                femaleConfidence = limb.femaleConfidence,
+                minFemaleConfidence = minFemaleConfidence,
+                maxFemaleConfidenceForMale = maxFemaleConfidenceForMale
+            ).toAndroid()
+            when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> resolved == DetectedGender.FEMALE
+                PersonFilter.MEN_ONLY -> resolved == DetectedGender.MALE
+                PersonFilter.WOMEN_AND_MEN ->
+                    resolved == DetectedGender.FEMALE || resolved == DetectedGender.MALE || limb.confirmedHuman
+            }
+        }
     }
 }
 
@@ -286,7 +335,9 @@ data class AppSettings(
     val enabledProtectedApps: Set<String> = DEFAULT_PROTECTED_IDS,
     val aiObservationLevel: AiObservationLevel = AiObservationLevel.HUMAN_PRECISION,
     val confidenceThreshold: Float = 0.75f,
-    val immediateClearOnAbsence: Boolean = true
+    val immediateClearOnAbsence: Boolean = true,
+    val blurImageHands: Boolean = true,
+    val blurImageLegs: Boolean = true
 ) {
     val blurStrengthLevel: Int
         get() = intensityToLevel(blurIntensity)
@@ -351,13 +402,14 @@ data class DetectionMaskResult(
     val detectedFacesCount: Int,
     val processingTimeMs: Long,
     val faceRegions: List<DetectedFaceRegion> = emptyList(),
-    val rejectedFaceBounds: List<RectF> = emptyList()
+    val rejectedFaceBounds: List<RectF> = emptyList(),
+    val limbRegions: List<LimbBlurRegion> = emptyList()
 ) {
     val hasDetectedPeople: Boolean
-        get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || personCoveragePercent >= 2
+        get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || limbRegions.isNotEmpty() || personCoveragePercent >= 2
 
     val hasFilteredTargetPeople: Boolean
-        get() = faceRegions.isNotEmpty() || faceBounds.isNotEmpty()
+        get() = faceRegions.isNotEmpty() || faceBounds.isNotEmpty() || limbRegions.isNotEmpty()
 }
 
 sealed interface ImageStudioState {

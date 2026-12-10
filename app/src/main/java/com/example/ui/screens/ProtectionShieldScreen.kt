@@ -157,6 +157,8 @@ fun ProtectionShieldScreen(
     onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
     onConfidenceThresholdChange: (Float) -> Unit = {},
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
+    onBlurImageHandsChange: (Boolean) -> Unit = {},
+    onBlurImageLegsChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
@@ -250,6 +252,8 @@ fun ProtectionShieldScreen(
                         onAiObservationLevelChange = onAiObservationLevelChange,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        onBlurImageHandsChange = onBlurImageHandsChange,
+                        onBlurImageLegsChange = onBlurImageLegsChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame
                     )
 

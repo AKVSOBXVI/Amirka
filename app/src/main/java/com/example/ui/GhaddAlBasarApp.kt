@@ -547,6 +547,8 @@ fun GhaddAlBasarApp(
                                     onAiObservationLevelChange = viewModel::setAiObservationLevel,
                                     onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
                                     onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
+                                    onBlurImageHandsChange = viewModel::setBlurImageHands,
+                                    onBlurImageLegsChange = viewModel::setBlurImageLegs,
                                     canScanLiveVideoFrame = viewModel::canScanLiveVideoFrame
                                 )
 

@@ -1601,6 +1601,187 @@ class PersonTrackingAndBlurTest {
         assertEquals(0.24f, frame2.first().bounds.left, 0.001f)
         assertTrue(frame2.first().velocityX > 0.05f)
     }
+
+    @Test
+    fun tightFaceContourBlurCoversFacialFeaturesOnlyWithoutBleedingOntoHairNeckOrHijab() {
+        val width = 240
+        val height = 240
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(30, 60, 90)
+        val hijabColor = Color.rgb(18, 92, 68)
+        val neckColor = Color.rgb(212, 168, 140)
+        val faceColor = Color.rgb(228, 188, 160)
+
+        canvas.drawColor(bgColor)
+        canvas.drawRect(60f, 24f, 180f, 144f, Paint().apply { color = hijabColor })
+        canvas.drawRect(102f, 146f, 138f, 196f, Paint().apply { color = neckColor })
+        canvas.drawOval(RectF(86f, 56f, 154f, 144f), Paint().apply { color = faceColor })
+
+        val contour = (0 until 24).map { idx ->
+            val angle = (2.0 * Math.PI * idx) / 24.0
+            PointF(
+                (120.0 + 34.0 * kotlin.math.cos(angle)).toFloat(),
+                (100.0 + 44.0 * kotlin.math.sin(angle)).toFloat()
+            )
+        }
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 11,
+            bounds = RectF(86f, 56f, 154f, 144f),
+            faceContour = contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.94f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 5L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val output = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.SOLID_BLACK,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.95f
+        )
+
+        // Core facial features (eyes, nose, mouth, cheeks) must be blurred
+        assertNotEquals(faceColor, output.getPixel(108, 86))
+        assertNotEquals(faceColor, output.getPixel(120, 102))
+        assertNotEquals(faceColor, output.getPixel(120, 120))
+        assertNotEquals(faceColor, output.getPixel(104, 106))
+
+        // Hair/hijab above forehead, side hijab edges, neck below chin, and background must remain completely clear
+        assertEquals(hijabColor, output.getPixel(120, 48))
+        assertEquals(hijabColor, output.getPixel(76, 100))
+        assertEquals(hijabColor, output.getPixel(164, 100))
+        assertEquals(neckColor, output.getPixel(120, 152))
+        assertEquals(bgColor, output.getPixel(20, 20))
+    }
+
+    @Test
+    fun limbRegionExtractorBuildsSeparateHandArmAndLegFootRegionsWithLikelihoodGating() {
+        val pose = com.example.ai.ExtractedPoseSnapshot(
+            leftShoulder = com.example.ai.LimbPoint(100f, 120f, 0.95f),
+            leftElbow = com.example.ai.LimbPoint(76f, 165f, 0.92f),
+            leftWrist = com.example.ai.LimbPoint(58f, 210f, 0.90f),
+            leftIndex = com.example.ai.LimbPoint(50f, 226f, 0.85f),
+            rightShoulder = com.example.ai.LimbPoint(160f, 120f, 0.95f),
+            rightElbow = com.example.ai.LimbPoint(185f, 165f, 0.20f),
+            rightWrist = com.example.ai.LimbPoint(200f, 210f, 0.15f),
+            leftHip = com.example.ai.LimbPoint(110f, 230f, 0.93f),
+            leftKnee = com.example.ai.LimbPoint(105f, 305f, 0.91f),
+            leftAnkle = com.example.ai.LimbPoint(102f, 380f, 0.89f),
+            leftFootIndex = com.example.ai.LimbPoint(94f, 396f, 0.84f)
+        )
+
+        val handsOnly = com.example.ai.LimbRegionExtractor.extractLimbRegions(
+            pose = pose,
+            frameWidth = 300f,
+            frameHeight = 450f,
+            referenceScalePx = 42f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.93f,
+            includeHandsArms = true,
+            includeLegsFeet = false
+        )
+        assertTrue(handsOnly.isNotEmpty())
+        assertTrue(handsOnly.all { it.category == com.example.domain.model.LimbCategory.HAND_ARM })
+        assertTrue(handsOnly.all { it.gender == DetectedGender.FEMALE })
+        assertTrue(handsOnly.none { it.centerX > 150f })
+
+        val legsOnly = com.example.ai.LimbRegionExtractor.extractLimbRegions(
+            pose = pose,
+            frameWidth = 300f,
+            frameHeight = 450f,
+            referenceScalePx = 42f,
+            gender = DetectedGender.MALE,
+            femaleConfidence = 0.08f,
+            includeHandsArms = false,
+            includeLegsFeet = true
+        )
+        assertTrue(legsOnly.isNotEmpty())
+        assertTrue(legsOnly.all { it.category == com.example.domain.model.LimbCategory.LEG_FOOT })
+        assertTrue(legsOnly.all { it.gender == DetectedGender.MALE })
+    }
+
+    @Test
+    fun filteredLimbBlurMasksOnlyTargetedGenderLimbsAndLeavesOppositeGenderClear() {
+        val width = 260
+        val height = 260
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(40, 50, 60)
+        val womanColor = Color.rgb(215, 165, 145)
+        val manColor = Color.rgb(185, 140, 115)
+
+        canvas.drawColor(bgColor)
+        canvas.drawRect(45f, 35f, 85f, 80f, Paint().apply { color = womanColor })
+        canvas.drawRect(35f, 115f, 75f, 145f, Paint().apply { color = womanColor })
+        canvas.drawRect(50f, 175f, 80f, 235f, Paint().apply { color = womanColor })
+        canvas.drawRect(175f, 35f, 215f, 80f, Paint().apply { color = manColor })
+        canvas.drawRect(170f, 115f, 210f, 145f, Paint().apply { color = manColor })
+        canvas.drawRect(180f, 175f, 210f, 235f, Paint().apply { color = manColor })
+
+        val womanFace = DetectedFaceRegion(1, RectF(45f, 35f, 85f, 80f), gender = DetectedGender.FEMALE, femaleConfidence = 0.93f)
+        val manFace = DetectedFaceRegion(2, RectF(175f, 35f, 215f, 80f), gender = DetectedGender.MALE, femaleConfidence = 0.07f)
+
+        val womanArm = com.example.domain.model.LimbBlurRegion(55f, 130f, 22f, 14f, 0f, com.example.domain.model.LimbCategory.HAND_ARM, DetectedGender.FEMALE, 0.93f)
+        val womanLeg = com.example.domain.model.LimbBlurRegion(65f, 205f, 30f, 15f, 90f, com.example.domain.model.LimbCategory.LEG_FOOT, DetectedGender.FEMALE, 0.93f)
+        val manArm = com.example.domain.model.LimbBlurRegion(190f, 130f, 22f, 14f, 0f, com.example.domain.model.LimbCategory.HAND_ARM, DetectedGender.MALE, 0.07f)
+        val manLeg = com.example.domain.model.LimbBlurRegion(195f, 205f, 30f, 15f, 90f, com.example.domain.model.LimbCategory.LEG_FOOT, DetectedGender.MALE, 0.07f)
+
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(womanFace.bounds, manFace.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 2,
+            processingTimeMs = 8L,
+            faceRegions = listOf(womanFace, manFace),
+            limbRegions = listOf(womanArm, womanLeg, manArm, manLeg)
+        )
+
+        val womenOnlyOutput = BlurRenderer.renderFilteredBitmap(
+            source = source,
+            detection = detection,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            style = BlurStyle.SOLID_BLACK,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.95f
+        )
+        assertNotEquals(womanColor, womenOnlyOutput.getPixel(65, 58))
+        assertNotEquals(womanColor, womenOnlyOutput.getPixel(55, 130))
+        assertNotEquals(womanColor, womenOnlyOutput.getPixel(65, 205))
+        assertEquals(manColor, womenOnlyOutput.getPixel(195, 58))
+        assertEquals(manColor, womenOnlyOutput.getPixel(190, 130))
+        assertEquals(manColor, womenOnlyOutput.getPixel(195, 205))
+
+        val menOnlyOutput = BlurRenderer.renderFilteredBitmap(
+            source = source,
+            detection = detection,
+            personFilter = PersonFilter.MEN_ONLY,
+            style = BlurStyle.SOLID_BLACK,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.95f
+        )
+        assertNotEquals(manColor, menOnlyOutput.getPixel(195, 58))
+        assertNotEquals(manColor, menOnlyOutput.getPixel(190, 130))
+        assertNotEquals(manColor, menOnlyOutput.getPixel(195, 205))
+        assertEquals(womanColor, menOnlyOutput.getPixel(65, 58))
+        assertEquals(womanColor, menOnlyOutput.getPixel(55, 130))
+        assertEquals(womanColor, menOnlyOutput.getPixel(65, 205))
+    }
+
+    @Test
+    fun appSettingsDefaultsEnableImageLimbBlurInImageMode() {
+        val defaults = AppSettings()
+        assertTrue(defaults.blurImageHands)
+        assertTrue(defaults.blurImageLegs)
+    }
 }
 
 

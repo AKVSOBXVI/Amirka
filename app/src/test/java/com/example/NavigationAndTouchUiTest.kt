@@ -300,4 +300,54 @@ class NavigationAndTouchUiTest {
             viewModel.settings.value.immediateClearOnAbsence
         }
     }
+
+    @Test
+    fun imageModeLimbBlurSwitches_appearOnlyInPhotoMode_andUpdateSettingsState() {
+        val viewModel = launchAuthenticatedApp()
+
+        // Navigate directly to Photo Mode in Shield Media Studio
+        composeRule.onNodeWithTag("hero_start_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("protection_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("pick_photo_button").assertIsDisplayed()
+
+        // Scroll to Image Mode Limb Blur section and verify both switches are rendered and enabled by default
+        composeRule.onNodeWithTag("photo_studio_list")
+            .performScrollToNode(hasTestTag("image_limb_blur_section"))
+        composeRule.onNodeWithTag("image_limb_blur_section").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("photo_studio_list")
+            .performScrollToNode(hasTestTag("image_blur_hands_switch"))
+        composeRule.onNodeWithTag("image_blur_hands_switch")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            !viewModel.settings.value.blurImageHands
+        }
+
+        composeRule.onNodeWithTag("photo_studio_list")
+            .performScrollToNode(hasTestTag("image_blur_legs_switch"))
+        composeRule.onNodeWithTag("image_blur_legs_switch")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            !viewModel.settings.value.blurImageLegs
+        }
+
+        // Toggle back on cleanly
+        composeRule.onNodeWithTag("image_blur_hands_switch").performClick()
+        composeRule.onNodeWithTag("image_blur_legs_switch").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+            viewModel.settings.value.blurImageHands && viewModel.settings.value.blurImageLegs
+        }
+
+        // Switch to Video Mode -> Image Mode limb section must NOT be rendered in Video Mode
+        composeRule.onNodeWithTag("video_mode_tab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pick_video_button").assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithTag("image_limb_blur_section").fetchSemanticsNodes().isEmpty())
+    }
 }

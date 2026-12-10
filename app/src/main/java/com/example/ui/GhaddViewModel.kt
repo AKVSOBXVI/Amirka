@@ -345,6 +345,34 @@ class GhaddViewModel(
         }
     }
 
+    fun setBlurImageHands(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateBlurImageHands(enabled)
+            val uri = cachedSourceUri
+            if (_imageStudioState.value is ImageStudioState.Ready && uri != null) {
+                reprocessImageWithSettings(
+                    target = settings.value.blurTarget,
+                    personFilter = settings.value.personFilter,
+                    blurImageHands = enabled
+                )
+            }
+        }
+    }
+
+    fun setBlurImageLegs(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateBlurImageLegs(enabled)
+            val uri = cachedSourceUri
+            if (_imageStudioState.value is ImageStudioState.Ready && uri != null) {
+                reprocessImageWithSettings(
+                    target = settings.value.blurTarget,
+                    personFilter = settings.value.personFilter,
+                    blurImageLegs = enabled
+                )
+            }
+        }
+    }
+
     fun setAutoScanBrowser(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.updateAutoScanBrowser(enabled)
@@ -379,7 +407,9 @@ class GhaddViewModel(
                     personFilter = activeSettings.personFilter,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence
+                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                    blurLimbHandsArms = activeSettings.blurImageHands,
+                    blurLimbLegsFeet = activeSettings.blurImageLegs
                 )
 
                 val blurred = withContext(Dispatchers.Default) {
@@ -426,7 +456,9 @@ class GhaddViewModel(
         personFilter: PersonFilter,
         aiObservationLevel: AiObservationLevel = settings.value.aiObservationLevel,
         confidenceThreshold: Float = settings.value.confidenceThreshold,
-        immediateClearOnAbsence: Boolean = settings.value.immediateClearOnAbsence
+        immediateClearOnAbsence: Boolean = settings.value.immediateClearOnAbsence,
+        blurImageHands: Boolean = settings.value.blurImageHands,
+        blurImageLegs: Boolean = settings.value.blurImageLegs
     ) {
         val src = cachedSourceBitmap ?: return
         val uri = cachedSourceUri ?: return
@@ -439,7 +471,9 @@ class GhaddViewModel(
             personFilter = personFilter,
             aiObservationLevel = aiObservationLevel,
             confidenceThreshold = confidenceThreshold,
-            immediateClearOnAbsence = immediateClearOnAbsence
+            immediateClearOnAbsence = immediateClearOnAbsence,
+            blurLimbHandsArms = blurImageHands,
+            blurLimbLegsFeet = blurImageLegs
         )
         val blurred = withContext(Dispatchers.Default) {
             BlurRenderer.renderBlurredBitmap(

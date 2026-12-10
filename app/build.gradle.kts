@@ -63,7 +63,19 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        val preCachedSdkDir =
+          file("/home/appuser/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7")
+        if (preCachedSdkDir.exists()) {
+          it.systemProperty("robolectric.offline", "true")
+          it.systemProperty("robolectric.dependency.dir", preCachedSdkDir.absolutePath)
+        }
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -126,6 +138,7 @@ dependencies {
   implementation(libs.mlkit.segmentation.selfie)
   implementation(libs.mlkit.face.detection)
   implementation(libs.mlkit.image.labeling)
+  implementation(libs.mlkit.pose.detection)
   implementation(libs.litert)
   implementation(libs.litert.gpu)
   // implementation(libs.play.billing.ktx)

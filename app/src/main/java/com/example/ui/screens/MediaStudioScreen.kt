@@ -135,6 +135,8 @@ fun MediaStudioScreen(
     onAiObservationLevelChange: (AiObservationLevel) -> Unit = {},
     onConfidenceThresholdChange: (Float) -> Unit = {},
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
+    onBlurImageHandsChange: (Boolean) -> Unit = {},
+    onBlurImageLegsChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
@@ -253,7 +255,9 @@ fun MediaStudioScreen(
                         onGrayscaleBlurChange = onGrayscaleBlurChange,
                         onAiObservationLevelChange = onAiObservationLevelChange,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
-                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        onBlurImageHandsChange = onBlurImageHandsChange,
+                        onBlurImageLegsChange = onBlurImageLegsChange
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -349,7 +353,9 @@ private fun PhotoStudioContent(
     onGrayscaleBlurChange: (Boolean) -> Unit,
     onAiObservationLevelChange: (AiObservationLevel) -> Unit,
     onConfidenceThresholdChange: (Float) -> Unit,
-    onImmediateClearOnAbsenceChange: (Boolean) -> Unit
+    onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
+    onBlurImageHandsChange: (Boolean) -> Unit,
+    onBlurImageLegsChange: (Boolean) -> Unit
 ) {
     if (isExpandedScreen) {
         Row(
@@ -372,7 +378,9 @@ private fun PhotoStudioContent(
                 }
             }
             LazyColumn(
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("photo_studio_list"),
                 contentPadding = PaddingValues(bottom = 24.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -393,7 +401,12 @@ private fun PhotoStudioContent(
                         confidenceThreshold = settings.confidenceThreshold,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         immediateClearOnAbsence = settings.immediateClearOnAbsence,
-                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        showImageLimbOptions = true,
+                        blurImageHands = settings.blurImageHands,
+                        onBlurImageHandsChange = onBlurImageHandsChange,
+                        blurImageLegs = settings.blurImageLegs,
+                        onBlurImageLegsChange = onBlurImageLegsChange
                     )
                 }
                 item {
@@ -407,7 +420,9 @@ private fun PhotoStudioContent(
         }
     } else {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("photo_studio_list"),
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -437,7 +452,12 @@ private fun PhotoStudioContent(
                     confidenceThreshold = settings.confidenceThreshold,
                     onConfidenceThresholdChange = onConfidenceThresholdChange,
                     immediateClearOnAbsence = settings.immediateClearOnAbsence,
-                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                    showImageLimbOptions = true,
+                    blurImageHands = settings.blurImageHands,
+                    onBlurImageHandsChange = onBlurImageHandsChange,
+                    blurImageLegs = settings.blurImageLegs,
+                    onBlurImageLegsChange = onBlurImageLegsChange
                 )
             }
         }
@@ -620,9 +640,14 @@ private fun PhotoPreviewPane(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             val detection = imageState.detection
+                            val limbSummary = if (detection.limbRegions.isNotEmpty()) {
+                                " • الأطراف: ${detection.limbRegions.size}"
+                            } else {
+                                ""
+                            }
                             Text(
                                 text = if (detection.hasDetectedPeople) {
-                                    "الوجوه: ${detection.detectedFacesCount} • تغطية الجسم: ${detection.personCoveragePercent}% • ${detection.processingTimeMs} مللي ثانية"
+                                    "الوجوه: ${detection.detectedFacesCount}$limbSummary • تغطية الجسم: ${detection.personCoveragePercent}% • ${detection.processingTimeMs} مللي ثانية"
                                 } else {
                                     "لم يتم رصد أشخاص في الصورة (${detection.processingTimeMs} مللي ثانية)"
                                 },

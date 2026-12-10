@@ -15,6 +15,7 @@ import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
 import com.example.domain.model.DetectionMaskResult
+import com.example.domain.model.LimbBlurRegion
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.PowerProfile
 import com.example.domain.model.StrictPersonFilterEngine
@@ -30,6 +31,9 @@ import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.face.FaceLandmark
+import com.google.mlkit.vision.pose.PoseDetection
+import com.google.mlkit.vision.pose.PoseDetector
+import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.Segmenter
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
@@ -75,6 +79,7 @@ class PersonDetectorEngine(
     @Volatile private var fastEyeFaceInitialized = false
     @Volatile private var streamFaceInitialized = false
     @Volatile private var accurateFaceInitialized = false
+    @Volatile private var singlePoseInitialized = false
 
     private data class SpatialTrackSnapshot(
         val normCenterX: Float,
@@ -174,6 +179,14 @@ class PersonDetectorEngine(
         FaceDetection.getClient(options)
     }
 
+    private val singleImagePoseDetector: PoseDetector by lazy {
+        singlePoseInitialized = true
+        val options = PoseDetectorOptions.Builder()
+            .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
+            .build()
+        PoseDetection.getClient(options)
+    }
+
     fun resetTrackingState() {
         synchronized(genderTrackStates) { genderTrackStates.clear() }
         synchronized(faceHumanCache) { faceHumanCache.clear() }
@@ -229,7 +242,9 @@ class PersonDetectorEngine(
         occludedNormalizedRegions: List<RectF> = emptyList(),
         aiObservationLevel: AiObservationLevel = AiObservationLevel.HUMAN_PRECISION,
         confidenceThreshold: Float = AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
-        immediateClearOnAbsence: Boolean = true
+        immediateClearOnAbsence: Boolean = true,
+        blurLimbHandsArms: Boolean = false,
+        blurLimbLegsFeet: Boolean = false
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
         ensureMlKitAccelerationStoreReady(appContext)
@@ -274,6 +289,8 @@ class PersonDetectorEngine(
         var rawCoverage = 0
         val acceptedRegions = mutableListOf<DetectedFaceRegion>()
         val rejectedBounds = mutableListOf<RectF>()
+        val allHumanFaceRegions = mutableListOf<DetectedFaceRegion>()
+        val limbRegions = mutableListOf<LimbBlurRegion>()
 
         try {
             val inputImage = InputImage.fromBitmap(inferBitmap, 0)
@@ -515,14 +532,15 @@ class PersonDetectorEngine(
                     baseRegion
                 }
 
-                val isUnclearVerifiedFemale = resolvedRegionBase.gender == DetectedGender.FEMALE &&
+                val isUnclearVerifiedFemale = streamMode &&
+                    resolvedRegionBase.gender == DetectedGender.FEMALE &&
                     (nextGenderState?.confirmedFrames ?: 0) >= 3 &&
                     (nextGenderState?.emaFemaleConf ?: 0f) >= minFemConf &&
                     (cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 22f || usedBodyAttireFallback ||
                         (nextGenderState?.emaFemaleConf ?: 0.5f) in minFemConf..0.78f)
 
                 val resolvedRegion = if (isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
-                    // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear
+                    // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear in streams
                     val b = resolvedRegionBase.bounds
                     val padW = b.width() * 0.14f
                     val padTop = b.height() * 0.20f
@@ -538,6 +556,8 @@ class PersonDetectorEngine(
                 } else {
                     resolvedRegionBase
                 }
+
+                allHumanFaceRegions.add(resolvedRegion)
 
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
                     acceptedRegions.add(resolvedRegion)
@@ -719,6 +739,63 @@ class PersonDetectorEngine(
                 }
             }
 
+            // Image Mode limb extraction (hands/arms and/or legs/feet) strictly bound to matched-gender subjects
+            if (!streamMode && (blurLimbHandsArms || blurLimbLegsFeet)) {
+                if (acceptedRegions.isNotEmpty()) {
+                    for (acceptedFace in acceptedRegions) {
+                        val extractedForPerson = detectLimbsForAcceptedPerson(
+                            bitmap = bitmap,
+                            acceptedFace = acceptedFace,
+                            allHumanFaces = allHumanFaceRegions,
+                            rejectedBounds = rejectedBounds,
+                            includeHandsArms = blurLimbHandsArms,
+                            includeLegsFeet = blurLimbLegsFeet
+                        )
+                        limbRegions.addAll(extractedForPerson)
+                    }
+                } else if (faces.isEmpty() && personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    // Faceless full-body or visible-limbs photo under WOMEN_AND_MEN: confirm human subject first
+                    ensureBodyMaskComputed()
+                    val mask = rawMaskBitmap
+                    val isConfirmedHumanScene = if (mask != null && subjectSpeciesFilter != null) {
+                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.05f)
+                        blobs.any { normBlob ->
+                            val cropRect = RectF(
+                                normBlob.left * frameW,
+                                normBlob.top * frameH,
+                                normBlob.right * frameW,
+                                normBlob.bottom * frameH
+                            )
+                            val blobCrop = extractRectCrop(bitmap, cropRect)
+                            if (blobCrop != null) {
+                                try {
+                                    !subjectSpeciesFilter.isNonHumanOrInanimateBlob(blobCrop)
+                                } finally {
+                                    blobCrop.recycle()
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    } else {
+                        rawCoverage >= 2 && subjectSpeciesFilter == null
+                    }
+                    if (isConfirmedHumanScene) {
+                        val fullPoseLimbs = detectLimbsInRect(
+                            bitmap = bitmap,
+                            cropRect = RectF(0f, 0f, frameW, frameH),
+                            referenceScalePx = min(frameW, frameH) * 0.14f,
+                            gender = DetectedGender.UNKNOWN,
+                            femaleConfidence = 0.5f,
+                            confirmedHuman = true,
+                            includeHandsArms = blurLimbHandsArms,
+                            includeLegsFeet = blurLimbLegsFeet
+                        )
+                        limbRegions.addAll(fullPoseLimbs)
+                    }
+                }
+            }
+
             DetectionMaskResult(
                 maskBitmap = finalMaskBitmap,
                 faceBounds = acceptedRegions.map { it.bounds },
@@ -726,7 +803,8 @@ class PersonDetectorEngine(
                 detectedFacesCount = acceptedRegions.size,
                 processingTimeMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L),
                 faceRegions = acceptedRegions,
-                rejectedFaceBounds = rejectedBounds
+                rejectedFaceBounds = rejectedBounds,
+                limbRegions = limbRegions
             )
         } finally {
             if (inferBitmap !== bitmap && !inferBitmap.isRecycled) {
@@ -1041,6 +1119,124 @@ class PersonDetectorEngine(
         return ((fgCount * 100f) / (w * h).coerceAtLeast(1)).roundToInt().coerceIn(0, 100)
     }
 
+    private suspend fun detectLimbsForAcceptedPerson(
+        bitmap: Bitmap,
+        acceptedFace: DetectedFaceRegion,
+        allHumanFaces: List<DetectedFaceRegion>,
+        rejectedBounds: List<RectF>,
+        includeHandsArms: Boolean,
+        includeLegsFeet: Boolean
+    ): List<LimbBlurRegion> {
+        val frameW = bitmap.width.toFloat()
+        val frameH = bitmap.height.toFloat()
+        val fw = acceptedFace.bounds.width().coerceAtLeast(16f)
+        val fh = acceptedFace.bounds.height().coerceAtLeast(16f)
+        val cx = acceptedFace.bounds.centerX()
+
+        var cropLeft = 0f
+        var cropRight = frameW
+        if (allHumanFaces.size > 1) {
+            val leftNeighbor = allHumanFaces
+                .filter { it !== acceptedFace && it.bounds.centerX() < cx - fw * 0.65f }
+                .maxByOrNull { it.bounds.centerX() }
+            val rightNeighbor = allHumanFaces
+                .filter { it !== acceptedFace && it.bounds.centerX() > cx + fw * 0.65f }
+                .minByOrNull { it.bounds.centerX() }
+            if (leftNeighbor != null) {
+                cropLeft = ((leftNeighbor.bounds.centerX() + cx) * 0.5f - fw * 0.30f)
+                    .coerceIn(0f, (acceptedFace.bounds.left - fw * 0.4f).coerceAtLeast(0f))
+            }
+            if (rightNeighbor != null) {
+                cropRight = ((rightNeighbor.bounds.centerX() + cx) * 0.5f + fw * 0.30f)
+                    .coerceIn((acceptedFace.bounds.right + fw * 0.4f).coerceAtMost(frameW), frameW)
+            }
+        }
+        val cropTop = (acceptedFace.bounds.top - fh * 1.4f).coerceIn(0f, frameH * 0.6f)
+        val cropRect = RectF(cropLeft, cropTop, cropRight, frameH)
+
+        val rawLimbs = detectLimbsInRect(
+            bitmap = bitmap,
+            cropRect = cropRect,
+            referenceScalePx = max(fw, fh),
+            gender = acceptedFace.gender,
+            femaleConfidence = acceptedFace.femaleConfidence,
+            confirmedHuman = true,
+            includeHandsArms = includeHandsArms,
+            includeLegsFeet = includeLegsFeet
+        )
+        if (rawLimbs.isEmpty() || rejectedBounds.isEmpty()) return rawLimbs
+
+        // Strictly prevent limbs near an unselected/rejected gender face from ever leaking into blur
+        return rawLimbs.filter { limb ->
+            val distToAccepted = abs(limb.centerX - cx)
+            val minDistToRejected = rejectedBounds.minOf { rej -> abs(limb.centerX - rej.centerX()) }
+            val insideRejected = rejectedBounds.any { rej -> rej.contains(limb.centerX, limb.centerY) }
+            !insideRejected && minDistToRejected >= distToAccepted * 0.85f
+        }
+    }
+
+    private suspend fun detectLimbsInRect(
+        bitmap: Bitmap,
+        cropRect: RectF,
+        referenceScalePx: Float,
+        gender: DetectedGender,
+        femaleConfidence: Float,
+        confirmedHuman: Boolean,
+        includeHandsArms: Boolean,
+        includeLegsFeet: Boolean
+    ): List<LimbBlurRegion> {
+        val frameW = bitmap.width.toFloat()
+        val frameH = bitmap.height.toFloat()
+        val isFullFrame = cropRect.left <= 1f && cropRect.top <= 1f &&
+            cropRect.right >= frameW - 1f && cropRect.bottom >= frameH - 1f
+
+        val cropped = if (isFullFrame) {
+            bitmap
+        } else {
+            extractRectCrop(bitmap, cropRect) ?: return emptyList()
+        }
+        var poseInput = cropped
+        try {
+            val maxCropSide = max(cropped.width, cropped.height)
+            if (maxCropSide > 960) {
+                val scale = 960f / maxCropSide.toFloat()
+                val pw = max(64, (cropped.width * scale).roundToInt())
+                val ph = max(64, (cropped.height * scale).roundToInt())
+                poseInput = Bitmap.createScaledBitmap(cropped, pw, ph, true)
+            }
+            val scaleX = cropped.width.toFloat() / poseInput.width.coerceAtLeast(1).toFloat()
+            val scaleY = cropped.height.toFloat() / poseInput.height.coerceAtLeast(1).toFloat()
+            val offsetX = if (isFullFrame) 0f else cropRect.left.roundToInt().toFloat()
+            val offsetY = if (isFullFrame) 0f else cropRect.top.roundToInt().toFloat()
+
+            val pose = runCatching {
+                singleImagePoseDetector.process(InputImage.fromBitmap(poseInput, 0)).awaitResult()
+            }.getOrNull() ?: return emptyList()
+
+            val snap = LimbRegionExtractor.fromMlKitPose(
+                pose = pose,
+                offsetX = offsetX,
+                offsetY = offsetY,
+                scaleX = scaleX,
+                scaleY = scaleY
+            )
+            return LimbRegionExtractor.extractLimbRegions(
+                pose = snap,
+                frameWidth = frameW,
+                frameHeight = frameH,
+                referenceScalePx = referenceScalePx,
+                gender = gender,
+                femaleConfidence = femaleConfidence,
+                confirmedHuman = confirmedHuman,
+                includeHandsArms = includeHandsArms,
+                includeLegsFeet = includeLegsFeet
+            )
+        } finally {
+            if (poseInput !== cropped && !poseInput.isRecycled) poseInput.recycle()
+            if (cropped !== bitmap && !cropped.isRecycled) cropped.recycle()
+        }
+    }
+
     fun close() {
         if (singleSegInitialized) runCatching { singleImageSegmenter.close() }
         if (streamSegInitialized) runCatching { streamSegmenter.close() }
@@ -1048,6 +1244,7 @@ class PersonDetectorEngine(
         if (fastEyeFaceInitialized) runCatching { fastEyeLandmarkDetector.close() }
         if (streamFaceInitialized) runCatching { streamFaceDetector.close() }
         if (accurateFaceInitialized) runCatching { accurateFaceDetector.close() }
+        if (singlePoseInitialized) runCatching { singleImagePoseDetector.close() }
         runCatching { genderClassifier?.close() }
         runCatching { subjectSpeciesFilter?.close() }
     }

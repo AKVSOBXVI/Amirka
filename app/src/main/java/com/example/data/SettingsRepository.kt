@@ -42,6 +42,8 @@ class SettingsRepository(private val context: Context) {
         val AI_OBSERVATION_LEVEL = stringPreferencesKey("ai_observation_level")
         val CONFIDENCE_THRESHOLD = floatPreferencesKey("confidence_threshold")
         val IMMEDIATE_CLEAR_ON_ABSENCE = booleanPreferencesKey("immediate_clear_on_absence")
+        val BLUR_IMAGE_HANDS = booleanPreferencesKey("blur_image_hands")
+        val BLUR_IMAGE_LEGS = booleanPreferencesKey("blur_image_legs")
 
         val PHOTOS_PROTECTED = intPreferencesKey("photos_protected")
         val VIDEOS_PROTECTED = intPreferencesKey("videos_protected")
@@ -79,7 +81,9 @@ class SettingsRepository(private val context: Context) {
                 AppSettings.MIN_CONFIDENCE_THRESHOLD,
                 AppSettings.MAX_CONFIDENCE_THRESHOLD
             ) ?: AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
-            immediateClearOnAbsence = prefs[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] ?: true
+            immediateClearOnAbsence = prefs[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] ?: true,
+            blurImageHands = prefs[Keys.BLUR_IMAGE_HANDS] ?: true,
+            blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true
         )
     }
 
@@ -154,6 +158,14 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateImmediateClearOnAbsence(enabled: Boolean) {
         context.privacyDataStore.edit { it[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] = enabled }
+    }
+
+    suspend fun updateBlurImageHands(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.BLUR_IMAGE_HANDS] = enabled }
+    }
+
+    suspend fun updateBlurImageLegs(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.BLUR_IMAGE_LEGS] = enabled }
     }
 
     suspend fun recordPhotoProtected(detectedItems: Int) {

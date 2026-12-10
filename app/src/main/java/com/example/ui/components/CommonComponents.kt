@@ -470,6 +470,11 @@ fun BlurControlsCard(
     onConfidenceThresholdChange: (Float) -> Unit = {},
     immediateClearOnAbsence: Boolean = true,
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
+    showImageLimbOptions: Boolean = false,
+    blurImageHands: Boolean = true,
+    onBlurImageHandsChange: (Boolean) -> Unit = {},
+    blurImageLegs: Boolean = true,
+    onBlurImageLegsChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     EmeraldCardSurface(modifier = modifier.fillMaxWidth()) {
@@ -653,6 +658,84 @@ fun BlurControlsCard(
                                 selectedLabelColor = MaterialTheme.colorScheme.onSecondaryContainer,
                                 selectedLeadingIconColor = MaterialTheme.colorScheme.primary
                             )
+                        )
+                    }
+                }
+            }
+
+            if (showImageLimbOptions) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.testTag("image_limb_blur_section")
+                ) {
+                    Text(
+                        text = "تمويه الأطراف (وسيط الصور)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = "تمويه اليدين والذراعين",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "يموّه اليدين والذراعين التابعتين للفئة المختارة فقط",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = blurImageHands,
+                            onCheckedChange = onBlurImageHandsChange,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_blur_hands_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = "تمويه الرجلين والساقين",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "يموّه الرجلين والساقين والقدمين التابعتين للفئة المختارة فقط",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = blurImageLegs,
+                            onCheckedChange = onBlurImageLegsChange,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_blur_legs_switch")
                         )
                     }
                 }
