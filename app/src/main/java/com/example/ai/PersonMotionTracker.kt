@@ -53,11 +53,13 @@ data class TrackedPersonRegion(
  */
 class PersonMotionTracker(
     maxMissedFrames: Int = 14,
-    holdGracePeriodMs: Long = 1200L
+    holdGracePeriodMs: Long = 1200L,
+    strictExpirationTtlMs: Long? = null
 ) {
     private val sharedTracker = SharedMotionTracker(
         maxMissedFrames = maxMissedFrames,
         holdGracePeriodMs = holdGracePeriodMs,
+        strictExpirationTtlMs = strictExpirationTtlMs,
         monotonicClockMs = ::safeElapsedRealtime
     )
 
@@ -89,6 +91,9 @@ class PersonMotionTracker(
     fun refreshHold(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> =
         sharedTracker.refreshHold(nowElapsedMs).map { it.toAndroid() }
 
+    fun pruneExpiredTracks(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> =
+        sharedTracker.pruneExpiredTracks(nowElapsedMs).map { it.toAndroid() }
+
     /**
      * Updates active tracks with newly detected normalized [0..1] bounding boxes.
      * Applies adaptive EMA smoothing and retains missed tracks within [holdGracePeriodMs]
@@ -115,6 +120,8 @@ class PersonMotionTracker(
     companion object {
         const val DEFAULT_SAFETY_PADDING_RATIO = 0.15f
         const val MIN_ANTI_FLICKER_HOLD_MS = 200L
+        const val DEFAULT_STALE_BOX_TTL_MS = 320L
+        const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
 
         private fun safeElapsedRealtime(): Long =
             try {

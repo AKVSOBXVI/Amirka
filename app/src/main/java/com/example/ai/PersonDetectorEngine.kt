@@ -334,7 +334,7 @@ class PersonDetectorEngine(
 
                 val prevGenderState = if (streamMode) {
                     trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
-                        ?: spatialSeed?.genderState?.takeIf { it.confirmedFrames >= 1 }
+                        ?: spatialSeed?.genderState?.takeIf { it.confirmedFrames >= 2 }
                 } else {
                     null
                 }
@@ -345,14 +345,15 @@ class PersonDetectorEngine(
                 }
 
                 val hasVerifiedLockUnderOverlay = prevGenderState != null &&
-                    prevGenderState.confirmedFrames >= 1 &&
-                    prevGenderState.latchedGender != DetectedGender.UNKNOWN
+                    prevGenderState.confirmedFrames >= 2 &&
+                    prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
+                    (prevGenderState.emaFemaleConf >= 0.74f || prevGenderState.emaFemaleConf <= 0.26f)
 
                 val shouldRunHeavyCropAnalysis = !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
                     (cachedHuman == null ||
                         prevGenderState == null ||
                         prevGenderState.confirmedFrames < 3 ||
-                        (nowMs - prevGenderState.lastClassifiedAtMs) >= 180L)
+                        (nowMs - prevGenderState.lastClassifiedAtMs) >= 160L)
 
                 var isHuman = cachedHuman ?: true
                 var auxBias = cachedAuxBias
@@ -363,7 +364,10 @@ class PersonDetectorEngine(
                     val crop = extractAlignedFaceCrop(bitmap, baseRegion)
                     if (crop != null) {
                         try {
-                            val activeSpeciesFilter = if (cachedHuman == null) subjectSpeciesFilter else null
+                            val shouldRefreshSpeciesOrCue = cachedHuman == null ||
+                                (personFilter != PersonFilter.WOMEN_AND_MEN &&
+                                    (prevGenderState?.confirmedFrames ?: 0) < 3)
+                            val activeSpeciesFilter = if (shouldRefreshSpeciesOrCue) subjectSpeciesFilter else null
                             val (cropAnalysis, initialGenderPrediction) = coroutineScope {
                                 val speciesJob = if (activeSpeciesFilter != null) {
                                     async { activeSpeciesFilter.analyzeSubjectCrop(crop) }
@@ -418,9 +422,9 @@ class PersonDetectorEngine(
                                     val calibratedPrediction = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
                                         val calibratedConf = (rawPrediction.femaleConfidence + totalBias).coerceIn(0f, 1f)
                                         val calibratedGender = when {
-                                            !rawPrediction.viewsConsistent && calibratedConf in 0.34f..0.66f -> DetectedGender.UNKNOWN
-                                            calibratedConf >= 0.62f -> DetectedGender.FEMALE
-                                            calibratedConf <= 0.38f -> DetectedGender.MALE
+                                            !rawPrediction.viewsConsistent && calibratedConf in 0.28f..0.72f -> DetectedGender.UNKNOWN
+                                            calibratedConf >= 0.64f -> DetectedGender.FEMALE
+                                            calibratedConf <= 0.36f -> DetectedGender.MALE
                                             else -> DetectedGender.UNKNOWN
                                         }
                                         rawPrediction.copy(
@@ -474,8 +478,10 @@ class PersonDetectorEngine(
                 }
 
                 val isUnclearVerifiedFemale = resolvedRegionBase.gender == DetectedGender.FEMALE &&
+                    (nextGenderState?.confirmedFrames ?: 0) >= 3 &&
+                    (nextGenderState?.emaFemaleConf ?: 0f) >= STREAM_MIN_FEMALE_CONFIDENCE &&
                     (cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 22f || usedBodyAttireFallback ||
-                        (nextGenderState?.emaFemaleConf ?: 0.5f) in 0.60f..0.72f)
+                        (nextGenderState?.emaFemaleConf ?: 0.5f) in STREAM_MIN_FEMALE_CONFIDENCE..0.76f)
 
                 val resolvedRegion = if (isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
                     // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear
@@ -498,10 +504,17 @@ class PersonDetectorEngine(
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
                     acceptedRegions.add(resolvedRegion)
                 } else {
-                    val isLockedConfidence = nextGenderState != null &&
-                        nextGenderState.confirmedFrames >= 1 &&
-                        (nextGenderState.emaFemaleConf >= 0.60f || nextGenderState.emaFemaleConf <= 0.40f)
-                    if (isLockedConfidence && shouldBlurRegion(resolvedRegion, personFilter)) {
+                    val accepted = if (streamMode) {
+                        shouldAcceptStreamTarget(resolvedRegion, nextGenderState, personFilter)
+                    } else {
+                        val isSingleImageConfident = when (personFilter) {
+                            PersonFilter.WOMEN_ONLY -> resolvedRegion.femaleConfidence >= 0.66f
+                            PersonFilter.MEN_ONLY -> resolvedRegion.femaleConfidence <= 0.34f
+                            PersonFilter.WOMEN_AND_MEN -> true
+                        }
+                        isSingleImageConfident && shouldBlurRegion(resolvedRegion, personFilter)
+                    }
+                    if (accepted) {
                         acceptedRegions.add(resolvedRegion)
                         if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                             hasAmbiguousFemaleFallback = true
@@ -545,12 +558,15 @@ class PersonDetectorEngine(
                             val spatialSeed = findSpatialSnapshot(normBlob, nowMs)
                             val latched = spatialSeed?.genderState?.latchedGender
                             val confirmed = spatialSeed?.genderState?.confirmedFrames ?: 0
+                            val seedConf = spatialSeed?.genderState?.emaFemaleConf ?: 0.5f
 
                             if (personFilter == PersonFilter.WOMEN_ONLY) {
-                                val priorWomanLocked = latched == DetectedGender.FEMALE && confirmed >= 1
-                                val explicitFemaleBodyOrHijabCue = bodyAnalysis.auxiliaryGenderBias >= 0.10f
+                                val priorWomanLocked = latched == DetectedGender.FEMALE &&
+                                    confirmed >= 2 &&
+                                    seedConf >= STREAM_MIN_FEMALE_CONFIDENCE
+                                val explicitFemaleBodyOrHijabCue = bodyAnalysis.auxiliaryGenderBias >= 0.14f
                                 if (priorWomanLocked || explicitFemaleBodyOrHijabCue) {
-                                    val conf = max(0.68f, (0.58f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.66f, 0.90f))
+                                    val conf = max(0.72f, (0.60f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.70f, 0.92f))
                                     acceptedRegions.add(
                                         DetectedFaceRegion(
                                             trackingId = null,
@@ -565,14 +581,16 @@ class PersonDetectorEngine(
                                 }
                             } else {
                                 // MEN_ONLY: recover only spatially verified locked male subjects (never guess on unverified blobs)
-                                val priorManLocked = latched == DetectedGender.MALE && confirmed >= 1
+                                val priorManLocked = latched == DetectedGender.MALE &&
+                                    confirmed >= 2 &&
+                                    seedConf <= STREAM_MAX_FEMALE_FOR_MALE
                                 if (priorManLocked) {
                                     acceptedRegions.add(
                                         DetectedFaceRegion(
                                             trackingId = null,
                                             bounds = pixelBlob,
                                             gender = DetectedGender.MALE,
-                                            femaleConfidence = min(0.32f, spatialSeed.genderState.emaFemaleConf)
+                                            femaleConfidence = min(0.28f, seedConf)
                                         )
                                     )
                                 } else {
@@ -750,10 +768,10 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) {
             val iter = recentSpatialStates.iterator()
             var best: SpatialTrackSnapshot? = null
-            var bestDist = 0.24f
+            var bestDist = 0.16f
             while (iter.hasNext()) {
                 val snap = iter.next()
-                if (nowMs - snap.timestampMs > 1600L) {
+                if (nowMs - snap.timestampMs > SPATIAL_SNAPSHOT_TTL_MS) {
                     iter.remove()
                     continue
                 }
@@ -762,7 +780,7 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                if (dist < bestDist && ratioW > 0.35f) {
+                if (dist < bestDist && ratioW > 0.50f) {
                     bestDist = dist
                     best = snap
                 }
@@ -802,7 +820,7 @@ class PersonDetectorEngine(
         val faceSize = max(region.bounds.width(), region.bounds.height())
         if (faceSize < 12f) return null
 
-        val cropSize = (faceSize * 1.44f).roundToInt().coerceIn(32, max(bw, bh))
+        val cropSize = (faceSize * 1.28f).roundToInt().coerceIn(32, max(bw, bh))
         val outSize = cropSize.coerceIn(64, 256)
         val out = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -954,8 +972,55 @@ class PersonDetectorEngine(
     }
 
     companion object {
+        const val STREAM_MIN_FEMALE_CONFIDENCE = 0.70f
+        const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
+        const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
+        const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
+        private const val SPATIAL_SNAPSHOT_TTL_MS = 380L
+
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2."
+
+        fun shouldAcceptStreamTarget(
+            region: DetectedFaceRegion,
+            genderState: TrackedGenderState?,
+            personFilter: PersonFilter
+        ): Boolean {
+            if (personFilter == PersonFilter.WOMEN_AND_MEN) return true
+            val state = genderState ?: return false
+            val femaleVotes = state.recentVotes.count { it == DetectedGender.FEMALE }
+            val maleVotes = state.recentVotes.count { it == DetectedGender.MALE }
+            val strictGender = StrictPersonFilterEngine.resolveStrictGender(
+                region = region,
+                minFemaleConfidence = STREAM_MIN_FEMALE_CONFIDENCE,
+                maxFemaleConfidenceForMale = STREAM_MAX_FEMALE_FOR_MALE
+            )
+            return when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> {
+                    if (strictGender != DetectedGender.FEMALE) return false
+                    val multiFrameConsensus = state.confirmedFrames >= 2 &&
+                        femaleVotes >= 2 &&
+                        (maleVotes == 0 || femaleVotes >= maleVotes + 2)
+                    val overwhelmingSingleFrame = state.confirmedFrames >= 1 &&
+                        state.emaFemaleConf >= SINGLE_FRAME_OVERRIDE_FEMALE_CONF &&
+                        maleVotes == 0 &&
+                        abs(region.headEulerAngleY) < 20f
+                    multiFrameConsensus || overwhelmingSingleFrame
+                }
+                PersonFilter.MEN_ONLY -> {
+                    if (strictGender != DetectedGender.MALE) return false
+                    val multiFrameConsensus = state.confirmedFrames >= 2 &&
+                        maleVotes >= 2 &&
+                        (femaleVotes == 0 || maleVotes >= femaleVotes + 2)
+                    val overwhelmingSingleFrame = state.confirmedFrames >= 1 &&
+                        state.emaFemaleConf <= SINGLE_FRAME_OVERRIDE_MALE_CONF &&
+                        femaleVotes == 0 &&
+                        abs(region.headEulerAngleY) < 20f
+                    multiFrameConsensus || overwhelmingSingleFrame
+                }
+                PersonFilter.WOMEN_AND_MEN -> true
+            }
+        }
 
         fun ensureMlKitAccelerationStoreReady(context: Context?) {
             val filesDir = context?.filesDir ?: return

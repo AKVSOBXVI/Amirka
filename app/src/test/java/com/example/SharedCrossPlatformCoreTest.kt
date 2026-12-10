@@ -199,5 +199,12 @@ class SharedCrossPlatformCoreTest {
         )
         assertTrue(eyeBand.width > eyeBand.height)
         assertTrue(angle > 0f)
+
+        // Structural cut across >72% of cells triggers SCENE_CUT even when average brightness is unchanged
+        val checkerA = IntArray(64) { i -> if (((i / 8) + (i % 8)) % 2 == 0) 90 else 150 }
+        val checkerB = IntArray(64) { i -> if (((i / 8) + (i % 8)) % 2 == 0) 150 else 90 }
+        assertEquals(SharedSceneChange.SCENE_CUT, scene.analyzeLuma8x8(checkerA))
+        assertEquals(SharedSceneChange.STATIC, scene.analyzeLuma8x8(checkerA))
+        assertEquals(SharedSceneChange.SCENE_CUT, scene.analyzeLuma8x8(checkerB))
     }
 }

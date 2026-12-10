@@ -84,12 +84,18 @@ object VideoProcessor {
         if (outFile.exists()) outFile.delete()
 
         val retriever = MediaMetadataRetriever()
-        val motionTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
-        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
+        val motionTracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
+            strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+        )
+        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
         detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
+        var lastDetectorConfirmedMs = 0L
+        var consecutiveEmptyDetectorFrames = 0
         var encoder: MediaCodec? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
@@ -183,18 +189,26 @@ object VideoProcessor {
                         rawFrame
                     }
 
+                    val frameTimeMs = frameIdx * frameStepMs
                     val sceneChange = sceneAnalyzer.analyze(scaledFrame)
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
+                        motionTracker.reset()
                         genderStabilizer.clear()
                         detector.resetTrackingState()
+                        lastDetection?.maskBitmap?.recycle()
+                        lastDetection = null
+                        lastPredictedRects = emptyList()
+                        lastDetectorConfirmedMs = 0L
+                        consecutiveEmptyDetectorFrames = 0
                         consecutiveHeavySkips = 0
                     }
                     val hadTrackedBefore = lastPredictedRects.isNotEmpty()
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
                         lastDetection != null &&
                         lastPredictedRects.isNotEmpty() &&
+                        consecutiveEmptyDetectorFrames == 0 &&
                         lastInferLatencyMs > (frameStepMs * 1.45f) &&
-                        consecutiveHeavySkips < 2
+                        consecutiveHeavySkips < 1
 
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
@@ -204,9 +218,12 @@ object VideoProcessor {
                         detection = lastDetection
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
-                        predictedRects = motionTracker.refreshHold(frameIdx * frameStepMs)
-                            .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
-                            .ifEmpty { lastPredictedRects }
+                        val held = if (sceneChange == SceneChangeType.STATIC) {
+                            motionTracker.refreshHold(frameTimeMs)
+                        } else {
+                            motionTracker.pruneExpiredTracks(frameTimeMs)
+                        }
+                        predictedRects = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
                         lastPredictedRects = predictedRects
                     } else {
                         consecutiveHeavySkips = 0
@@ -222,14 +239,25 @@ object VideoProcessor {
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
+                        val minFemConf = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            0.62f
+                        } else {
+                            PersonDetectorEngine.STREAM_MIN_FEMALE_CONFIDENCE
+                        }
+                        val maxFemForMale = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            0.38f
+                        } else {
+                            PersonDetectorEngine.STREAM_MAX_FEMALE_FOR_MALE
+                        }
+
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
                             val stabilized = genderStabilizer.stabilize(region, idx)
                             if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
                                 when (stabilized.gender) {
                                     com.example.domain.model.DetectedGender.FEMALE ->
-                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, 0.62f))
+                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, minFemConf))
                                     com.example.domain.model.DetectedGender.MALE ->
-                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, 0.38f))
+                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, maxFemForMale))
                                     com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
                                 }
                             } else {
@@ -238,7 +266,9 @@ object VideoProcessor {
                         }
                         val filterSelection = StrictPersonFilterEngine.filterRegions(
                             regions = stabilizedFaces,
-                            personFilter = settings.personFilter
+                            personFilter = settings.personFilter,
+                            minFemaleConfidence = minFemConf,
+                            maxFemaleConfidenceForMale = maxFemForMale
                         )
                         val strictFaces = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             stabilizedFaces
@@ -280,21 +310,39 @@ object VideoProcessor {
                             }
                             motionTracker.evictTracksOverlapping(rejectedNorm, normalizedDetections)
                         }
-                        if (sceneChange == SceneChangeType.SCENE_CUT && normalizedDetections.isNotEmpty()) {
-                            motionTracker.reset()
+
+                        if (normalizedDetections.isNotEmpty()) {
+                            lastDetectorConfirmedMs = frameTimeMs
+                            consecutiveEmptyDetectorFrames = 0
+                        } else {
+                            consecutiveEmptyDetectorFrames++
                         }
-                        val trackedRegions = motionTracker.update(
-                            detectedNormalizedBounds = normalizedDetections,
-                            nowElapsedMs = frameIdx * frameStepMs
-                        )
+
+                        val expiredByTtl = lastDetectorConfirmedMs > 0L &&
+                            (frameTimeMs - lastDetectorConfirmedMs) >= PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+                        val staleGone = consecutiveEmptyDetectorFrames >= PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES ||
+                            expiredByTtl
+
+                        val trackedRegions = if (staleGone) {
+                            motionTracker.reset()
+                            emptyList()
+                        } else {
+                            motionTracker.update(
+                                detectedNormalizedBounds = normalizedDetections,
+                                nowElapsedMs = frameTimeMs
+                            )
+                        }
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.78f else 0.76f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        if (predictedRects.isEmpty() && staleGone) {
+                            lastDetectorConfirmedMs = 0L
+                        }
                         lastDetection = detection
                         lastPredictedRects = predictedRects
                     }
 
-                    if (detection.hasFilteredTargetPeople || predictedRects.isNotEmpty()) {
+                    if (predictedRects.isNotEmpty() || (detection.hasFilteredTargetPeople && consecutiveEmptyDetectorFrames == 0)) {
                         detectedPeopleFrames++
                     }
 

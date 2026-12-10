@@ -296,15 +296,15 @@ object SharedSpeciesFilterRules {
     )
 
     private val STRONG_MALE_CUE_TOKENS = setOf(
-        "beard", "mustache", "goatee", "whiskers"
+        "beard", "mustache", "goatee", "whiskers", "stubble"
     )
 
     private val BODY_MALE_CUE_TOKENS = setOf(
-        "beard", "mustache", "goatee", "whiskers", "suit", "necktie", "tie", "tuxedo"
+        "beard", "mustache", "goatee", "whiskers", "stubble", "suit", "necktie", "tie", "tuxedo"
     )
 
     private val MODERATE_MALE_CUE_TOKENS = setOf(
-        "man", "men", "boy", "gentleman"
+        "man", "men", "male", "boy", "gentleman", "guy", "dude", "menswear"
     )
 
     private val STRONG_FEMALE_CUE_TOKENS = setOf(
@@ -326,23 +326,23 @@ object SharedSpeciesFilterRules {
 
         for (label in labels) {
             val conf = label.confidence.coerceIn(0f, 1f)
-            if (conf < 0.52f) continue
+            if (conf < 0.50f) continue
             val normalized = label.text.lowercase()
             val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
 
             if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
-                maleBias = max(maleBias, 0.24f * conf)
-            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.62f) {
-                maleBias = max(maleBias, 0.14f * conf)
+                maleBias = max(maleBias, 0.28f * conf)
+            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.52f) {
+                maleBias = max(maleBias, 0.22f * conf)
             }
 
-            if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS }) {
+            if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS } && conf >= 0.54f) {
                 femaleBias = max(femaleBias, 0.16f * conf)
-            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.62f) {
+            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.64f) {
                 femaleBias = max(femaleBias, 0.14f * conf)
             }
         }
-        return (femaleBias - maleBias).coerceIn(-0.24f, 0.20f)
+        return (femaleBias - maleBias).coerceIn(-0.28f, 0.20f)
     }
 
     fun computeBodyAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {

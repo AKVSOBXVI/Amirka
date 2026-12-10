@@ -41,6 +41,7 @@ data class SharedTrackedRegion(
 class SharedMotionTracker(
     private val maxMissedFrames: Int = 14,
     private val holdGracePeriodMs: Long = 1100L,
+    private val strictExpirationTtlMs: Long? = null,
     private val monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 ) {
     private var nextTrackId = 1
@@ -82,6 +83,15 @@ class SharedMotionTracker(
                 framesMissed = 0,
                 lastSeenElapsedMs = nowElapsedMs
             )
+        }
+        return activeTracks.toList()
+    }
+
+    fun pruneExpiredTracks(nowElapsedMs: Long = monotonicClockMs()): List<SharedTrackedRegion> {
+        val ttl = strictExpirationTtlMs ?: return activeTracks.toList()
+        activeTracks.removeAll { existing ->
+            val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
+            elapsedSinceSeen >= ttl
         }
         return activeTracks.toList()
     }
@@ -144,11 +154,20 @@ class SharedMotionTracker(
                 )
             } else {
                 val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
-                val withinFrameBudget = existing.framesMissed < maxMissedFrames
-                val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs
-                if (withinFrameBudget || withinTimeGrace) {
-                    val dampedVx = existing.velocityX * 0.50f
-                    val dampedVy = existing.velocityY * 0.50f
+                val shouldKeepTrack = if (strictExpirationTtlMs != null) {
+                    val effectiveMaxTtl = min(holdGracePeriodMs.coerceAtLeast(200L), strictExpirationTtlMs)
+                    val withinTtl = elapsedSinceSeen < effectiveMaxTtl
+                    val withinMinAntiFlicker = elapsedSinceSeen < 200L
+                    val withinConfirmBudget = existing.framesMissed < maxMissedFrames
+                    withinTtl && (withinConfirmBudget || withinMinAntiFlicker)
+                } else {
+                    val withinFrameBudget = existing.framesMissed < maxMissedFrames
+                    val withinTimeGrace = holdGracePeriodMs > 0L && elapsedSinceSeen < holdGracePeriodMs
+                    withinFrameBudget || withinTimeGrace
+                }
+                if (shouldKeepTrack) {
+                    val dampedVx = existing.velocityX * 0.45f
+                    val dampedVy = existing.velocityY * 0.45f
                     val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
                     val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
                     val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
@@ -249,15 +268,18 @@ class SharedSceneChangeDetector(
 
         var totalDiff = 0
         var maxCellDiff = 0
+        var changedCells = 0
         for (i in 0 until 64) {
             val diff = abs(luma64[i] - prev[i])
             totalDiff += diff
             if (diff > maxCellDiff) maxCellDiff = diff
+            if (diff >= 18) changedCells++
         }
         val meanDiff = totalDiff / 64f
+        val isStructuralCut = changedCells >= 46 && meanDiff >= 18.0f
 
         return when {
-            meanDiff >= sceneCutThreshold -> SharedSceneChange.SCENE_CUT
+            meanDiff >= sceneCutThreshold || isStructuralCut -> SharedSceneChange.SCENE_CUT
             meanDiff < staticThreshold && maxCellDiff < 8 -> SharedSceneChange.STATIC
             else -> SharedSceneChange.MOTION
         }
@@ -275,6 +297,7 @@ class SharedSceneChangeDetector(
         var totalDiff = 0
         var maxCellDiff = 0
         var activeCells = 0
+        var changedCells = 0
         val cellPad = 0.04f
 
         for (row in 0 until 8) {
@@ -290,23 +313,29 @@ class SharedSceneChangeDetector(
                     val diff = abs(luma64[idx] - prev[idx])
                     totalDiff += diff
                     if (diff > maxCellDiff) maxCellDiff = diff
+                    if (diff >= 18) changedCells++
                     activeCells++
                 }
             }
         }
 
         if (activeCells == 0) {
+            changedCells = 0
             for (i in 0 until 64) {
                 val diff = abs(luma64[i] - prev[i])
                 totalDiff += diff
                 if (diff > maxCellDiff) maxCellDiff = diff
+                if (diff >= 18) changedCells++
             }
             activeCells = 64
         }
 
         val meanDiff = totalDiff.toFloat() / activeCells.toFloat()
+        val isStructuralCut = activeCells >= 8 &&
+            changedCells >= (activeCells * 0.72f) &&
+            meanDiff >= 18.0f
         return when {
-            meanDiff >= sceneCutThreshold -> SharedSceneChange.SCENE_CUT
+            meanDiff >= sceneCutThreshold || isStructuralCut -> SharedSceneChange.SCENE_CUT
             meanDiff < staticThreshold && maxCellDiff < 6 -> SharedSceneChange.STATIC
             else -> SharedSceneChange.MOTION
         }

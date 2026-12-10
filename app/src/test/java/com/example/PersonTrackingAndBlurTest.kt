@@ -21,6 +21,7 @@ import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
 import com.example.ai.SceneChangeType
 import com.example.ai.SubjectLabelScore
+import com.example.ai.TrackedGenderState
 import com.example.ai.TrackedPersonRegion
 import com.example.data.ProtectedAppsRepository
 import com.example.domain.model.AppSettings
@@ -1321,6 +1322,110 @@ class PersonTrackingAndBlurTest {
             assertEquals(0, Color.alpha(output.getPixel(rect.left.toInt() + 1, rect.top.toInt() + 1)))
         }
     }
+
+    @Test
+    fun strictMotionTrackerExpiresStaleBoxAt320msAndPrunesExpiredTracksImmediately() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
+            strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+        )
+        val initial = tracker.update(listOf(RectF(0.25f, 0.25f, 0.55f, 0.70f)), nowElapsedMs = 1000L)
+        assertEquals(1, initial.size)
+
+        // Within 200ms anti-flicker window keeps track alive (prevents rapid flicker)
+        val heldBriefly = tracker.update(emptyList(), nowElapsedMs = 1150L)
+        assertEquals(1, heldBriefly.size)
+
+        // Once TTL (320ms) expires, overlay track disappears immediately (never gets stuck)
+        val expiredAtTtl = tracker.update(emptyList(), nowElapsedMs = 1320L)
+        assertEquals(0, expiredAtTtl.size)
+
+        // pruneExpiredTracks also evicts stale boxes even on smart-skip checks
+        tracker.update(listOf(RectF(0.30f, 0.30f, 0.55f, 0.65f)), nowElapsedMs = 2000L)
+        assertEquals(1, tracker.pruneExpiredTracks(nowElapsedMs = 2150L).size)
+        assertEquals(0, tracker.pruneExpiredTracks(nowElapsedMs = 2325L).size)
+    }
+
+    @Test
+    fun streamTargetConsensusRejectsBorderlineAndSingleFrameMaleLeaks() {
+        val candidateFace = DetectedFaceRegion(
+            trackingId = 42,
+            bounds = RectF(100f, 100f, 220f, 240f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.66f
+        )
+        // Single moderate frame (0.66f) must NOT blur in WOMEN_ONLY stream mode
+        val singleFrameBorderline = TrackedGenderState(
+            emaFemaleConf = 0.66f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 1,
+            recentVotes = listOf(DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = candidateFace,
+                genderState = singleFrameBorderline,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+
+        // Multiple borderline frames below 0.70f must remain rejected
+        val multiFrameBelow70 = TrackedGenderState(
+            emaFemaleConf = 0.67f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = candidateFace.copy(femaleConfidence = 0.67f),
+                genderState = multiFrameBelow70,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+
+        // Conflicting male vote breaks consensus in WOMEN_ONLY
+        val conflictedVotes = TrackedGenderState(
+            emaFemaleConf = 0.72f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 2,
+            recentVotes = listOf(DetectedGender.MALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = candidateFace.copy(femaleConfidence = 0.72f),
+                genderState = conflictedVotes,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+
+        // Consistent multi-frame female >= 0.70f accepts cleanly
+        val confirmedFemale = TrackedGenderState(
+            emaFemaleConf = 0.78f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 2,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = candidateFace.copy(femaleConfidence = 0.78f),
+                genderState = confirmedFemale,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+
+        // Clean-shaven male cues ("Man" / "Male" without beard) bias strongly negative
+        val cleanShavenManBias = AnimalExclusionFilter.computeAuxiliaryGenderBias(
+            listOf(SubjectLabelScore("Person", 0.90f), SubjectLabelScore("Man", 0.74f), SubjectLabelScore("Male", 0.68f))
+        )
+        assertTrue("Expected negative male bias >= 0.12 for clean-shaven man, got $cleanShavenManBias", cleanShavenManBias <= -0.12f)
+    }
 }
+
 
 

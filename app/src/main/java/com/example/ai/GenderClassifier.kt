@@ -122,19 +122,22 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                         else -> null
                     }
                     femaleProb = if (innerAvg != null) {
-                        if ((outerAvg > 0.54f && innerAvg < 0.46f) || (outerAvg < 0.46f && innerAvg > 0.54f)) {
+                        val crossesZeroBoundary = (outerAvg >= 0.54f && innerAvg <= 0.44f) ||
+                            (outerAvg <= 0.46f && innerAvg >= 0.56f)
+                        val wideDisagreement = abs(outerAvg - innerAvg) >= 0.22f
+                        if (crossesZeroBoundary || wideDisagreement) {
                             hasScaleDisagreement = true
                         }
-                        (outerAvg * 0.48f + innerAvg * 0.52f).coerceIn(0f, 1f)
+                        (outerAvg * 0.38f + innerAvg * 0.62f).coerceIn(0f, 1f)
                     } else {
                         outerAvg.coerceIn(0f, 1f)
                     }
                 }
 
                 val gender = when {
-                    hasScaleDisagreement && femaleProb in 0.34f..0.66f -> DetectedGender.UNKNOWN
-                    femaleProb >= 0.62f -> DetectedGender.FEMALE
-                    femaleProb <= 0.38f -> DetectedGender.MALE
+                    hasScaleDisagreement && femaleProb in 0.28f..0.72f -> DetectedGender.UNKNOWN
+                    femaleProb >= 0.64f -> DetectedGender.FEMALE
+                    femaleProb <= 0.36f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
                 GenderPrediction(
@@ -348,8 +351,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
-        private const val BORDERLINE_LOW = 0.20f
-        private const val BORDERLINE_HIGH = 0.80f
+        private const val BORDERLINE_LOW = 0.14f
+        private const val BORDERLINE_HIGH = 0.90f
         private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
 
         @Volatile

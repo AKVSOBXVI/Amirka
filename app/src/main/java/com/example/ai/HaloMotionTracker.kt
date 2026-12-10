@@ -121,7 +121,7 @@ class HaloMotionTracker(
             if (nowElapsedMs - blindStart > maxBlindFollowMs) {
                 continue
             }
-            if (sig.lumaContrast < 6f) {
+            if (sig.lumaContrast < MIN_HALO_LUMA_CONTRAST) {
                 continue
             }
 
@@ -284,7 +284,8 @@ class HaloMotionTracker(
     }
 
     companion object {
-        private const val MAX_HALO_MATCH_ERROR = 24.0f
+        private const val MAX_HALO_MATCH_ERROR = 14.5f
+        private const val MIN_HALO_LUMA_CONTRAST = 12.0f
         private val COARSE_DX_STEPS = floatArrayOf(-0.090f, -0.060f, -0.035f, -0.015f, 0f, 0.015f, 0.035f, 0.060f, 0.090f)
         private val COARSE_DY_STEPS = floatArrayOf(-0.030f, 0f, 0.030f)
         private val FINE_STEPS = floatArrayOf(-0.008f, 0f, 0.008f)

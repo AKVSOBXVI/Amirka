@@ -782,7 +782,8 @@ private fun VideoStudioContent(
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 2L).coerceIn(45L, 110L),
-                                onScanFrame = onScanLiveVideoFrame
+                                onScanFrame = onScanLiveVideoFrame,
+                                onResetTracking = onResetLiveVideoTracking
                             )
 
                             Text(
@@ -1022,11 +1023,16 @@ private fun LiveTrackedVideoPreviewBox(
     liveTrackingEnabled: Boolean,
     overlayBitmap: Bitmap?,
     scanIntervalMs: Long,
-    onScanFrame: (Bitmap) -> Unit
+    onScanFrame: (Bitmap) -> Unit,
+    onResetTracking: () -> Unit
 ) {
     val context = LocalContext.current
     var isPlaying by remember(uri) { mutableStateOf(true) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+
+    LaunchedEffect(uri) {
+        onResetTracking()
+    }
 
     val exoPlayer = remember(uri) {
         ExoPlayer.Builder(context).build().apply {
@@ -1038,8 +1044,28 @@ private fun LiveTrackedVideoPreviewBox(
     }
 
     DisposableEffect(exoPlayer) {
+        val listener = object : androidx.media3.common.Player.Listener {
+            override fun onPositionDiscontinuity(
+                oldPosition: androidx.media3.common.Player.PositionInfo,
+                newPosition: androidx.media3.common.Player.PositionInfo,
+                reason: Int
+            ) {
+                onResetTracking()
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == androidx.media3.common.Player.STATE_ENDED ||
+                    playbackState == androidx.media3.common.Player.STATE_IDLE
+                ) {
+                    onResetTracking()
+                }
+            }
+        }
+        exoPlayer.addListener(listener)
         onDispose {
+            exoPlayer.removeListener(listener)
             exoPlayer.release()
+            onResetTracking()
         }
     }
 

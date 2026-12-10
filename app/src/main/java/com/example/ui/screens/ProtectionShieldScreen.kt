@@ -552,6 +552,15 @@ private fun ProtectedBrowserPane(
                                         return scheme != "https"
                                     }
 
+                                    override fun onPageStarted(
+                                        view: WebView?,
+                                        url: String?,
+                                        favicon: Bitmap?
+                                    ) {
+                                        super.onPageStarted(view, url, favicon)
+                                        onClearOverlays()
+                                    }
+
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
                                         url?.let {

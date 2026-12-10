@@ -566,13 +566,23 @@ class GhaddViewModel(
     private var lastLiveNonEmptyMs = 0L
     private var lastLiveInferMs = 0L
     private var liveConsecutiveSkips = 0
+    private var liveConsecutiveEmpty = 0
     private var lastBrowserNonEmptyMs = 0L
     private var lastBrowserInferMs = 0L
     private var browserConsecutiveSkips = 0
-    private val liveVideoTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
-    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
-    private val browserTracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1200L)
-    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 42.0f)
+    private var browserConsecutiveEmpty = 0
+    private val liveVideoTracker = PersonMotionTracker(
+        maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
+        holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
+        strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+    )
+    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
+    private val browserTracker = PersonMotionTracker(
+        maxMissedFrames = PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES,
+        holdGracePeriodMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS,
+        strictExpirationTtlMs = PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS
+    )
+    private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 26.0f)
 
     fun resetLiveVideoTracking() {
         liveVideoTracker.reset()
@@ -580,6 +590,7 @@ class GhaddViewModel(
         detector.resetTrackingState()
         lastLiveNonEmptyMs = 0L
         liveConsecutiveSkips = 0
+        liveConsecutiveEmpty = 0
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -597,24 +608,40 @@ class GhaddViewModel(
                 val sceneChange = withContext(Dispatchers.Default) {
                     liveVideoSceneAnalyzer.analyze(frameBitmap)
                 }
+                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    liveVideoTracker.reset()
+                    detector.resetTrackingState()
+                    lastLiveNonEmptyMs = 0L
+                    liveConsecutiveSkips = 0
+                    liveConsecutiveEmpty = 0
+                    _liveVideoRegions.value = emptyList()
+                    _liveVideoOverlayBitmap.value = null
+                }
+
                 val isStaticHold = sceneChange == SceneChangeType.STATIC && _liveVideoOverlayBitmap.value != null
                 val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
                     _liveVideoRegions.value.isNotEmpty() &&
+                    liveConsecutiveEmpty == 0 &&
                     lastLiveInferMs > 125L &&
-                    liveConsecutiveSkips < 2
+                    liveConsecutiveSkips < 1
 
                 if (isStaticHold || shouldSmartSkip) {
                     if (shouldSmartSkip) {
                         liveConsecutiveSkips++
-                        liveVideoTracker.refreshHold(nowMs)
+                        val remaining = liveVideoTracker.pruneExpiredTracks(nowMs)
+                        if (remaining.isEmpty()) {
+                            _liveVideoRegions.value = emptyList()
+                            _liveVideoOverlayBitmap.value = null
+                        }
                     } else {
                         liveConsecutiveSkips = 0
+                        liveVideoTracker.refreshHold(nowMs)
                     }
                     return@launch
                 }
 
                 liveConsecutiveSkips = 0
-                val hadOverlay = _liveVideoOverlayBitmap.value != null
+                val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveVideoOverlayBitmap.value != null
                 val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = frameBitmap,
@@ -642,35 +669,56 @@ class GhaddViewModel(
                     }
                     liveVideoTracker.evictTracksOverlapping(rejectedNorm, normalized)
                 }
-                if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
-                    liveVideoTracker.reset()
+
+                if (normalized.isNotEmpty()) {
+                    lastLiveNonEmptyMs = nowMs
+                    liveConsecutiveEmpty = 0
+                } else {
+                    liveConsecutiveEmpty++
                 }
-                val tracked = liveVideoTracker.update(normalized, nowMs)
+
+                val staleExpired = (liveConsecutiveEmpty >= PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES) ||
+                    (lastLiveNonEmptyMs > 0L && (nowMs - lastLiveNonEmptyMs) >= PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS)
+
+                val tracked = if (staleExpired) {
+                    liveVideoTracker.reset()
+                    emptyList()
+                } else {
+                    liveVideoTracker.update(normalized, nowMs)
+                }
                 val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                 val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.75f else 0.72f
                 var predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
-                if (predicted.isNotEmpty()) {
-                    lastLiveNonEmptyMs = nowMs
-                } else if (hadOverlay &&
+                if (predicted.isEmpty() &&
+                    hadOverlay &&
                     _liveVideoRegions.value.isNotEmpty() &&
                     sceneChange != SceneChangeType.SCENE_CUT &&
+                    !staleExpired &&
                     result.rejectedFaceBounds.isEmpty() &&
                     (nowMs - lastLiveNonEmptyMs) < PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS
                 ) {
                     predicted = _liveVideoRegions.value
                 }
 
-                val overlay = withContext(Dispatchers.Default) {
-                    BlurRenderer.renderSelectiveOverlayOnly(
-                        source = frameBitmap,
-                        detection = result,
-                        style = activeSettings.blurStyle,
-                        target = activeSettings.blurTarget,
-                        intensity = activeSettings.blurIntensity,
-                        trackedNormalizedRegions = predicted,
-                        grayscale = activeSettings.grayscaleBlur
-                    )
+                if (predicted.isEmpty() && staleExpired) {
+                    lastLiveNonEmptyMs = 0L
+                }
+
+                val overlay = if (predicted.isEmpty()) {
+                    null
+                } else {
+                    withContext(Dispatchers.Default) {
+                        BlurRenderer.renderSelectiveOverlayOnly(
+                            source = frameBitmap,
+                            detection = result,
+                            style = activeSettings.blurStyle,
+                            target = activeSettings.blurTarget,
+                            intensity = activeSettings.blurIntensity,
+                            trackedNormalizedRegions = predicted,
+                            grayscale = activeSettings.grayscaleBlur
+                        )
+                    }
                 }
                 result.maskBitmap?.recycle()
                 _liveVideoRegions.value = predicted
@@ -696,24 +744,40 @@ class GhaddViewModel(
                 val sceneChange = withContext(Dispatchers.Default) {
                     browserSceneAnalyzer.analyze(snapshotBitmap)
                 }
+                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    browserTracker.reset()
+                    detector.resetTrackingState()
+                    lastBrowserNonEmptyMs = 0L
+                    browserConsecutiveSkips = 0
+                    browserConsecutiveEmpty = 0
+                    _browserRegions.value = emptyList()
+                    _browserOverlayBitmap.value = null
+                }
+
                 val isStaticHold = sceneChange == SceneChangeType.STATIC && _browserOverlayBitmap.value != null
                 val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
                     _browserRegions.value.isNotEmpty() &&
+                    browserConsecutiveEmpty == 0 &&
                     lastBrowserInferMs > 160L &&
-                    browserConsecutiveSkips < 2
+                    browserConsecutiveSkips < 1
 
                 if (isStaticHold || shouldSmartSkip) {
                     if (shouldSmartSkip) {
                         browserConsecutiveSkips++
-                        browserTracker.refreshHold(nowMs)
+                        val remaining = browserTracker.pruneExpiredTracks(nowMs)
+                        if (remaining.isEmpty()) {
+                            _browserRegions.value = emptyList()
+                            _browserOverlayBitmap.value = null
+                        }
                     } else {
                         browserConsecutiveSkips = 0
+                        browserTracker.refreshHold(nowMs)
                     }
                     return@launch
                 }
 
                 browserConsecutiveSkips = 0
-                val hadOverlay = _browserOverlayBitmap.value != null
+                val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _browserOverlayBitmap.value != null
                 val inferStart = System.nanoTime() / 1_000_000L
                 val result = detector.detect(
                     bitmap = snapshotBitmap,
@@ -741,19 +805,32 @@ class GhaddViewModel(
                     }
                     browserTracker.evictTracksOverlapping(rejectedNorm, normalized)
                 }
-                if (sceneChange == SceneChangeType.SCENE_CUT && normalized.isNotEmpty()) {
-                    browserTracker.reset()
+
+                if (normalized.isNotEmpty()) {
+                    lastBrowserNonEmptyMs = nowMs
+                    browserConsecutiveEmpty = 0
+                } else {
+                    browserConsecutiveEmpty++
                 }
-                val tracked = browserTracker.update(normalized, nowMs)
+
+                val staleExpired = (browserConsecutiveEmpty >= PersonMotionTracker.DEFAULT_ABSENCE_CONFIRM_FRAMES) ||
+                    (lastBrowserNonEmptyMs > 0L && (nowMs - lastBrowserNonEmptyMs) >= PersonMotionTracker.DEFAULT_STALE_BOX_TTL_MS)
+
+                val tracked = if (staleExpired) {
+                    browserTracker.reset()
+                    emptyList()
+                } else {
+                    browserTracker.update(normalized, nowMs)
+                }
                 val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                 val predictedNorm = tracked.map { it.predictedBounds(leadScale = 0.55f, padRatio = padRatio) }
 
                 val finalPredictedNorm = if (predictedNorm.isNotEmpty()) {
-                    lastBrowserNonEmptyMs = nowMs
                     predictedNorm
                 } else if (hadOverlay &&
                     _browserRegions.value.isNotEmpty() &&
                     sceneChange != SceneChangeType.SCENE_CUT &&
+                    !staleExpired &&
                     result.rejectedFaceBounds.isEmpty() &&
                     (nowMs - lastBrowserNonEmptyMs) < PersonMotionTracker.MIN_ANTI_FLICKER_HOLD_MS
                 ) {
@@ -769,6 +846,10 @@ class GhaddViewModel(
                     emptyList()
                 }
 
+                if (finalPredictedNorm.isEmpty() && staleExpired) {
+                    lastBrowserNonEmptyMs = 0L
+                }
+
                 val rects = finalPredictedNorm.map { pred ->
                     RectF(
                         pred.left * viewWidth,
@@ -778,16 +859,20 @@ class GhaddViewModel(
                     )
                 }
 
-                val overlay = withContext(Dispatchers.Default) {
-                    BlurRenderer.renderSelectiveOverlayOnly(
-                        source = snapshotBitmap,
-                        detection = result,
-                        style = activeSettings.blurStyle,
-                        target = activeSettings.blurTarget,
-                        intensity = activeSettings.blurIntensity,
-                        trackedNormalizedRegions = finalPredictedNorm,
-                        grayscale = activeSettings.grayscaleBlur
-                    )
+                val overlay = if (finalPredictedNorm.isEmpty()) {
+                    null
+                } else {
+                    withContext(Dispatchers.Default) {
+                        BlurRenderer.renderSelectiveOverlayOnly(
+                            source = snapshotBitmap,
+                            detection = result,
+                            style = activeSettings.blurStyle,
+                            target = activeSettings.blurTarget,
+                            intensity = activeSettings.blurIntensity,
+                            trackedNormalizedRegions = finalPredictedNorm,
+                            grayscale = activeSettings.grayscaleBlur
+                        )
+                    }
                 }
                 result.maskBitmap?.recycle()
                 _browserRegions.value = rects
@@ -811,6 +896,9 @@ class GhaddViewModel(
         browserTracker.reset()
         browserSceneAnalyzer.reset()
         detector.resetTrackingState()
+        lastBrowserNonEmptyMs = 0L
+        browserConsecutiveSkips = 0
+        browserConsecutiveEmpty = 0
         _browserRegions.value = emptyList()
         _browserOverlayBitmap.value = null
         _browserStatsText.value = "تصفح مجاني بلا حدود • جاهز للفحص المحلي"
