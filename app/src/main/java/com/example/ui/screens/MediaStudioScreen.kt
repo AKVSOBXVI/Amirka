@@ -885,16 +885,17 @@ private fun LiveCameraBlurPreviewBox(
                         boundProvider = cameraProvider
                         cameraProvider.unbindAll()
 
-                        val selector = if (cameraProvider.hasCamera(CameraSelector.Builder().requireLensFacing(lensFacing).build())) {
-                            CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                        val requestedSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                        val actualLensFacing = if (cameraProvider.hasCamera(requestedSelector)) {
+                            lensFacing
                         } else {
-                            val fallback = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                            if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
                                 CameraSelector.LENS_FACING_BACK
                             } else {
                                 CameraSelector.LENS_FACING_FRONT
                             }
-                            CameraSelector.Builder().requireLensFacing(fallback).build()
                         }
+                        val selector = CameraSelector.Builder().requireLensFacing(actualLensFacing).build()
 
                         val resolutionSelector = ResolutionSelector.Builder()
                             .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
@@ -924,7 +925,7 @@ private fun LiveCameraBlurPreviewBox(
                                 }
                                 val rawBmp = imageProxy.toBitmap()
                                 val rotation = imageProxy.imageInfo.rotationDegrees
-                                val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
+                                val isFront = actualLensFacing == CameraSelector.LENS_FACING_FRONT
                                 val oriented = if (rotation != 0 || isFront) {
                                     val matrix = Matrix().apply {
                                         if (rotation != 0) postRotate(rotation.toFloat())
@@ -1018,7 +1019,7 @@ private fun LiveCameraBlurPreviewBox(
                         Image(
                             bitmap = overlayBitmap.asImageBitmap(),
                             contentDescription = "طبقة ضبابية فورية على ملامح الوجه",
-                            contentScale = ContentScale.FillBounds,
+                            contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
                     }

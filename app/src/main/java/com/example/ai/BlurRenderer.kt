@@ -425,7 +425,7 @@ object BlurRenderer {
                         cy = pixelRect.centerY(),
                         contourW = pixelRect.width(),
                         contourH = pixelRect.height(),
-                        outerScale = 0.98f,
+                        outerScale = 1.12f,
                         scratch = scratch
                     )
                 }
@@ -506,7 +506,7 @@ object BlurRenderer {
             val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.76f)
             val cx = (minX + maxX) * 0.5f
             val cy = (minY + maxY) * 0.5f
-            val outerScale = 1.03f
+            val outerScale = 1.15f
             drawFeatheredFaceContourPath(
                 canvas = canvas,
                 contour = contour,
@@ -532,7 +532,7 @@ object BlurRenderer {
             cy = fallbackRect.centerY(),
             contourW = fallbackRect.width(),
             contourH = fallbackRect.height(),
-            outerScale = 1.00f,
+            outerScale = 1.12f,
             scratch = scratch
         )
     }
@@ -551,9 +551,9 @@ object BlurRenderer {
         val effW = (contourW * outerScale).coerceAtLeast(6f)
         val effH = (contourH * outerScale).coerceAtLeast(6f)
         val minorRadius = (min(effW, effH) * 0.5f).coerceAtLeast(3f)
-        val featherPx = (minorRadius * 0.16f).coerceIn(2.5f, 22f)
-        val innerScaleFactor = ((minorRadius - featherPx * 0.88f) / minorRadius).coerceIn(0.80f, 0.91f)
-        val deepScaleFactor = ((minorRadius - featherPx * 1.30f) / minorRadius).coerceIn(0.70f, innerScaleFactor * 0.94f)
+        val featherPx = (minorRadius * 0.21f).coerceIn(3f, 32f)
+        val innerScaleFactor = ((minorRadius - featherPx * 1.05f) / minorRadius).coerceIn(0.74f, 0.85f)
+        val deepScaleFactor = ((minorRadius - featherPx * 1.45f) / minorRadius).coerceIn(0.66f, innerScaleFactor * 0.92f)
 
         buildSmoothClosedContourPath(
             points = contour,
@@ -808,39 +808,49 @@ object BlurRenderer {
         referenceGaussianStyle: Boolean = true
     ): Bitmap {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
+        val baseMinor = min(srcW, srcH).toFloat()
 
-        val preScaleRatio = if (referenceGaussianStyle) 0.48f else 0.42f
-        val preScaleW = max(24, (source.width * preScaleRatio).roundToInt())
-        val preScaleH = max(24, (source.height * preScaleRatio).roundToInt())
-        val stage1 = if (max(source.width, source.height) > 120) {
-            Bitmap.createScaledBitmap(source, preScaleW, preScaleH, true)
+        val downscaleFactor = if (referenceGaussianStyle) {
+            (0.42f - norm * 0.22f).coerceIn(0.20f, 0.42f)
+        } else {
+            (0.34f - norm * 0.16f).coerceIn(0.18f, 0.34f)
+        }
+        val minWorkingDim = min(min(srcW, srcH), 56).toFloat()
+        val targetMinor = (baseMinor * downscaleFactor).coerceIn(minWorkingDim, 180f)
+        val workRatio = (targetMinor / baseMinor).coerceIn(0.05f, 1.0f)
+
+        val smallW = max(min(srcW, 56), (srcW * workRatio).roundToInt()).coerceAtMost(srcW)
+        val smallH = max(min(srcH, 56), (srcH * workRatio).roundToInt()).coerceAtMost(srcH)
+
+        val stage1 = if (max(srcW, srcH) > 280 && workRatio < 0.50f) {
+            val midW = max(smallW, (srcW * 0.55f).roundToInt())
+            val midH = max(smallH, (srcH * 0.55f).roundToInt())
+            Bitmap.createScaledBitmap(source, midW, midH, true)
         } else {
             source
         }
 
-        val finalFactor = if (referenceGaussianStyle) {
-            (0.23f - norm * 0.185f).coerceIn(0.045f, 0.23f)
-        } else {
-            (0.16f - norm * 0.115f).coerceIn(0.045f, 0.16f)
-        }
-        val smallW = max(12, (source.width * finalFactor).roundToInt())
-        val smallH = max(12, (source.height * finalFactor).roundToInt())
         val small = Bitmap.createScaledBitmap(stage1, smallW, smallH, true)
         if (stage1 !== source && stage1 !== small) {
             stage1.recycle()
         }
 
-        val passRadius = if (referenceGaussianStyle) {
-            (5f + norm * 17f).roundToInt().coerceIn(5, 22)
+        val smallMinor = min(smallW, smallH).toFloat()
+        val radiusFraction = if (referenceGaussianStyle) {
+            0.036f + norm * 0.064f
         } else {
-            (8f + norm * 14f).roundToInt().coerceIn(8, 22)
+            0.048f + norm * 0.072f
         }
+        val passRadius = (smallMinor * radiusFraction).roundToInt().coerceIn(2, 16)
+
         val pass1 = stackBlur(small, passRadius)
         if (pass1 !== small) small.recycle()
-        val pass2 = stackBlur(pass1, max(4, passRadius - 2))
+        val pass2 = stackBlur(pass1, max(2, (passRadius * 0.75f).roundToInt()))
         if (pass2 !== pass1) pass1.recycle()
-        val finalSmall = if (referenceGaussianStyle) {
-            val pass3 = stackBlur(pass2, max(3, passRadius - 4))
+        val finalSmall = if (norm >= 0.40f) {
+            val pass3 = stackBlur(pass2, max(2, (passRadius * 0.55f).roundToInt()))
             if (pass3 !== pass2) pass2.recycle()
             pass3
         } else {
@@ -851,7 +861,7 @@ object BlurRenderer {
             applyGrayscaleInPlace(finalSmall)
         }
 
-        val upscaled = Bitmap.createScaledBitmap(finalSmall, source.width, source.height, true)
+        val upscaled = Bitmap.createScaledBitmap(finalSmall, srcW, srcH, true)
         if (upscaled !== finalSmall) {
             finalSmall.recycle()
         }
@@ -859,12 +869,8 @@ object BlurRenderer {
         val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
             upscaled.recycle()
         }
-        if (referenceGaussianStyle) {
-            // Subtle luminous frosted-glass veil matching smooth portrait reference blur without darkening skin tones
-            val frostAlpha = (6f + norm * 14f).roundToInt().coerceIn(6, 20)
-            Canvas(mutableResult).drawColor(Color.argb(frostAlpha, 245, 247, 250))
-        } else {
-            val veilAlpha = (28f + norm * 78f).roundToInt().coerceIn(28, 106)
+        if (!referenceGaussianStyle) {
+            val veilAlpha = (20f + norm * 52f).roundToInt().coerceIn(20, 72)
             val veilCanvas = Canvas(mutableResult)
             if (grayscale) {
                 veilCanvas.drawColor(Color.argb(veilAlpha, 34, 34, 34))

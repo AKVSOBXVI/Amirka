@@ -711,6 +711,7 @@ class GhaddViewModel(
     )
     private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
+    private var lastLiveCameraSettingsSignature: String? = null
 
     private var lastBrowserAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastBrowserTtlMs = AppSettings().effectiveStaleBoxTtlMs
@@ -735,6 +736,7 @@ class GhaddViewModel(
         liveCameraConsecutiveSkips = 0
         liveCameraConsecutiveEmpty = 0
         lastLiveCameraNormalizedRegions = emptyList()
+        lastLiveCameraSettingsSignature = null
         _liveCameraRegionsCount.value = 0
         _liveCameraOverlayBitmap.value = null
     }
@@ -779,7 +781,14 @@ class GhaddViewModel(
                     _liveCameraOverlayBitmap.value = null
                 }
 
-                val regionOrEntryChanged = diff.newEntryDetected ||
+                val settingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
+                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.grayscaleBlur}|" +
+                    "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|${activeSettings.immediateClearOnAbsence}"
+                val settingsChanged = settingsSignature != lastLiveCameraSettingsSignature
+                lastLiveCameraSettingsSignature = settingsSignature
+
+                val regionOrEntryChanged = settingsChanged ||
+                    diff.newEntryDetected ||
                     diff.backgroundScrollDelta >= 12f ||
                     diff.regionVisualChanges.any { it }
 
@@ -787,12 +796,14 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 100L else 150L
-                val isStaticHold = sceneChange == SceneChangeType.STATIC &&
+                val isStaticHold = !settingsChanged &&
+                    sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     _liveCameraOverlayBitmap.value != null &&
                     lastLiveCameraDetectorRunMs > 0L &&
                     (nowMs - lastLiveCameraDetectorRunMs) < maxStaticHoldMs
-                val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                val shouldSmartSkip = !settingsChanged &&
+                    sceneChange == SceneChangeType.MOTION &&
                     !activeSettings.immediateClearOnAbsence &&
                     !hasMovingTrack &&
                     !regionOrEntryChanged &&
@@ -877,8 +888,8 @@ class GhaddViewModel(
                 } else {
                     liveCameraTracker.update(normalized, nowMs)
                 }
-                val padRatio = 0.05f
-                val leadScale = 0.78f
+                val padRatio = 0.16f
+                val leadScale = 0.82f
                 var predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
                 if (predicted.isEmpty() &&
@@ -1073,7 +1084,7 @@ class GhaddViewModel(
                 } else {
                     liveVideoTracker.update(normalized, nowMs)
                 }
-                val padRatio = 0.05f
+                val padRatio = 0.16f
                 val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                 var predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 

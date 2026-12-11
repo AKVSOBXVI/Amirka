@@ -2154,6 +2154,86 @@ class PersonTrackingAndBlurTest {
         assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 76)) >= 200)
         assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 164)) >= 200)
     }
+
+    @Test
+    fun cameraGaussianBlurPreservesNaturalColorAndExpandsWithSmoothFadeToZero() {
+        val width = 480
+        val height = 640
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        // Cool gray-blue room background
+        canvas.drawColor(Color.rgb(90, 96, 108))
+        // Warm illuminated face inside cool background (e.g. bright peach forehead, rosy cheek)
+        val faceBounds = RectF(150f, 180f, 330f, 410f)
+        val warmForehead = Color.rgb(240, 188, 148)
+        val rosyCheek = Color.rgb(225, 132, 118)
+        canvas.drawOval(faceBounds, Paint().apply { color = warmForehead })
+        canvas.drawCircle(240f, 325f, 45f, Paint().apply { color = rosyCheek })
+
+        val contour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds)
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = faceBounds,
+            faceContour = contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val cameraOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.85f,
+            grayscale = false,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )!!
+
+        // 1. Center overlay preserves warm skin hue (R noticeably higher than B) instead of turning into a flat gray mass
+        val centerPixel = cameraOverlay.getPixel(240, 295)
+        assertTrue(Color.alpha(centerPixel) >= 245)
+        assertTrue(
+            "Expected natural warm skin tone in camera Gaussian blur, got R=${Color.red(centerPixel)} B=${Color.blue(centerPixel)}",
+            Color.red(centerPixel) - Color.blue(centerPixel) >= 35
+        )
+        // Also retains smooth local variation between bright forehead and rosy cheek rather than 1 flat pixel color
+        val foreheadPixel = cameraOverlay.getPixel(240, 230)
+        val cheekPixel = cameraOverlay.getPixel(240, 325)
+        assertTrue(
+            kotlin.math.abs(Color.green(foreheadPixel) - Color.green(cheekPixel)) >= 6
+        )
+
+        // 2. Expanded coverage reaches past raw contour edge (1.03x raw width) smoothly, fading out gently to 0 near 1.15x
+        val expandedZonePixel = cameraOverlay.getPixel(333, 295) // just outside raw bounds right=330
+        assertTrue(
+            "Expected expanded blur coverage slightly beyond raw contour edge, got alpha=${Color.alpha(expandedZonePixel)}",
+            Color.alpha(expandedZonePixel) in 1..200
+        )
+
+        // 3. Grayscale toggle turns the exact same overlay monochrome without altering coverage
+        val grayCameraOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.85f,
+            grayscale = true,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )!!
+        val grayCenter = grayCameraOverlay.getPixel(240, 295)
+        assertTrue(kotlin.math.abs(Color.red(grayCenter) - Color.green(grayCenter)) <= 2)
+        assertTrue(kotlin.math.abs(Color.green(grayCenter) - Color.blue(grayCenter)) <= 2)
+    }
 }
 
 
