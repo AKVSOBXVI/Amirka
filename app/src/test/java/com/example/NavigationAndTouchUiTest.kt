@@ -8,6 +8,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -359,7 +360,9 @@ class NavigationAndTouchUiTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("media_studio_screen").assertIsDisplayed()
         composeRule.onNodeWithTag("pick_photo_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("take_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("take_photo_button")
+            .assertIsDisplayed()
+            .assertTextContains("التقاط صور")
         composeRule.onNodeWithTag("in_memory_only_badge")
             .performScrollTo()
             .assertIsDisplayed()

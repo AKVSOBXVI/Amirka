@@ -1078,8 +1078,8 @@ object ShieldOverlayRenderer {
         val cornerStops = FloatArray(5)
     }
 
-    private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f)
-    private val CONTOUR_FEATHER_ALPHAS = intArrayOf(34, 68, 104, 148, 204, 255)
+    private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.96f, 0.92f, 0.88f, 0.84f, 0.80f)
+    private val CONTOUR_FEATHER_ALPHAS = intArrayOf(34, 72, 114, 158, 210, 255)
 
     fun drawBlurredRegion(
         canvas: Canvas,
@@ -1295,7 +1295,7 @@ object ShieldOverlayRenderer {
 
         val cx = (minX + maxX) * 0.5f
         val cy = (minY + maxY) * 0.5f
-        val outerScale = 0.97f
+        val outerScale = 1.02f
         BlurRenderer.buildSmoothClosedContourPath(
             points = contourPoints,
             centerX = cx,

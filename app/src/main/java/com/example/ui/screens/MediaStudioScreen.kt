@@ -661,7 +661,7 @@ private fun PhotoPreviewPane(
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "اختر صورة أو افتح الكاميرا الفورية لتطبيق ضبابية ناعمة على ملامح الوجه في الذاكرة دون التقاط أو حفظ أي ملفات.",
+                            text = "اختر صورة أو اضغط «التقاط صور» للمعاينة بضبابية ناعمة تغطي كامل الوجه في الذاكرة دون التقاط أو حفظ أي ملفات.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
@@ -874,7 +874,7 @@ private fun LiveCameraBlurPreviewBox(
             var boundProvider: ProcessCameraProvider? = null
             val providerFuture = runCatching { ProcessCameraProvider.getInstance(context) }.getOrNull()
             if (providerFuture == null) {
-                cameraError = "تعذر تهيئة الكاميرا الفورية على هذا الجهاز."
+                cameraError = "تعذر تهيئة الكاميرا لخيار التقاط صور على هذا الجهاز."
                 onDispose {}
             } else {
                 val mainExecutor = ContextCompat.getMainExecutor(context)

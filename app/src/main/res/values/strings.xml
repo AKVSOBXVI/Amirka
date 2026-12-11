@@ -33,7 +33,7 @@
     <string name="tab_photo">الصور</string>
     <string name="tab_video">الفيديو</string>
     <string name="pick_photo_btn">اختيار صورة</string>
-    <string name="take_photo_btn">الكاميرا الفورية</string>
+    <string name="take_photo_btn">التقاط صور</string>
     <string name="pick_video_btn">اختيار فيديو</string>
     <string name="save_result_btn">حفظ في المعرض</string>
     <string name="share_result_btn">مشاركة</string>

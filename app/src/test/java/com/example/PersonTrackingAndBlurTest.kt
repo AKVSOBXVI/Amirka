@@ -2065,6 +2065,95 @@ class PersonTrackingAndBlurTest {
         assertEquals(0, Color.alpha(output.getPixel(85, 65)))
         assertEquals(0, Color.alpha(output.getPixel(175, 65)))
     }
+
+    @Test
+    fun fullFaceSoftContourBlurCoversForeheadCheeksAndChinBroadlyWithoutNarrowCrop() {
+        val width = 260
+        val height = 280
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(30, 62, 110)
+        val hairColor = Color.rgb(25, 20, 18)
+        val neckColor = Color.rgb(212, 168, 140)
+        val skinColor = Color.rgb(232, 184, 152)
+
+        canvas.drawColor(bgColor)
+        canvas.drawRect(112f, 174f, 148f, 220f, Paint().apply { color = neckColor })
+        canvas.drawOval(RectF(56f, 32f, 204f, 188f), Paint().apply { color = hairColor })
+
+        val faceContour = listOf(
+            PointF(130f, 60f),
+            PointF(152f, 64f),
+            PointF(168f, 78f),
+            PointF(178f, 102f),
+            PointF(176f, 126f),
+            PointF(166f, 148f),
+            PointF(152f, 166f),
+            PointF(138f, 178f),
+            PointF(130f, 180f),
+            PointF(122f, 178f),
+            PointF(108f, 166f),
+            PointF(94f, 148f),
+            PointF(84f, 126f),
+            PointF(82f, 102f),
+            PointF(92f, 78f),
+            PointF(108f, 64f)
+        )
+        val facePath = android.graphics.Path()
+        BlurRenderer.buildSmoothClosedContourPath(faceContour, 130f, 120f, 1.0f, 1.0f, facePath)
+        canvas.drawPath(facePath, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = skinColor })
+
+        val regionWithContour = DetectedFaceRegion(
+            trackingId = 41,
+            bounds = RectF(82f, 60f, 178f, 180f),
+            faceContour = faceContour,
+            facialFeaturesBounds = RectF(104f, 88f, 156f, 142f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val contourDetection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(regionWithContour.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(regionWithContour)
+        )
+
+        val contourOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = contourDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )!!
+
+        // Forehead, outer cheek (~78% radius), and chin receive strong full-face coverage rather than narrow center-only blur
+        assertTrue(Color.alpha(contourOverlay.getPixel(130, 76)) >= 210)
+        assertTrue(Color.alpha(contourOverlay.getPixel(94, 118)) >= 210)
+        assertTrue(Color.alpha(contourOverlay.getPixel(166, 118)) >= 210)
+        assertTrue(Color.alpha(contourOverlay.getPixel(130, 164)) >= 210)
+        // Hair, neck, and box corners remain untouched
+        assertEquals(0, Color.alpha(contourOverlay.getPixel(130, 46)))
+        assertEquals(0, Color.alpha(contourOverlay.getPixel(130, 194)))
+        assertEquals(0, Color.alpha(contourOverlay.getPixel(86, 168)))
+
+        // Fallback without ML Kit contour still covers full face bounds (not shrunk to facialFeaturesBounds)
+        val fallbackRegion = regionWithContour.copy(faceContour = emptyList())
+        val fallbackOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = contourDetection.copy(faceRegions = listOf(fallbackRegion)),
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )!!
+        assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 76)) >= 200)
+        assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 164)) >= 200)
+    }
 }
 
 

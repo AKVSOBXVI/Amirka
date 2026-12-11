@@ -425,7 +425,7 @@ object BlurRenderer {
                         cy = pixelRect.centerY(),
                         contourW = pixelRect.width(),
                         contourH = pixelRect.height(),
-                        outerScale = if (tightFacialFeaturesOnly) 0.88f else 0.94f,
+                        outerScale = 0.98f,
                         scratch = scratch
                     )
                 }
@@ -506,7 +506,7 @@ object BlurRenderer {
             val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.76f)
             val cx = (minX + maxX) * 0.5f
             val cy = (minY + maxY) * 0.5f
-            val outerScale = if (tightFacialFeaturesOnly) 0.955f else 0.975f
+            val outerScale = 1.03f
             drawFeatheredFaceContourPath(
                 canvas = canvas,
                 contour = contour,
@@ -520,15 +520,7 @@ object BlurRenderer {
             return
         }
 
-        val fallbackRect = if (tightFacialFeaturesOnly &&
-            region.facialFeaturesBounds != null &&
-            region.facialFeaturesBounds.width() >= 6f &&
-            region.facialFeaturesBounds.height() >= 6f
-        ) {
-            region.facialFeaturesBounds
-        } else {
-            region.bounds
-        }
+        val fallbackRect = region.bounds
         val anatomical = buildAnatomicalFaceContourPoints(
             bounds = fallbackRect,
             headEulerAngleZ = region.headEulerAngleZ
@@ -540,7 +532,7 @@ object BlurRenderer {
             cy = fallbackRect.centerY(),
             contourW = fallbackRect.width(),
             contourH = fallbackRect.height(),
-            outerScale = if (tightFacialFeaturesOnly) 0.93f else 0.96f,
+            outerScale = 1.00f,
             scratch = scratch
         )
     }
@@ -559,9 +551,9 @@ object BlurRenderer {
         val effW = (contourW * outerScale).coerceAtLeast(6f)
         val effH = (contourH * outerScale).coerceAtLeast(6f)
         val minorRadius = (min(effW, effH) * 0.5f).coerceAtLeast(3f)
-        val featherPx = (minorRadius * 0.24f).coerceIn(2.5f, 26f)
-        val innerScaleFactor = ((minorRadius - featherPx) / minorRadius).coerceIn(0.62f, 0.85f)
-        val deepScaleFactor = ((minorRadius - featherPx * 1.70f) / minorRadius).coerceIn(0.45f, innerScaleFactor * 0.90f)
+        val featherPx = (minorRadius * 0.16f).coerceIn(2.5f, 22f)
+        val innerScaleFactor = ((minorRadius - featherPx * 0.88f) / minorRadius).coerceIn(0.80f, 0.91f)
+        val deepScaleFactor = ((minorRadius - featherPx * 1.30f) / minorRadius).coerceIn(0.70f, innerScaleFactor * 0.94f)
 
         buildSmoothClosedContourPath(
             points = contour,
