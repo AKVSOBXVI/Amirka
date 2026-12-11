@@ -15,9 +15,9 @@
     <string name="hero_desc">اكتشاف وتمويه الأشخاص في الصور والفيديوهات محلياً على جهازك بأعلى سرعة وأقل استهلاك للبطارية.</string>
     <string name="quick_actions_title">ابدأ الحماية الآن</string>
     <string name="action_blur_photo">تمويه صورة</string>
-    <string name="action_blur_photo_desc">اختر صورة من المعرض أو التقط بالكاميرا</string>
+    <string name="action_blur_photo_desc">اختر صورة أو عاين الكاميرا بالتمويه الفوري دون حفظ</string>
     <string name="action_blur_video">تمويه فيديو</string>
-    <string name="action_blur_video_desc">عالج الفيديو واحفظه محلياً بصيغة MP4</string>
+    <string name="action_blur_video_desc">معاينة الفيديو بالتمويه الفوري في الذاكرة دون حفظ</string>
     <string name="action_safe_browser">المتصفح المحمي</string>
     <string name="action_safe_browser_desc">تصفح المواقع مجاناً بلا حدود مع مسح وتمويه فوري</string>
     <string name="action_screen_shield">خيار الوسيط (درع الشاشة)</string>
@@ -33,7 +33,7 @@
     <string name="tab_photo">الصور</string>
     <string name="tab_video">الفيديو</string>
     <string name="pick_photo_btn">اختيار صورة</string>
-    <string name="take_photo_btn">التقاط صورة</string>
+    <string name="take_photo_btn">الكاميرا الفورية</string>
     <string name="pick_video_btn">اختيار فيديو</string>
     <string name="save_result_btn">حفظ في المعرض</string>
     <string name="share_result_btn">مشاركة</string>

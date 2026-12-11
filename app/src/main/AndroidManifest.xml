@@ -5,6 +5,10 @@
     <!-- Normal permission for the in-app Protected Web Viewer -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Camera permission for live in-memory blur preview inside Media Mode (no files saved) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
     <!-- Optional Android Screen Shield (MediaProjection + Overlay) permissions -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />

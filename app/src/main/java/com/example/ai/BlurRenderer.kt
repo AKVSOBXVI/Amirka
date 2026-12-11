@@ -46,7 +46,8 @@ object BlurRenderer {
         source: Bitmap,
         style: BlurStyle,
         intensity: Float,
-        grayscale: Boolean = false
+        grayscale: Boolean = false,
+        referenceGaussianStyle: Boolean = false
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -54,7 +55,7 @@ object BlurRenderer {
             source.copy(Bitmap.Config.ARGB_8888, false)
         }
         val layer = when (style) {
-            BlurStyle.GAUSSIAN -> createHeavyGaussianBlur(safeSource, intensity, grayscale)
+            BlurStyle.GAUSSIAN -> createHeavyGaussianBlur(safeSource, intensity, grayscale, referenceGaussianStyle)
             BlurStyle.PIXELATE -> createPixelatedBitmap(safeSource, intensity, grayscale)
             BlurStyle.SOLID_BLACK -> createSolidBlackLayer(safeSource.width, safeSource.height, intensity)
             BlurStyle.SOLID_GRAY -> createSolidGrayLayer(safeSource.width, safeSource.height, intensity)
@@ -86,7 +87,9 @@ object BlurRenderer {
         target: BlurTarget,
         intensity: Float,
         trackedNormalizedRegions: List<RectF> = emptyList(),
-        grayscale: Boolean = false
+        grayscale: Boolean = false,
+        tightFacialFeaturesOnly: Boolean = false,
+        referenceGaussianStyle: Boolean = false
     ): Bitmap {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -114,7 +117,9 @@ object BlurRenderer {
             target = target,
             intensity = intensity,
             trackedNormalizedRegions = trackedNormalizedRegions,
-            grayscale = grayscale
+            grayscale = grayscale,
+            tightFacialFeaturesOnly = tightFacialFeaturesOnly,
+            referenceGaussianStyle = referenceGaussianStyle
         )
     }
 
@@ -127,7 +132,9 @@ object BlurRenderer {
         intensity: Float,
         trackedNormalizedRegions: List<RectF> = emptyList(),
         precomputedStyledLayer: Bitmap? = null,
-        grayscale: Boolean = false
+        grayscale: Boolean = false,
+        tightFacialFeaturesOnly: Boolean = false,
+        referenceGaussianStyle: Boolean = false
     ): Bitmap? {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -156,7 +163,9 @@ object BlurRenderer {
             intensity = intensity,
             trackedNormalizedRegions = trackedNormalizedRegions,
             precomputedStyledLayer = precomputedStyledLayer,
-            grayscale = grayscale
+            grayscale = grayscale,
+            tightFacialFeaturesOnly = tightFacialFeaturesOnly,
+            referenceGaussianStyle = referenceGaussianStyle
         )
     }
 
@@ -167,7 +176,9 @@ object BlurRenderer {
         target: BlurTarget,
         intensity: Float,
         trackedNormalizedRegions: List<RectF> = emptyList(),
-        grayscale: Boolean = false
+        grayscale: Boolean = false,
+        tightFacialFeaturesOnly: Boolean = false,
+        referenceGaussianStyle: Boolean = false
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -185,13 +196,14 @@ object BlurRenderer {
         val width = safeSource.width
         val height = safeSource.height
 
-        val styledLayer = createStyledBackgroundLayer(safeSource, style, intensity, grayscale)
+        val styledLayer = createStyledBackgroundLayer(safeSource, style, intensity, grayscale, referenceGaussianStyle)
         val combinedMask = buildSoftAlphaMask(
             width = width,
             height = height,
             detection = detection,
             target = target,
-            trackedNormalizedRegions = trackedNormalizedRegions
+            trackedNormalizedRegions = trackedNormalizedRegions,
+            tightFacialFeaturesOnly = tightFacialFeaturesOnly
         )
 
         val pixelCount = width * height
@@ -243,7 +255,9 @@ object BlurRenderer {
         intensity: Float,
         trackedNormalizedRegions: List<RectF> = emptyList(),
         precomputedStyledLayer: Bitmap? = null,
-        grayscale: Boolean = false
+        grayscale: Boolean = false,
+        tightFacialFeaturesOnly: Boolean = false,
+        referenceGaussianStyle: Boolean = false
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
@@ -253,14 +267,21 @@ object BlurRenderer {
         val height = source.height
 
         val ownStyledLayer = precomputedStyledLayer == null
-        val styledLayer = precomputedStyledLayer ?: createStyledBackgroundLayer(source, style, intensity, grayscale)
+        val styledLayer = precomputedStyledLayer ?: createStyledBackgroundLayer(
+            source = source,
+            style = style,
+            intensity = intensity,
+            grayscale = grayscale,
+            referenceGaussianStyle = referenceGaussianStyle
+        )
 
         val combinedMask = buildSoftAlphaMask(
             width = width,
             height = height,
             detection = detection,
             target = target,
-            trackedNormalizedRegions = trackedNormalizedRegions
+            trackedNormalizedRegions = trackedNormalizedRegions,
+            tightFacialFeaturesOnly = tightFacialFeaturesOnly
         )
 
         val pixelCount = width * height
@@ -295,7 +316,8 @@ object BlurRenderer {
         height: Int,
         detection: DetectionMaskResult,
         target: BlurTarget,
-        trackedNormalizedRegions: List<RectF>
+        trackedNormalizedRegions: List<RectF>,
+        tightFacialFeaturesOnly: Boolean = false
     ): Bitmap {
         val combinedMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val maskCanvas = Canvas(combinedMask)
@@ -350,13 +372,13 @@ object BlurRenderer {
             }
             BlurTarget.FULL_FACE, BlurTarget.PERSONS_AND_FACES -> {
                 for (region in regionsToRender) {
-                    drawNaturalFaceContourMask(maskCanvas, region, scratch)
+                    drawNaturalFaceContourMask(maskCanvas, region, scratch, tightFacialFeaturesOnly)
                 }
             }
             BlurTarget.FULL_PERSON -> {
                 if (maskBmp == null) {
                     for (region in regionsToRender) {
-                        drawNaturalFaceContourMask(maskCanvas, region, scratch)
+                        drawNaturalFaceContourMask(maskCanvas, region, scratch, tightFacialFeaturesOnly)
                     }
                 }
             }
@@ -395,10 +417,12 @@ object BlurRenderer {
                     drawFeatheredRoundedRect(
                         canvas = maskCanvas,
                         cx = pixelRect.centerX(),
-                        cy = pixelRect.centerY(),
-                        halfW = pixelRect.width() * 0.47f,
-                        halfH = pixelRect.height() * 0.48f,
-                        scratch = scratch
+                        cy = pixelRect.centerY() + if (tightFacialFeaturesOnly) pixelRect.height() * 0.03f else 0f,
+                        halfW = pixelRect.width() * (if (tightFacialFeaturesOnly) 0.40f else 0.47f),
+                        halfH = pixelRect.height() * (if (tightFacialFeaturesOnly) 0.41f else 0.48f),
+                        scratch = scratch,
+                        featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.20f,
+                        cornerRatio = if (tightFacialFeaturesOnly) 0.56f else 0.44f
                     )
                 }
             }
@@ -456,7 +480,28 @@ object BlurRenderer {
         drawFeatheredRoundedRect(canvas, bounds.centerX(), eyeY, halfW, halfH, angleDeg, scratch)
     }
 
-    private fun drawNaturalFaceContourMask(canvas: Canvas, region: DetectedFaceRegion, scratch: FeatheredDrawScratch) {
+    private fun drawNaturalFaceContourMask(
+        canvas: Canvas,
+        region: DetectedFaceRegion,
+        scratch: FeatheredDrawScratch,
+        tightFacialFeaturesOnly: Boolean = false
+    ) {
+        val featureBounds = if (tightFacialFeaturesOnly) region.facialFeaturesBounds else null
+        if (featureBounds != null && featureBounds.width() >= 6f && featureBounds.height() >= 6f) {
+            drawFeatheredRoundedRect(
+                canvas = canvas,
+                cx = featureBounds.centerX(),
+                cy = featureBounds.centerY(),
+                halfW = (featureBounds.width() * 0.49f).coerceAtLeast(8f),
+                halfH = (featureBounds.height() * 0.49f).coerceAtLeast(10f),
+                angleDeg = region.headEulerAngleZ,
+                scratch = scratch,
+                featherRatio = 0.16f,
+                cornerRatio = 0.58f
+            )
+            return
+        }
+
         val contour = region.faceContour
         if (contour.size >= 6) {
             var minX = Float.MAX_VALUE
@@ -472,30 +517,39 @@ object BlurRenderer {
             val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.80f)
             val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.84f)
             val cx = (minX + maxX) * 0.5f
-            val cy = (minY + maxY) * 0.5f + ch * 0.015f
+            val cy = if (tightFacialFeaturesOnly) {
+                (minY + maxY) * 0.5f + ch * 0.03f
+            } else {
+                (minY + maxY) * 0.5f + ch * 0.015f
+            }
+            val widthScale = if (tightFacialFeaturesOnly) 0.435f else 0.485f
+            val heightScale = if (tightFacialFeaturesOnly) 0.435f else 0.485f
             drawFeatheredRoundedRect(
                 canvas = canvas,
                 cx = cx,
                 cy = cy,
-                halfW = (cw * 0.485f).coerceAtLeast(8f),
-                halfH = (ch * 0.485f).coerceAtLeast(10f),
+                halfW = (cw * widthScale).coerceAtLeast(8f),
+                halfH = (ch * heightScale).coerceAtLeast(10f),
                 angleDeg = region.headEulerAngleZ,
                 scratch = scratch,
-                featherRatio = 0.13f,
-                cornerRatio = 0.52f
+                featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.13f,
+                cornerRatio = if (tightFacialFeaturesOnly) 0.58f else 0.52f
             )
         } else {
             val bounds = region.bounds
+            val widthScale = if (tightFacialFeaturesOnly) 0.39f else 0.44f
+            val heightScale = if (tightFacialFeaturesOnly) 0.40f else 0.46f
+            val yOffset = if (tightFacialFeaturesOnly) 0.04f else 0.025f
             drawFeatheredRoundedRect(
                 canvas = canvas,
                 cx = bounds.centerX(),
-                cy = bounds.centerY() + bounds.height() * 0.025f,
-                halfW = (bounds.width() * 0.44f).coerceAtLeast(8f),
-                halfH = (bounds.height() * 0.46f).coerceAtLeast(10f),
+                cy = bounds.centerY() + bounds.height() * yOffset,
+                halfW = (bounds.width() * widthScale).coerceAtLeast(8f),
+                halfH = (bounds.height() * heightScale).coerceAtLeast(10f),
                 angleDeg = region.headEulerAngleZ,
                 scratch = scratch,
-                featherRatio = 0.13f,
-                cornerRatio = 0.52f
+                featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.13f,
+                cornerRatio = if (tightFacialFeaturesOnly) 0.58f else 0.52f
             )
         }
     }
@@ -623,18 +677,28 @@ object BlurRenderer {
         bitmap.setPixels(pixels, 0, w, 0, 0, w, h)
     }
 
-    private fun createHeavyGaussianBlur(source: Bitmap, intensity: Float, grayscale: Boolean = false): Bitmap {
+    private fun createHeavyGaussianBlur(
+        source: Bitmap,
+        intensity: Float,
+        grayscale: Boolean = false,
+        referenceGaussianStyle: Boolean = false
+    ): Bitmap {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
 
-        val preScaleW = max(24, (source.width * 0.42f).roundToInt())
-        val preScaleH = max(24, (source.height * 0.42f).roundToInt())
+        val preScaleRatio = if (referenceGaussianStyle) 0.48f else 0.42f
+        val preScaleW = max(24, (source.width * preScaleRatio).roundToInt())
+        val preScaleH = max(24, (source.height * preScaleRatio).roundToInt())
         val stage1 = if (max(source.width, source.height) > 120) {
             Bitmap.createScaledBitmap(source, preScaleW, preScaleH, true)
         } else {
             source
         }
 
-        val finalFactor = (0.16f - norm * 0.115f).coerceIn(0.045f, 0.16f)
+        val finalFactor = if (referenceGaussianStyle) {
+            (0.23f - norm * 0.185f).coerceIn(0.045f, 0.23f)
+        } else {
+            (0.16f - norm * 0.115f).coerceIn(0.045f, 0.16f)
+        }
         val smallW = max(12, (source.width * finalFactor).roundToInt())
         val smallH = max(12, (source.height * finalFactor).roundToInt())
         val small = Bitmap.createScaledBitmap(stage1, smallW, smallH, true)
@@ -642,30 +706,47 @@ object BlurRenderer {
             stage1.recycle()
         }
 
-        val passRadius = (8f + norm * 14f).roundToInt().coerceIn(8, 22)
+        val passRadius = if (referenceGaussianStyle) {
+            (5f + norm * 17f).roundToInt().coerceIn(5, 22)
+        } else {
+            (8f + norm * 14f).roundToInt().coerceIn(8, 22)
+        }
         val pass1 = stackBlur(small, passRadius)
         if (pass1 !== small) small.recycle()
-        val pass2 = stackBlur(pass1, max(5, passRadius - 2))
+        val pass2 = stackBlur(pass1, max(4, passRadius - 2))
         if (pass2 !== pass1) pass1.recycle()
-
-        if (grayscale && pass2.isMutable) {
-            applyGrayscaleInPlace(pass2)
+        val finalSmall = if (referenceGaussianStyle) {
+            val pass3 = stackBlur(pass2, max(3, passRadius - 4))
+            if (pass3 !== pass2) pass2.recycle()
+            pass3
+        } else {
+            pass2
         }
 
-        val upscaled = Bitmap.createScaledBitmap(pass2, source.width, source.height, true)
-        if (upscaled !== pass2) {
-            pass2.recycle()
+        if (grayscale && finalSmall.isMutable) {
+            applyGrayscaleInPlace(finalSmall)
+        }
+
+        val upscaled = Bitmap.createScaledBitmap(finalSmall, source.width, source.height, true)
+        if (upscaled !== finalSmall) {
+            finalSmall.recycle()
         }
 
         val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
             upscaled.recycle()
         }
-        val veilAlpha = (28f + norm * 78f).roundToInt().coerceIn(28, 106)
-        val veilCanvas = Canvas(mutableResult)
-        if (grayscale) {
-            veilCanvas.drawColor(Color.argb(veilAlpha, 34, 34, 34))
+        if (referenceGaussianStyle) {
+            // Subtle luminous frosted-glass veil matching smooth portrait reference blur without darkening skin tones
+            val frostAlpha = (6f + norm * 14f).roundToInt().coerceIn(6, 20)
+            Canvas(mutableResult).drawColor(Color.argb(frostAlpha, 245, 247, 250))
         } else {
-            veilCanvas.drawColor(Color.argb(veilAlpha, 22, 30, 34))
+            val veilAlpha = (28f + norm * 78f).roundToInt().coerceIn(28, 106)
+            val veilCanvas = Canvas(mutableResult)
+            if (grayscale) {
+                veilCanvas.drawColor(Color.argb(veilAlpha, 34, 34, 34))
+            } else {
+                veilCanvas.drawColor(Color.argb(veilAlpha, 22, 30, 34))
+            }
         }
         return mutableResult
     }

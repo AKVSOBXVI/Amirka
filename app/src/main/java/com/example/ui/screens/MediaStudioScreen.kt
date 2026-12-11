@@ -1,13 +1,25 @@
 package com.example.ui.screens
 
-import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.RectF
 import android.net.Uri
+import android.util.Size
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -35,16 +47,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
-import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compare
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -53,7 +63,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -64,9 +73,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -82,11 +92,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.ui.PlayerView
 import com.example.R
-import com.example.ai.MediaStorageHelper
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -101,8 +111,7 @@ import com.example.ui.components.PrivacyBadgePill
 import com.example.ui.theme.GhaddTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
-import java.io.File
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 enum class StudioMode { PHOTO, VIDEO }
@@ -116,17 +125,17 @@ fun MediaStudioScreen(
     videoState: VideoStudioState,
     liveVideoRegions: List<RectF>,
     liveVideoOverlayBitmap: Bitmap?,
+    liveCameraOverlayBitmap: Bitmap? = null,
+    liveCameraRegionsCount: Int = 0,
     isExpandedScreen: Boolean,
     onImageSelected: (Uri) -> Unit,
-    onSaveImage: () -> Unit,
-    onCreateShareImageUri: suspend () -> Uri?,
+    onClearImagePreview: () -> Unit = {},
+    onScanLiveCameraFrame: (Bitmap) -> Unit = { it.recycle() },
+    onResetLiveCameraTracking: () -> Unit = {},
+    canScanLiveCameraFrame: () -> Boolean = { true },
     onVideoSelected: (Uri) -> Unit,
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
-    onStartVideoBlur: () -> Unit,
-    onCancelVideoBlur: () -> Unit,
-    onSaveVideo: () -> Unit,
-    onGetShareVideoUri: () -> Uri?,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -141,21 +150,37 @@ fun MediaStudioScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var isLiveCameraActive by remember { mutableStateOf(false) }
+    var cameraPermissionDenied by remember { mutableStateOf(false) }
+    var hasCameraPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onImageSelected(uri)
+        if (uri != null) {
+            isLiveCameraActive = false
+            cameraPermissionDenied = false
+            onResetLiveCameraTracking()
+            onImageSelected(uri)
+        }
     }
 
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        if (success) {
-            pendingCameraUri?.let(onImageSelected)
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        if (granted) {
+            cameraPermissionDenied = false
+            isLiveCameraActive = true
+        } else {
+            cameraPermissionDenied = true
+            isLiveCameraActive = false
         }
     }
 
@@ -197,7 +222,11 @@ fun MediaStudioScreen(
                     label = stringResource(R.string.tab_video),
                     icon = Icons.Rounded.Movie,
                     selected = selectedMode == StudioMode.VIDEO,
-                    onClick = { onModeChange(StudioMode.VIDEO) },
+                    onClick = {
+                        isLiveCameraActive = false
+                        onResetLiveCameraTracking()
+                        onModeChange(StudioMode.VIDEO)
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("video_mode_tab")
@@ -220,6 +249,11 @@ fun MediaStudioScreen(
                         imageState = imageState,
                         settings = settings,
                         isExpandedScreen = isExpandedScreen,
+                        isLiveCameraActive = isLiveCameraActive,
+                        hasCameraPermission = hasCameraPermission,
+                        cameraPermissionDenied = cameraPermissionDenied,
+                        liveCameraOverlayBitmap = liveCameraOverlayBitmap,
+                        liveCameraRegionsCount = liveCameraRegionsCount,
                         onPickPhoto = {
                             runCatching {
                                 imagePicker.launch(
@@ -227,27 +261,38 @@ fun MediaStudioScreen(
                                 )
                             }
                         },
-                        onTakePhoto = {
-                            runCatching {
-                                val captureUri = MediaStorageHelper.createCameraCaptureUri(context)
-                                pendingCameraUri = captureUri
-                                cameraLauncher.launch(captureUri)
-                            }
-                        },
-                        onSaveImage = onSaveImage,
-                        onShareImage = {
-                            scope.launch {
-                                val shareUri = onCreateShareImageUri() ?: return@launch
-                                runCatching {
-                                    val intent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "image/jpeg"
-                                        putExtra(Intent.EXTRA_STREAM, shareUri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        onToggleLiveCamera = {
+                            if (isLiveCameraActive) {
+                                isLiveCameraActive = false
+                                onResetLiveCameraTracking()
+                            } else {
+                                val grantedNow = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA
+                                ) == PackageManager.PERMISSION_GRANTED
+                                hasCameraPermission = grantedNow
+                                if (grantedNow) {
+                                    cameraPermissionDenied = false
+                                    isLiveCameraActive = true
+                                } else {
+                                    runCatching {
+                                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
-                                    context.startActivity(Intent.createChooser(intent, "مشاركة الصورة المحمية"))
                                 }
                             }
                         },
+                        onRequestCameraPermission = {
+                            runCatching {
+                                cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        onDismissCameraPermissionWarning = {
+                            cameraPermissionDenied = false
+                        },
+                        onScanLiveCameraFrame = onScanLiveCameraFrame,
+                        onResetLiveCameraTracking = onResetLiveCameraTracking,
+                        canScanLiveCameraFrame = canScanLiveCameraFrame,
+                        onClearImagePreview = onClearImagePreview,
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -276,20 +321,6 @@ fun MediaStudioScreen(
                         },
                         onScanLiveVideoFrame = onScanLiveVideoFrame,
                         onResetLiveVideoTracking = onResetLiveVideoTracking,
-                        onStartVideoBlur = onStartVideoBlur,
-                        onCancelVideoBlur = onCancelVideoBlur,
-                        onSaveVideo = onSaveVideo,
-                        onShareVideo = {
-                            val shareUri = onGetShareVideoUri() ?: return@VideoStudioContent
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "video/mp4"
-                                    putExtra(Intent.EXTRA_STREAM, shareUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(intent, "مشاركة الفيديو المحمي"))
-                            }
-                        },
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -342,10 +373,19 @@ private fun PhotoStudioContent(
     imageState: ImageStudioState,
     settings: AppSettings,
     isExpandedScreen: Boolean,
+    isLiveCameraActive: Boolean,
+    hasCameraPermission: Boolean,
+    cameraPermissionDenied: Boolean,
+    liveCameraOverlayBitmap: Bitmap?,
+    liveCameraRegionsCount: Int,
     onPickPhoto: () -> Unit,
-    onTakePhoto: () -> Unit,
-    onSaveImage: () -> Unit,
-    onShareImage: () -> Unit,
+    onToggleLiveCamera: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onDismissCameraPermissionWarning: () -> Unit,
+    onScanLiveCameraFrame: (Bitmap) -> Unit,
+    onResetLiveCameraTracking: () -> Unit,
+    canScanLiveCameraFrame: () -> Boolean,
+    onClearImagePreview: () -> Unit,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -370,10 +410,19 @@ private fun PhotoStudioContent(
                 item {
                     PhotoPreviewPane(
                         imageState = imageState,
+                        isLiveCameraActive = isLiveCameraActive,
+                        hasCameraPermission = hasCameraPermission,
+                        cameraPermissionDenied = cameraPermissionDenied,
+                        liveCameraOverlayBitmap = liveCameraOverlayBitmap,
+                        liveCameraRegionsCount = liveCameraRegionsCount,
                         onPickPhoto = onPickPhoto,
-                        onTakePhoto = onTakePhoto,
-                        onSaveImage = onSaveImage,
-                        onShareImage = onShareImage
+                        onToggleLiveCamera = onToggleLiveCamera,
+                        onRequestCameraPermission = onRequestCameraPermission,
+                        onDismissCameraPermissionWarning = onDismissCameraPermissionWarning,
+                        onScanLiveCameraFrame = onScanLiveCameraFrame,
+                        onResetLiveCameraTracking = onResetLiveCameraTracking,
+                        canScanLiveCameraFrame = canScanLiveCameraFrame,
+                        onClearImagePreview = onClearImagePreview
                     )
                 }
             }
@@ -411,8 +460,8 @@ private fun PhotoStudioContent(
                 }
                 item {
                     InfoBannerCard(
-                        title = "خصوصية كاملة دون اتصال",
-                        body = "يعمل محرك الاكتشاف والتمويه على معالج جهازك مباشرة دون مغادرة الصورة لذاكرة الهاتف.",
+                        title = "معالجة في الذاكرة فقط — بدون حفظ",
+                        body = "تعمل معاينة الصور والكاميرا داخل الذاكرة المؤقتة (RAM) على جهازك فقط دون التقاط أو حفظ أي صور أو ملفات.",
                         icon = Icons.Rounded.AutoFixHigh
                     )
                 }
@@ -429,10 +478,19 @@ private fun PhotoStudioContent(
             item {
                 PhotoPreviewPane(
                     imageState = imageState,
+                    isLiveCameraActive = isLiveCameraActive,
+                    hasCameraPermission = hasCameraPermission,
+                    cameraPermissionDenied = cameraPermissionDenied,
+                    liveCameraOverlayBitmap = liveCameraOverlayBitmap,
+                    liveCameraRegionsCount = liveCameraRegionsCount,
                     onPickPhoto = onPickPhoto,
-                    onTakePhoto = onTakePhoto,
-                    onSaveImage = onSaveImage,
-                    onShareImage = onShareImage
+                    onToggleLiveCamera = onToggleLiveCamera,
+                    onRequestCameraPermission = onRequestCameraPermission,
+                    onDismissCameraPermissionWarning = onDismissCameraPermissionWarning,
+                    onScanLiveCameraFrame = onScanLiveCameraFrame,
+                    onResetLiveCameraTracking = onResetLiveCameraTracking,
+                    canScanLiveCameraFrame = canScanLiveCameraFrame,
+                    onClearImagePreview = onClearImagePreview
                 )
             }
             item {
@@ -467,10 +525,19 @@ private fun PhotoStudioContent(
 @Composable
 private fun PhotoPreviewPane(
     imageState: ImageStudioState,
+    isLiveCameraActive: Boolean,
+    hasCameraPermission: Boolean,
+    cameraPermissionDenied: Boolean,
+    liveCameraOverlayBitmap: Bitmap?,
+    liveCameraRegionsCount: Int,
     onPickPhoto: () -> Unit,
-    onTakePhoto: () -> Unit,
-    onSaveImage: () -> Unit,
-    onShareImage: () -> Unit
+    onToggleLiveCamera: () -> Unit,
+    onRequestCameraPermission: () -> Unit,
+    onDismissCameraPermissionWarning: () -> Unit,
+    onScanLiveCameraFrame: (Bitmap) -> Unit,
+    onResetLiveCameraTracking: () -> Unit,
+    canScanLiveCameraFrame: () -> Boolean,
+    onClearImagePreview: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -490,16 +557,77 @@ private fun PhotoPreviewPane(
                 Text(stringResource(R.string.pick_photo_btn))
             }
             FilledTonalButton(
-                onClick = onTakePhoto,
+                onClick = onToggleLiveCamera,
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier
                     .weight(1f)
                     .minimumInteractiveComponentSize()
                     .testTag("take_photo_button")
             ) {
-                Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(
+                    imageVector = if (isLiveCameraActive) Icons.Rounded.Close else Icons.Rounded.CameraAlt,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(stringResource(R.string.take_photo_btn))
+                Text(if (isLiveCameraActive) "إغلاق الكاميرا" else stringResource(R.string.take_photo_btn))
+            }
+        }
+
+        if (isLiveCameraActive && hasCameraPermission) {
+            LiveCameraBlurPreviewBox(
+                overlayBitmap = liveCameraOverlayBitmap,
+                regionsCount = liveCameraRegionsCount,
+                canScanFrame = canScanLiveCameraFrame,
+                onScanFrame = onScanLiveCameraFrame,
+                onResetTracking = onResetLiveCameraTracking,
+                onClose = onToggleLiveCamera
+            )
+            return@Column
+        }
+
+        if (cameraPermissionDenied) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("camera_permission_denied_card"),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "إذن الكاميرا مطلوب للمعاينة الفورية",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "تُعالج إطارات الكاميرا مباشرة في الذاكرة لتمويه الملامح دون التقاط أو حفظ أي صور.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = onRequestCameraPermission,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("grant_camera_permission_button")
+                        ) {
+                            Text("منح الإذن")
+                        }
+                        OutlinedButton(
+                            onClick = onDismissCameraPermissionWarning,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("إغلاق")
+                        }
+                    }
+                }
             }
         }
 
@@ -527,18 +655,21 @@ private fun PhotoPreviewPane(
                             )
                         }
                         Text(
-                            text = "اختر صورة للتمويه الفوري",
+                            text = "معاينة وتمويه فوري في الذاكرة فقط",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             textAlign = TextAlign.Center
                         )
                         Text(
-                            text = "يموّه الذكاء الاصطناعي المحلي الأشخاص فقط مع إبقاء الخلفية واضحة دون مغادرة الصورة جهازك.",
+                            text = "اختر صورة أو افتح الكاميرا الفورية لتطبيق ضبابية ناعمة على ملامح الوجه في الذاكرة دون التقاط أو حفظ أي ملفات.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
-                        PrivacyBadgePill("أداة اختيار نظامية بدون أذونات تخزين")
+                        PrivacyBadgePill(
+                            text = "في الذاكرة فقط • بدون حفظ أو التقاط صور",
+                            modifier = Modifier.testTag("in_memory_only_badge")
+                        )
                     }
                 }
             }
@@ -558,7 +689,7 @@ private fun PhotoPreviewPane(
                     ) {
                         CircularProgressIndicator()
                         Text(
-                            text = "جارٍ اكتشاف الأشخاص وتطبيق التمويه محلياً...",
+                            text = "جارٍ اكتشاف الملامح وتطبيق الضبابية في الذاكرة...",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     }
@@ -626,7 +757,7 @@ private fun PhotoPreviewPane(
                                 color = Color.Black.copy(alpha = 0.65f)
                             ) {
                                 Text(
-                                    text = if (showingOriginal) "الأصلية" else "محمية بالتمويه",
+                                    text = if (showingOriginal) "الأصلية" else "ملامح محمية في الذاكرة",
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelSmall,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -647,7 +778,7 @@ private fun PhotoPreviewPane(
                             }
                             Text(
                                 text = if (detection.hasDetectedPeople) {
-                                    "الوجوه: ${detection.detectedFacesCount}$limbSummary • تغطية الجسم: ${detection.personCoveragePercent}% • ${detection.processingTimeMs} مللي ثانية"
+                                    "الوجوه: ${detection.detectedFacesCount}$limbSummary • ${detection.processingTimeMs} مللي ثانية"
                                 } else {
                                     "لم يتم رصد أشخاص في الصورة (${detection.processingTimeMs} مللي ثانية)"
                                 },
@@ -674,42 +805,304 @@ private fun PhotoPreviewPane(
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Button(
-                                onClick = onSaveImage,
-                                shape = RoundedCornerShape(16.dp),
+                            PrivacyBadgePill(
+                                text = "معالجة بالذاكرة فقط • دون حفظ",
                                 modifier = Modifier
-                                    .weight(1f)
+                                    .weight(1f, fill = false)
+                                    .testTag("in_memory_only_badge")
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onClearImagePreview,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
                                     .minimumInteractiveComponentSize()
-                                    .testTag("save_photo_button")
+                                    .testTag("clear_photo_preview_button")
                             ) {
                                 Icon(
-                                    imageVector = if (imageState.savedSuccessfully) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
+                                    imageVector = Icons.Rounded.Close,
                                     contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    if (imageState.savedSuccessfully) "تم الحفظ" else stringResource(R.string.save_result_btn)
-                                )
-                            }
-                            FilledTonalButton(
-                                onClick = onShareImage,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("share_photo_button")
-                            ) {
-                                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.share_result_btn))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("مسح المعاينة")
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun LiveCameraBlurPreviewBox(
+    overlayBitmap: Bitmap?,
+    regionsCount: Int,
+    canScanFrame: () -> Boolean,
+    onScanFrame: (Bitmap) -> Unit,
+    onResetTracking: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
+    var isPaused by remember { mutableStateOf(false) }
+    var previewAspectRatio by remember { mutableFloatStateOf(3f / 4f) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            analysisExecutor.shutdownNow()
+            onResetTracking()
+        }
+    }
+
+    DisposableEffect(previewViewRef, lensFacing, lifecycleOwner, isPaused) {
+        val pv = previewViewRef
+        if (pv == null) {
+            onDispose {}
+        } else {
+            var disposed = false
+            var boundProvider: ProcessCameraProvider? = null
+            val providerFuture = runCatching { ProcessCameraProvider.getInstance(context) }.getOrNull()
+            if (providerFuture == null) {
+                cameraError = "تعذر تهيئة الكاميرا الفورية على هذا الجهاز."
+                onDispose {}
+            } else {
+                val mainExecutor = ContextCompat.getMainExecutor(context)
+                providerFuture.addListener({
+                    if (disposed) return@addListener
+                    try {
+                        val cameraProvider = providerFuture.get()
+                        boundProvider = cameraProvider
+                        cameraProvider.unbindAll()
+
+                        val selector = if (cameraProvider.hasCamera(CameraSelector.Builder().requireLensFacing(lensFacing).build())) {
+                            CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                        } else {
+                            val fallback = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                                CameraSelector.LENS_FACING_BACK
+                            } else {
+                                CameraSelector.LENS_FACING_FRONT
+                            }
+                            CameraSelector.Builder().requireLensFacing(fallback).build()
+                        }
+
+                        val resolutionSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
+
+                        val preview = Preview.Builder()
+                            .setResolutionSelector(resolutionSelector)
+                            .build()
+                            .also { it.surfaceProvider = pv.surfaceProvider }
+
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(resolutionSelector)
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                            .build()
+
+                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            try {
+                                if (disposed || isPaused || !canScanFrame()) {
+                                    return@setAnalyzer
+                                }
+                                val rawBmp = imageProxy.toBitmap()
+                                val rotation = imageProxy.imageInfo.rotationDegrees
+                                val isFront = lensFacing == CameraSelector.LENS_FACING_FRONT
+                                val oriented = if (rotation != 0 || isFront) {
+                                    val matrix = Matrix().apply {
+                                        if (rotation != 0) postRotate(rotation.toFloat())
+                                        if (isFront) postScale(-1f, 1f)
+                                    }
+                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+                                        .also { if (it !== rawBmp) rawBmp.recycle() }
+                                } else {
+                                    rawBmp
+                                }
+                                if (oriented.width > 0 && oriented.height > 0) {
+                                    val ratio = oriented.width.toFloat() / oriented.height.toFloat()
+                                    if (kotlin.math.abs(ratio - previewAspectRatio) > 0.03f) {
+                                        mainExecutor.execute {
+                                            if (!disposed) previewAspectRatio = ratio
+                                        }
+                                    }
+                                    onScanFrame(oriented)
+                                } else {
+                                    oriented.recycle()
+                                }
+                            } catch (_: Throwable) {
+                                // Ignore transient camera frame conversion errors without crashing preview
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+
+                        val useCaseGroup = UseCaseGroup.Builder().apply {
+                            pv.viewPort?.let { setViewPort(it) }
+                            addUseCase(preview)
+                            addUseCase(imageAnalysis)
+                        }.build()
+
+                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
+                        cameraError = null
+                    } catch (_: Throwable) {
+                        cameraError = "الكاميرا غير متاحة أو قيد الاستخدام حالياً."
+                    }
+                }, mainExecutor)
+
+                onDispose {
+                    disposed = true
+                    runCatching { boundProvider?.unbindAll() }
+                }
+            }
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("live_camera_preview_card"),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (cameraError != null) {
+                InfoBannerCard(
+                    title = "معاينة الكاميرا",
+                    body = cameraError.orEmpty(),
+                    icon = Icons.Rounded.CameraAlt,
+                    isWarning = true
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(previewAspectRatio.coerceIn(0.56f, 1.5f))
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black)
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PreviewView(ctx).apply {
+                                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                scaleType = PreviewView.ScaleType.FIT_CENTER
+                                previewViewRef = this
+                            }
+                        },
+                        update = { pv ->
+                            previewViewRef = pv
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    if (!isPaused && overlayBitmap != null && !overlayBitmap.isRecycled) {
+                        Image(
+                            bitmap = overlayBitmap.asImageBitmap(),
+                            contentDescription = "طبقة ضبابية فورية على ملامح الوجه",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp),
+                        shape = RoundedCornerShape(50),
+                        color = Color.Black.copy(alpha = 0.65f)
+                    ) {
+                        Text(
+                            text = if (isPaused) {
+                                "متوقف مؤقتاً"
+                            } else {
+                                "تمويه فوري بالذاكرة • ملامح: $regionsCount"
+                            },
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                onResetTracking()
+                                lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                                    CameraSelector.LENS_FACING_BACK
+                                } else {
+                                    CameraSelector.LENS_FACING_FRONT
+                                }
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("flip_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cameraswitch,
+                                contentDescription = "تبديل الكاميرا"
+                            )
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                isPaused = !isPaused
+                                if (isPaused) onResetTracking()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("pause_camera_preview_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = if (isPaused) "استئناف المعاينة" else "إيقاف مؤقت"
+                            )
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = onClose,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("close_camera_preview_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "إغلاق الكاميرا"
+                            )
+                        }
+                    }
+                }
+            }
+
+            PrivacyBadgePill(
+                text = "بث مباشر في الذاكرة فقط • بدون التقاط أو حفظ صور",
+                modifier = Modifier.testTag("in_memory_only_badge")
+            )
         }
     }
 }
@@ -724,10 +1117,6 @@ private fun VideoStudioContent(
     onPickVideo: () -> Unit,
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
-    onStartVideoBlur: () -> Unit,
-    onCancelVideoBlur: () -> Unit,
-    onSaveVideo: () -> Unit,
-    onShareVideo: () -> Unit,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -777,23 +1166,43 @@ private fun VideoStudioContent(
                                 )
                             }
                             Text(
-                                text = "تتبع وتمويه الأشخاص في الفيديو محلياً",
+                                text = "معاينة الفيديو بالتمويه الفوري في الذاكرة",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "يتتبع المحرك حركة الأشخاص إطاراً بإطار لتمويه منطقة ظهورهم فقط مع إبقاء باقي المشهد واضحاً، مع معاينة حية وتصدير MP4.",
+                                text = "يتتبع المحرك ملامح الوجه أثناء التشغيل لتطبيق ضبابية ناعمة بالذاكرة فقط دون تصدير أو حفظ أي ملفات.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
                             )
-                            PrivacyBadgePill("وضع البطارية الحالي: ${settings.powerProfile.titleAr}")
+                            PrivacyBadgePill(
+                                text = "في الذاكرة فقط • بدون تصدير أو حفظ ملفات",
+                                modifier = Modifier.testTag("in_memory_only_badge")
+                            )
                         }
                     }
                 }
 
-                is VideoStudioState.Selected -> {
+                is VideoStudioState.Selected,
+                is VideoStudioState.Processing,
+                is VideoStudioState.Completed -> {
+                    val sourceUriString = when (videoState) {
+                        is VideoStudioState.Selected -> videoState.sourceUriString
+                        is VideoStudioState.Processing -> videoState.sourceUriString
+                        is VideoStudioState.Completed -> videoState.sourceUriString
+                    }
+                    val durationMs = when (videoState) {
+                        is VideoStudioState.Selected -> videoState.durationMs
+                        is VideoStudioState.Completed -> videoState.durationMs
+                        else -> 0L
+                    }
+                    val dimensionsLabel = if (videoState is VideoStudioState.Selected) {
+                        " • الأبعاد: ${videoState.width}×${videoState.height}"
+                    } else {
+                        ""
+                    }
                     var liveTrackingEnabled by remember { mutableStateOf(true) }
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
@@ -820,7 +1229,7 @@ private fun VideoStudioContent(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Text(
-                                        text = "تتبع وتمويه فوري أثناء التشغيل",
+                                        text = "تتبع وتمويه فوري للملامح أثناء التشغيل",
                                         style = MaterialTheme.typography.labelLarge
                                     )
                                 }
@@ -834,7 +1243,7 @@ private fun VideoStudioContent(
                             }
 
                             LiveTrackedVideoPreviewBox(
-                                uri = Uri.parse(videoState.sourceUriString),
+                                uri = Uri.parse(sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 3L).coerceIn(20L, 48L),
@@ -844,174 +1253,26 @@ private fun VideoStudioContent(
                             )
 
                             Text(
-                                text = "المدة: ${(videoState.durationMs / 1000f).roundToInt()} ثانية • الأبعاد: ${videoState.width}×${videoState.height} • المناطق المتتبعة: ${liveVideoRegions.size}",
+                                text = "المدة: ${(durationMs / 1000f).roundToInt()} ثانية$dimensionsLabel • المناطق المتتبعة: ${liveVideoRegions.size}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Button(
-                                onClick = onStartVideoBlur,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("start_video_blur_button")
-                            ) {
-                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null)
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("تصدير فيديو مموّه نهائياً (MP4)")
-                            }
-                        }
-                    }
-                }
 
-                is VideoStudioState.Processing -> {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "جارٍ تمويه الفيديو محلياً...",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "${(videoState.progress * 100).roundToInt()}%",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                            LinearProgressIndicator(
-                                progress = { videoState.progress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(50))
+                            PrivacyBadgePill(
+                                text = "معالجة فورية بالذاكرة فقط • بدون حفظ ملفات",
+                                modifier = Modifier.testTag("in_memory_only_badge")
                             )
-                            Text(
-                                text = "الإطار ${videoState.currentFrame} من ${videoState.totalFrames} • إطارات تم رصد أشخاص فيها: ${videoState.detectedPeopleFrames}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            OutlinedButton(
-                                onClick = onCancelVideoBlur,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("cancel_video_blur_button")
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = null)
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.cancel_processing_btn))
-                            }
-                        }
-                    }
-                }
-
-                is VideoStudioState.Completed -> {
-                    val outputUri = remember(videoState.outputFilePath) {
-                        Uri.fromFile(File(videoState.outputFilePath))
-                    }
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(24.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.primaryContainer
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = "اكتملت الحماية • تم تمويه ${videoState.detectedPeopleFrames} من أصل ${videoState.totalFrames} إطار",
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                }
-                            }
-                            VideoPlayerBox(uri = outputUri)
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Button(
-                                    onClick = onSaveVideo,
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("save_video_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (videoState.savedToGallery) Icons.Rounded.CheckCircle else Icons.Rounded.Download,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(if (videoState.savedToGallery) "تم الحفظ" else stringResource(R.string.save_result_btn))
-                                }
-                                FilledTonalButton(
-                                    onClick = onShareVideo,
-                                    shape = RoundedCornerShape(16.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("share_video_button")
-                                ) {
-                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(stringResource(R.string.share_result_btn))
-                                }
-                            }
                         }
                     }
                 }
 
                 is VideoStudioState.Error -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        InfoBannerCard(
-                            title = "تعذر معالجة الفيديو",
-                            body = videoState.messageAr,
-                            icon = Icons.Rounded.Close,
-                            isWarning = true
-                        )
-                        if (videoState.sourceUriString != null) {
-                            OutlinedButton(
-                                onClick = onStartVideoBlur,
-                                shape = RoundedCornerShape(16.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .minimumInteractiveComponentSize()
-                            ) {
-                                Text("إعادة المحاولة")
-                            }
-                        }
-                    }
+                    InfoBannerCard(
+                        title = "تعذر فتح الفيديو",
+                        body = videoState.messageAr,
+                        icon = Icons.Rounded.Close,
+                        isWarning = true
+                    )
                 }
             }
         }
@@ -1175,7 +1436,7 @@ private fun LiveTrackedVideoPreviewBox(
         if (liveTrackingEnabled && overlayBitmap != null && !overlayBitmap.isRecycled) {
             Image(
                 bitmap = overlayBitmap.asImageBitmap(),
-                contentDescription = "تمويه الأشخاص المتتبعين",
+                contentDescription = "تمويه ملامح الأشخاص المتتبعين",
                 contentScale = ContentScale.FillBounds,
                 modifier = Modifier.fillMaxSize()
             )
@@ -1201,38 +1462,4 @@ private fun LiveTrackedVideoPreviewBox(
             )
         }
     }
-}
-
-@Composable
-private fun VideoPlayerBox(uri: Uri) {
-    val context = LocalContext.current
-    val exoPlayer = remember(uri) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(uri))
-            prepare()
-        }
-    }
-
-    DisposableEffect(exoPlayer) {
-        onDispose {
-            exoPlayer.release()
-        }
-    }
-
-    AndroidView(
-        factory = { ctx ->
-            PlayerView(ctx).apply {
-                player = exoPlayer
-                useController = true
-            }
-        },
-        update = { playerView ->
-            playerView.player = exoPlayer
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .aspectRatio(16f / 10f)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color.Black)
-    )
 }

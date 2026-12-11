@@ -224,9 +224,11 @@ class PersonDetectorEngine(
         target: BlurTarget,
         powerProfile: PowerProfile,
         streamMode: Boolean,
-        personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN
+        personFilter: PersonFilter = PersonFilter.WOMEN_AND_MEN,
+        facialFeaturesOnly: Boolean = false
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
+        facialFeaturesOnly && target != BlurTarget.EYES_ONLY -> streamFaceDetector
         target == BlurTarget.FULL_FACE && powerProfile == PowerProfile.HIGH_PRECISION -> streamFaceDetector
         target == BlurTarget.EYES_ONLY || personFilter != PersonFilter.WOMEN_AND_MEN -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
@@ -244,7 +246,8 @@ class PersonDetectorEngine(
         confidenceThreshold: Float = AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
         immediateClearOnAbsence: Boolean = true,
         blurLimbHandsArms: Boolean = false,
-        blurLimbLegsFeet: Boolean = false
+        blurLimbLegsFeet: Boolean = false,
+        facialFeaturesOnly: Boolean = false
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
         ensureMlKitAccelerationStoreReady(appContext)
@@ -281,7 +284,8 @@ class PersonDetectorEngine(
             target = target,
             powerProfile = powerProfile,
             streamMode = streamMode,
-            personFilter = personFilter
+            personFilter = personFilter,
+            facialFeaturesOnly = facialFeaturesOnly
         )
         val segmenter = if (streamMode) streamSegmenter else singleImageSegmenter
 
@@ -539,7 +543,7 @@ class PersonDetectorEngine(
                     (cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 22f || usedBodyAttireFallback ||
                         (nextGenderState?.emaFemaleConf ?: 0.5f) in minFemConf..0.78f)
 
-                val resolvedRegion = if (isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
+                val resolvedRegion = if (!facialFeaturesOnly && isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
                     // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear in streams
                     val b = resolvedRegionBase.bounds
                     val padW = b.width() * 0.14f
@@ -883,6 +887,91 @@ class PersonDetectorEngine(
             face.headEulerAngleZ
         }
 
+        val featureContourIds = intArrayOf(
+            FaceContour.LEFT_EYEBROW_TOP,
+            FaceContour.RIGHT_EYEBROW_TOP,
+            FaceContour.LEFT_EYEBROW_BOTTOM,
+            FaceContour.RIGHT_EYEBROW_BOTTOM,
+            FaceContour.LEFT_EYE,
+            FaceContour.RIGHT_EYE,
+            FaceContour.NOSE_BRIDGE,
+            FaceContour.NOSE_BOTTOM,
+            FaceContour.UPPER_LIP_TOP,
+            FaceContour.LOWER_LIP_BOTTOM,
+            FaceContour.LEFT_CHEEK,
+            FaceContour.RIGHT_CHEEK
+        )
+        val featurePoints = ArrayList<PointF>(64)
+        for (contourId in featureContourIds) {
+            face.getContour(contourId)?.points?.forEach { pt ->
+                featurePoints.add(
+                    PointF(
+                        (pt.x * invScaleX).coerceIn(0f, frameW),
+                        (pt.y * invScaleY).coerceIn(0f, frameH)
+                    )
+                )
+            }
+        }
+        val landmarkIds = intArrayOf(
+            FaceLandmark.LEFT_EYE,
+            FaceLandmark.RIGHT_EYE,
+            FaceLandmark.NOSE_BASE,
+            FaceLandmark.MOUTH_BOTTOM,
+            FaceLandmark.MOUTH_LEFT,
+            FaceLandmark.MOUTH_RIGHT,
+            FaceLandmark.LEFT_CHEEK,
+            FaceLandmark.RIGHT_CHEEK
+        )
+        for (landmarkId in landmarkIds) {
+            face.getLandmark(landmarkId)?.position?.let { pt ->
+                featurePoints.add(
+                    PointF(
+                        (pt.x * invScaleX).coerceIn(0f, frameW),
+                        (pt.y * invScaleY).coerceIn(0f, frameH)
+                    )
+                )
+            }
+        }
+
+        val contourLimitRect = if (contourPts.size >= 6) {
+            RectF(
+                contourPts.minOf { it.x },
+                contourPts.minOf { it.y },
+                contourPts.maxOf { it.x },
+                contourPts.maxOf { it.y }
+            )
+        } else {
+            RectF(
+                bounds.left + bounds.width() * 0.06f,
+                bounds.top + bounds.height() * 0.08f,
+                bounds.right - bounds.width() * 0.06f,
+                bounds.bottom - bounds.height() * 0.03f
+            )
+        }
+
+        val facialFeaturesBounds = if (featurePoints.size >= 4) {
+            val fMinX = featurePoints.minOf { it.x }
+            val fMaxX = featurePoints.maxOf { it.x }
+            val fMinY = featurePoints.minOf { it.y }
+            val fMaxY = featurePoints.maxOf { it.y }
+            val fw = (fMaxX - fMinX).coerceAtLeast(bounds.width() * 0.45f)
+            val fh = (fMaxY - fMinY).coerceAtLeast(bounds.height() * 0.45f)
+            val padX = fw * 0.14f
+            val padTop = fh * 0.10f
+            val padBottom = fh * 0.16f
+            val rawLeft = (fMinX - padX).coerceAtLeast(contourLimitRect.left + contourLimitRect.width() * 0.02f)
+            val rawTop = (fMinY - padTop).coerceAtLeast(contourLimitRect.top + contourLimitRect.height() * 0.04f)
+            val rawRight = (fMaxX + padX).coerceAtMost(contourLimitRect.right - contourLimitRect.width() * 0.02f)
+            val rawBottom = (fMaxY + padBottom).coerceAtMost(contourLimitRect.bottom - contourLimitRect.height() * 0.01f)
+            if (rawRight > rawLeft + 6f && rawBottom > rawTop + 6f) {
+                RectF(rawLeft, rawTop, rawRight, rawBottom)
+            } else {
+                contourLimitRect
+            }
+        } else {
+            null
+        }
+
         return DetectedFaceRegion(
             trackingId = face.trackingId,
             bounds = bounds,
@@ -892,7 +981,8 @@ class PersonDetectorEngine(
             eyeWidth = eyeWidth,
             eyeHeight = eyeHeight,
             headEulerAngleZ = tiltFromEyes.coerceIn(-45f, 45f),
-            headEulerAngleY = face.headEulerAngleY
+            headEulerAngleY = face.headEulerAngleY,
+            facialFeaturesBounds = facialFeaturesBounds
         )
     }
 

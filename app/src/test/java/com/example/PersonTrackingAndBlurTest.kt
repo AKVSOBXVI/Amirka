@@ -1782,7 +1782,120 @@ class PersonTrackingAndBlurTest {
         assertTrue(defaults.blurImageHands)
         assertTrue(defaults.blurImageLegs)
     }
+
+    @Test
+    fun mediaModeFacialFeaturesReferenceGaussianBlurRespondsToIntensityAndGrayscale() {
+        val width = 240
+        val height = 240
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(30, 80, 140)
+        val hijabColor = Color.rgb(18, 92, 68)
+        val neckColor = Color.rgb(212, 168, 140)
+        val faceSkinColor = Color.rgb(228, 175, 130)
+
+        canvas.drawColor(bgColor)
+        canvas.drawRect(60f, 24f, 180f, 148f, Paint().apply { color = hijabColor })
+        canvas.drawRect(102f, 149f, 138f, 198f, Paint().apply { color = neckColor })
+        canvas.drawOval(RectF(86f, 56f, 154f, 144f), Paint().apply { color = faceSkinColor })
+        // Crisp dark eyes and lips inside facialFeaturesBounds
+        canvas.drawCircle(108f, 84f, 6f, Paint().apply { color = Color.rgb(15, 15, 20) })
+        canvas.drawCircle(132f, 84f, 6f, Paint().apply { color = Color.rgb(15, 15, 20) })
+        canvas.drawRect(110f, 114f, 130f, 121f, Paint().apply { color = Color.rgb(170, 45, 55) })
+
+        val contour = (0 until 24).map { idx ->
+            val angle = (2.0 * Math.PI * idx) / 24.0
+            PointF(
+                (120.0 + 34.0 * kotlin.math.cos(angle)).toFloat(),
+                (100.0 + 44.0 * kotlin.math.sin(angle)).toFloat()
+            )
+        }
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 21,
+            bounds = RectF(86f, 56f, 154f, 144f),
+            faceContour = contour,
+            facialFeaturesBounds = RectF(96f, 72f, 144f, 126f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.95f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 5L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val lowBlur = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.35f,
+            grayscale = false,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )
+        val highBlur = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.95f,
+            grayscale = false,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )
+        val grayBlur = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            grayscale = true,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true
+        )
+
+        // Eyes and lips must be obscured
+        assertNotEquals(Color.rgb(15, 15, 20), highBlur.getPixel(108, 84))
+        assertNotEquals(Color.rgb(170, 45, 55), highBlur.getPixel(120, 117))
+
+        // Higher intensity slider reduces sharp eye-vs-cheek luma contrast further than low intensity
+        val lowContrastDiff = kotlin.math.abs(Color.red(lowBlur.getPixel(108, 84)) - Color.red(lowBlur.getPixel(108, 98)))
+        val highContrastDiff = kotlin.math.abs(Color.red(highBlur.getPixel(108, 84)) - Color.red(highBlur.getPixel(108, 98)))
+        assertTrue(
+            "Expected higher blur intensity to smooth contrast (low=$lowContrastDiff, high=$highContrastDiff)",
+            highContrastDiff <= lowContrastDiff
+        )
+
+        // Grayscale toggle produces neutral monochrome pixels inside facial features
+        val grayCenter = grayBlur.getPixel(120, 100)
+        assertTrue(kotlin.math.abs(Color.red(grayCenter) - Color.green(grayCenter)) <= 3)
+        assertTrue(kotlin.math.abs(Color.green(grayCenter) - Color.blue(grayCenter)) <= 3)
+
+        // Hair/hijab, neck below chin, and background outside facial features stay completely untouched
+        assertEquals(hijabColor, highBlur.getPixel(120, 46))
+        assertEquals(hijabColor, highBlur.getPixel(74, 100))
+        assertEquals(hijabColor, highBlur.getPixel(166, 100))
+        assertEquals(neckColor, highBlur.getPixel(120, 156))
+        assertEquals(bgColor, highBlur.getPixel(20, 20))
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun cameraPermissionIsDeclaredInManifestForLivePreview() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val packageInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            android.content.pm.PackageManager.GET_PERMISSIONS
+        )
+        val declared = packageInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue(declared.contains(android.Manifest.permission.CAMERA))
+    }
 }
+
 
 
 

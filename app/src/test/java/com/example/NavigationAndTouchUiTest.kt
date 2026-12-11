@@ -350,4 +350,36 @@ class NavigationAndTouchUiTest {
         composeRule.onNodeWithTag("pick_video_button").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithTag("image_limb_blur_section").fetchSemanticsNodes().isEmpty())
     }
+
+    @Test
+    fun mediaMode_showsInMemoryOnlyBadgeAndLiveCamera_withoutSaveOrShareDiskButtons() {
+        launchAuthenticatedApp()
+
+        composeRule.onNodeWithTag("hero_start_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("media_studio_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("pick_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("take_photo_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("in_memory_only_badge")
+            .performScrollTo()
+            .assertIsDisplayed()
+
+        // Zero photo/video save, share, or export buttons must exist in Photo Mode
+        assertTrue(composeRule.onAllNodesWithTag("save_photo_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("share_photo_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("save_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("share_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("start_video_blur_button").fetchSemanticsNodes().isEmpty())
+
+        // Switch to Video Mode -> in-memory badge present, zero save/share/export buttons
+        composeRule.onNodeWithTag("video_mode_tab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pick_video_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("in_memory_only_badge")
+            .performScrollTo()
+            .assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithTag("save_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("share_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("start_video_blur_button").fetchSemanticsNodes().isEmpty())
+    }
 }

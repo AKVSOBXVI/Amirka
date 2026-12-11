@@ -168,6 +168,8 @@ fun GhaddAlBasarApp(
     val videoState by viewModel.videoStudioState.collectAsStateWithLifecycle()
     val liveVideoRegions by viewModel.liveVideoRegions.collectAsStateWithLifecycle()
     val liveVideoOverlayBitmap by viewModel.liveVideoOverlayBitmap.collectAsStateWithLifecycle()
+    val liveCameraOverlayBitmap by viewModel.liveCameraOverlayBitmap.collectAsStateWithLifecycle()
+    val liveCameraRegionsCount by viewModel.liveCameraRegionsCount.collectAsStateWithLifecycle()
     val shieldStatus by viewModel.shieldStatus.collectAsStateWithLifecycle()
     val browserOverlayBitmap by viewModel.browserOverlayBitmap.collectAsStateWithLifecycle()
     val browserIsScanning by viewModel.browserIsScanning.collectAsStateWithLifecycle()
@@ -518,12 +520,18 @@ fun GhaddAlBasarApp(
                                     videoState = videoState,
                                     liveVideoRegions = liveVideoRegions,
                                     liveVideoOverlayBitmap = liveVideoOverlayBitmap,
+                                    liveCameraOverlayBitmap = liveCameraOverlayBitmap,
+                                    liveCameraRegionsCount = liveCameraRegionsCount,
                                     shieldStatus = shieldStatus,
                                     browserOverlayBitmap = browserOverlayBitmap,
                                     browserIsScanning = browserIsScanning,
                                     browserStatsText = browserStatsText,
                                     isExpandedScreen = isExpandedContent,
                                     onImageSelected = viewModel::loadAndBlurImage,
+                                    onClearImagePreview = viewModel::clearImagePreview,
+                                    onScanLiveCameraFrame = viewModel::scanLiveCameraFrame,
+                                    onResetLiveCameraTracking = viewModel::resetLiveCameraTracking,
+                                    canScanLiveCameraFrame = viewModel::canScanLiveCameraFrame,
                                     onSaveImage = viewModel::saveProcessedImage,
                                     onCreateShareImageUri = viewModel::createShareImageUri,
                                     onVideoSelected = viewModel::selectVideo,
