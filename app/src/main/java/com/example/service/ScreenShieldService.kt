@@ -22,6 +22,7 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.PointF
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
@@ -559,7 +560,9 @@ class ScreenShieldService : Service() {
                             BlurRenderer.createStyledBackgroundLayer(
                                 source = frameBitmap,
                                 style = activeSettings.blurStyle,
-                                intensity = activeSettings.blurIntensity
+                                intensity = activeSettings.blurIntensity,
+                                grayscale = activeSettings.grayscaleBlur,
+                                referenceGaussianStyle = true
                             )
                         } else {
                             null
@@ -586,7 +589,8 @@ class ScreenShieldService : Service() {
                                         styledBitmap = refreshedStyled,
                                         keepExistingBitmapIfNull = !isSolidStyle && refreshedStyled == null,
                                         normalizedVelocities = heldVel,
-                                        watchdogTtlMs = uiWatchdogTtlMs
+                                        watchdogTtlMs = uiWatchdogTtlMs,
+                                        keepExistingContours = !isBand
                                     )
                                 }
                             }
@@ -778,7 +782,9 @@ class ScreenShieldService : Service() {
                         BlurRenderer.createStyledBackgroundLayer(
                             source = frameBitmap,
                             style = activeSettings.blurStyle,
-                            intensity = activeSettings.blurIntensity
+                            intensity = activeSettings.blurIntensity,
+                            grayscale = activeSettings.grayscaleBlur,
+                            referenceGaussianStyle = true
                         )
                     } else {
                         null
@@ -789,6 +795,24 @@ class ScreenShieldService : Service() {
                         extracted.eyeAnglesDeg
                     } else {
                         List(predictedNorm.size) { 0f }
+                    }
+                    val normalizedContours: List<List<PointF>> = if (!isBand &&
+                        activeSettings.blurTarget == BlurTarget.FULL_FACE &&
+                        result.faceRegions.size == predictedNorm.size
+                    ) {
+                        val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
+                        val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
+                        result.faceRegions.map { region ->
+                            if (region.faceContour.size >= 6) {
+                                region.faceContour.map { pt ->
+                                    PointF((pt.x / fw).coerceIn(0f, 1f), (pt.y / fh).coerceIn(0f, 1f))
+                                }
+                            } else {
+                                emptyList()
+                            }
+                        }
+                    } else {
+                        emptyList()
                     }
 
                     lastRenderedStyle = activeSettings.blurStyle
@@ -810,7 +834,8 @@ class ScreenShieldService : Service() {
                                 grayscaleBlur = lastRenderedGrayscale,
                                 styledBitmap = styledLayer,
                                 normalizedVelocities = velocities,
-                                watchdogTtlMs = uiWatchdogTtlMs
+                                watchdogTtlMs = uiWatchdogTtlMs,
+                                normalizedContours = normalizedContours
                             )
                         }
                     }
@@ -1021,6 +1046,14 @@ object ShieldOverlayRenderer {
         val layerRect = RectF()
         val roundRect = RectF()
         val roundRectPath = Path()
+        val contourOuterPath = Path()
+        val contourStepPath = Path()
+        val contourMaskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        val srcInXfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_IN)
+        val contourScreenPts = ArrayList<PointF>(40)
+        val contourBounds = RectF()
         val edgeColorsInward = intArrayOf(
             Color.TRANSPARENT,
             Color.argb(120, 255, 255, 255),
@@ -1045,6 +1078,9 @@ object ShieldOverlayRenderer {
         val cornerStops = FloatArray(5)
     }
 
+    private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.95f, 0.90f, 0.85f, 0.80f, 0.75f)
+    private val CONTOUR_FEATHER_ALPHAS = intArrayOf(34, 68, 104, 148, 204, 255)
+
     fun drawBlurredRegion(
         canvas: Canvas,
         rect: RectF,
@@ -1060,11 +1096,29 @@ object ShieldOverlayRenderer {
         gradMatrix: Matrix,
         isHorizontalBand: Boolean = false,
         angleDeg: Float = 0f,
-        scratch: OverlayRenderScratch? = null
+        scratch: OverlayRenderScratch? = null,
+        contourPoints: List<PointF> = emptyList()
     ) {
-        if (rect.width() <= 1f || rect.height() <= 1f) return
-
         val s = scratch ?: OverlayRenderScratch()
+
+        if (!isHorizontalBand && contourPoints.size >= 6) {
+            drawFeatheredContourRegion(
+                canvas = canvas,
+                contourPoints = contourPoints,
+                viewW = viewW,
+                viewH = viewH,
+                blurredBmp = blurredBmp,
+                baseColor = baseColor,
+                centerAlpha = centerAlpha,
+                bitmapPaint = bitmapPaint,
+                fallbackPaint = fallbackPaint,
+                srcRect = srcRect,
+                s = s
+            )
+            return
+        }
+
+        if (rect.width() <= 1f || rect.height() <= 1f) return
 
         val cx = rect.centerX()
         val cy = rect.centerY()
@@ -1204,6 +1258,102 @@ object ShieldOverlayRenderer {
             canvas.restoreToCount(saveCount)
         }
     }
+
+    private fun drawFeatheredContourRegion(
+        canvas: Canvas,
+        contourPoints: List<PointF>,
+        viewW: Float,
+        viewH: Float,
+        blurredBmp: Bitmap?,
+        baseColor: Int,
+        centerAlpha: Int,
+        bitmapPaint: Paint,
+        fallbackPaint: Paint,
+        srcRect: Rect,
+        s: OverlayRenderScratch
+    ) {
+        var minX = Float.MAX_VALUE
+        var maxX = -Float.MAX_VALUE
+        var minY = Float.MAX_VALUE
+        var maxY = -Float.MAX_VALUE
+        for (pt in contourPoints) {
+            if (pt.x < minX) minX = pt.x
+            if (pt.x > maxX) maxX = pt.x
+            if (pt.y < minY) minY = pt.y
+            if (pt.y > maxY) maxY = pt.y
+        }
+        val maxW = if (viewW > 0f) viewW else maxX + 2f
+        val maxH = if (viewH > 0f) viewH else maxY + 2f
+        val layerRect = s.layerRect
+        layerRect.set(
+            (minX - 1f).coerceAtLeast(0f),
+            (minY - 1f).coerceAtLeast(0f),
+            (maxX + 1f).coerceAtMost(maxW),
+            (maxY + 1f).coerceAtMost(maxH)
+        )
+        if (layerRect.width() <= 1f || layerRect.height() <= 1f) return
+
+        val cx = (minX + maxX) * 0.5f
+        val cy = (minY + maxY) * 0.5f
+        val outerScale = 0.97f
+        BlurRenderer.buildSmoothClosedContourPath(
+            points = contourPoints,
+            centerX = cx,
+            centerY = cy,
+            scaleX = outerScale,
+            scaleY = outerScale,
+            outPath = s.contourOuterPath
+        )
+
+        val saveCount = canvas.saveLayer(layerRect, null)
+        try {
+            canvas.save()
+            canvas.clipPath(s.contourOuterPath)
+
+            s.contourMaskPaint.xfermode = null
+            for (i in CONTOUR_FEATHER_SCALES.indices) {
+                val stepScale = outerScale * CONTOUR_FEATHER_SCALES[i]
+                BlurRenderer.buildSmoothClosedContourPath(
+                    points = contourPoints,
+                    centerX = cx,
+                    centerY = cy,
+                    scaleX = stepScale,
+                    scaleY = stepScale,
+                    outPath = s.contourStepPath
+                )
+                s.contourMaskPaint.color = Color.argb(CONTOUR_FEATHER_ALPHAS[i], 255, 255, 255)
+                canvas.drawPath(s.contourStepPath, s.contourMaskPaint)
+            }
+
+            if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
+                srcRect.set(
+                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
+                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
+                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
+                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
+                )
+                val prevXfer = bitmapPaint.xfermode
+                bitmapPaint.xfermode = s.srcInXfermode
+                canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
+                bitmapPaint.xfermode = prevXfer
+            } else {
+                val prevXfer = fallbackPaint.xfermode
+                fallbackPaint.xfermode = s.srcInXfermode
+                fallbackPaint.color = Color.argb(
+                    centerAlpha.coerceIn(0, 255),
+                    Color.red(baseColor),
+                    Color.green(baseColor),
+                    Color.blue(baseColor)
+                )
+                canvas.drawRect(layerRect, fallbackPaint)
+                fallbackPaint.xfermode = prevXfer
+            }
+
+            canvas.restore()
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
+    }
 }
 
 private class ShieldOverlayView(context: Context) : View(context) {
@@ -1215,6 +1365,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var activeRectCount = 0
 
     private var targetAngles: List<Float> = emptyList()
+    private var targetNormalizedContours: List<List<PointF>> = emptyList()
     private var isBandMode: Boolean = false
     private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
     private var currentIntensity: Float = 0.78f
@@ -1266,7 +1417,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
         styledBitmap: Bitmap?,
         keepExistingBitmapIfNull: Boolean = false,
         normalizedVelocities: List<Pair<Float, Float>> = emptyList(),
-        watchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS
+        watchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS,
+        normalizedContours: List<List<PointF>> = emptyList(),
+        keepExistingContours: Boolean = false
     ) {
         if (!keepExistingBitmapIfNull || styledBitmap != null) {
             val oldBitmap = this.styledBitmap
@@ -1297,6 +1450,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
         activeRectCount = newCount
         activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 400L)
         targetAngles = anglesDeg
+        if (!keepExistingContours) {
+            targetNormalizedContours = normalizedContours
+        }
         isBandMode = isHorizontalBand
         currentStyle = blurStyle
         currentIntensity = blurIntensity
@@ -1305,6 +1461,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         if (activeRectCount == 0) {
             lastConfirmedUiMs = 0L
+            targetNormalizedContours = emptyList()
             removeCallbacks(animTick)
             removeCallbacks(staleWatchdogRunnable)
             val old = this.styledBitmap
@@ -1334,6 +1491,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     fun clearOverlay() {
         activeRectCount = 0
         lastConfirmedUiMs = 0L
+        targetNormalizedContours = emptyList()
         val old = styledBitmap
         styledBitmap = null
         if (old != null && !old.isRecycled) old.recycle()
@@ -1439,6 +1597,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         for (i in 0 until activeRectCount) {
             val n = displayRectPool[i]
+            val baseN = baseTargetRectPool[i]
             screenRectScratch.set(
                 (n.left * vw).coerceIn(0f, vw),
                 (n.top * vh).coerceIn(0f, vh),
@@ -1446,6 +1605,24 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 (n.bottom * vh).coerceIn(0f, vh)
             )
             val angle = if (i < targetAngles.size) targetAngles[i] else 0f
+            val normContour = if (!isBandMode && i < targetNormalizedContours.size) targetNormalizedContours[i] else emptyList()
+            val screenContour = if (normContour.size >= 6) {
+                val shiftX = n.centerX() - baseN.centerX()
+                val shiftY = n.centerY() - baseN.centerY()
+                val pts = renderScratch.contourScreenPts
+                pts.clear()
+                for (pt in normContour) {
+                    pts.add(
+                        PointF(
+                            ((pt.x + shiftX) * vw).coerceIn(0f, vw),
+                            ((pt.y + shiftY) * vh).coerceIn(0f, vh)
+                        )
+                    )
+                }
+                pts
+            } else {
+                emptyList()
+            }
             ShieldOverlayRenderer.drawBlurredRegion(
                 canvas = canvas,
                 rect = screenRectScratch,
@@ -1461,7 +1638,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 gradMatrix = gradMatrix,
                 isHorizontalBand = isBandMode,
                 angleDeg = angle,
-                scratch = renderScratch
+                scratch = renderScratch,
+                contourPoints = screenContour
             )
         }
     }

@@ -33,6 +33,9 @@ object BlurRenderer {
 
     private class FeatheredDrawScratch {
         val clipPath = Path()
+        val outerPath = Path()
+        val innerPath = Path()
+        val deepPath = Path()
         val roundRect = RectF()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     }
@@ -47,7 +50,7 @@ object BlurRenderer {
         style: BlurStyle,
         intensity: Float,
         grayscale: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -89,7 +92,7 @@ object BlurRenderer {
         trackedNormalizedRegions: List<RectF> = emptyList(),
         grayscale: Boolean = false,
         tightFacialFeaturesOnly: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -134,7 +137,7 @@ object BlurRenderer {
         precomputedStyledLayer: Bitmap? = null,
         grayscale: Boolean = false,
         tightFacialFeaturesOnly: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap? {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -178,7 +181,7 @@ object BlurRenderer {
         trackedNormalizedRegions: List<RectF> = emptyList(),
         grayscale: Boolean = false,
         tightFacialFeaturesOnly: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -257,7 +260,7 @@ object BlurRenderer {
         precomputedStyledLayer: Bitmap? = null,
         grayscale: Boolean = false,
         tightFacialFeaturesOnly: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
@@ -414,15 +417,16 @@ object BlurRenderer {
                 if (target == BlurTarget.EYES_ONLY) {
                     drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = 0f, scratch = scratch)
                 } else {
-                    drawFeatheredRoundedRect(
+                    val anatomical = buildAnatomicalFaceContourPoints(pixelRect)
+                    drawFeatheredFaceContourPath(
                         canvas = maskCanvas,
+                        contour = anatomical,
                         cx = pixelRect.centerX(),
-                        cy = pixelRect.centerY() + if (tightFacialFeaturesOnly) pixelRect.height() * 0.03f else 0f,
-                        halfW = pixelRect.width() * (if (tightFacialFeaturesOnly) 0.40f else 0.47f),
-                        halfH = pixelRect.height() * (if (tightFacialFeaturesOnly) 0.41f else 0.48f),
-                        scratch = scratch,
-                        featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.20f,
-                        cornerRatio = if (tightFacialFeaturesOnly) 0.56f else 0.44f
+                        cy = pixelRect.centerY(),
+                        contourW = pixelRect.width(),
+                        contourH = pixelRect.height(),
+                        outerScale = if (tightFacialFeaturesOnly) 0.88f else 0.94f,
+                        scratch = scratch
                     )
                 }
             }
@@ -486,22 +490,6 @@ object BlurRenderer {
         scratch: FeatheredDrawScratch,
         tightFacialFeaturesOnly: Boolean = false
     ) {
-        val featureBounds = if (tightFacialFeaturesOnly) region.facialFeaturesBounds else null
-        if (featureBounds != null && featureBounds.width() >= 6f && featureBounds.height() >= 6f) {
-            drawFeatheredRoundedRect(
-                canvas = canvas,
-                cx = featureBounds.centerX(),
-                cy = featureBounds.centerY(),
-                halfW = (featureBounds.width() * 0.49f).coerceAtLeast(8f),
-                halfH = (featureBounds.height() * 0.49f).coerceAtLeast(10f),
-                angleDeg = region.headEulerAngleZ,
-                scratch = scratch,
-                featherRatio = 0.16f,
-                cornerRatio = 0.58f
-            )
-            return
-        }
-
         val contour = region.faceContour
         if (contour.size >= 6) {
             var minX = Float.MAX_VALUE
@@ -514,43 +502,187 @@ object BlurRenderer {
                 if (pt.y < minY) minY = pt.y
                 if (pt.y > maxY) maxY = pt.y
             }
-            val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.80f)
-            val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.84f)
+            val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.72f)
+            val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.76f)
             val cx = (minX + maxX) * 0.5f
-            val cy = if (tightFacialFeaturesOnly) {
-                (minY + maxY) * 0.5f + ch * 0.03f
-            } else {
-                (minY + maxY) * 0.5f + ch * 0.015f
-            }
-            val widthScale = if (tightFacialFeaturesOnly) 0.435f else 0.485f
-            val heightScale = if (tightFacialFeaturesOnly) 0.435f else 0.485f
-            drawFeatheredRoundedRect(
+            val cy = (minY + maxY) * 0.5f
+            val outerScale = if (tightFacialFeaturesOnly) 0.955f else 0.975f
+            drawFeatheredFaceContourPath(
                 canvas = canvas,
+                contour = contour,
                 cx = cx,
                 cy = cy,
-                halfW = (cw * widthScale).coerceAtLeast(8f),
-                halfH = (ch * heightScale).coerceAtLeast(10f),
-                angleDeg = region.headEulerAngleZ,
-                scratch = scratch,
-                featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.13f,
-                cornerRatio = if (tightFacialFeaturesOnly) 0.58f else 0.52f
+                contourW = cw,
+                contourH = ch,
+                outerScale = outerScale,
+                scratch = scratch
             )
+            return
+        }
+
+        val fallbackRect = if (tightFacialFeaturesOnly &&
+            region.facialFeaturesBounds != null &&
+            region.facialFeaturesBounds.width() >= 6f &&
+            region.facialFeaturesBounds.height() >= 6f
+        ) {
+            region.facialFeaturesBounds
         } else {
-            val bounds = region.bounds
-            val widthScale = if (tightFacialFeaturesOnly) 0.39f else 0.44f
-            val heightScale = if (tightFacialFeaturesOnly) 0.40f else 0.46f
-            val yOffset = if (tightFacialFeaturesOnly) 0.04f else 0.025f
-            drawFeatheredRoundedRect(
-                canvas = canvas,
-                cx = bounds.centerX(),
-                cy = bounds.centerY() + bounds.height() * yOffset,
-                halfW = (bounds.width() * widthScale).coerceAtLeast(8f),
-                halfH = (bounds.height() * heightScale).coerceAtLeast(10f),
-                angleDeg = region.headEulerAngleZ,
-                scratch = scratch,
-                featherRatio = if (tightFacialFeaturesOnly) 0.16f else 0.13f,
-                cornerRatio = if (tightFacialFeaturesOnly) 0.58f else 0.52f
-            )
+            region.bounds
+        }
+        val anatomical = buildAnatomicalFaceContourPoints(
+            bounds = fallbackRect,
+            headEulerAngleZ = region.headEulerAngleZ
+        )
+        drawFeatheredFaceContourPath(
+            canvas = canvas,
+            contour = anatomical,
+            cx = fallbackRect.centerX(),
+            cy = fallbackRect.centerY(),
+            contourW = fallbackRect.width(),
+            contourH = fallbackRect.height(),
+            outerScale = if (tightFacialFeaturesOnly) 0.93f else 0.96f,
+            scratch = scratch
+        )
+    }
+
+    private fun drawFeatheredFaceContourPath(
+        canvas: Canvas,
+        contour: List<PointF>,
+        cx: Float,
+        cy: Float,
+        contourW: Float,
+        contourH: Float,
+        outerScale: Float,
+        scratch: FeatheredDrawScratch
+    ) {
+        if (contour.size < 6) return
+        val effW = (contourW * outerScale).coerceAtLeast(6f)
+        val effH = (contourH * outerScale).coerceAtLeast(6f)
+        val minorRadius = (min(effW, effH) * 0.5f).coerceAtLeast(3f)
+        val featherPx = (minorRadius * 0.24f).coerceIn(2.5f, 26f)
+        val innerScaleFactor = ((minorRadius - featherPx) / minorRadius).coerceIn(0.62f, 0.85f)
+        val deepScaleFactor = ((minorRadius - featherPx * 1.70f) / minorRadius).coerceIn(0.45f, innerScaleFactor * 0.90f)
+
+        buildSmoothClosedContourPath(
+            points = contour,
+            centerX = cx,
+            centerY = cy,
+            scaleX = outerScale,
+            scaleY = outerScale,
+            outPath = scratch.outerPath
+        )
+        buildSmoothClosedContourPath(
+            points = contour,
+            centerX = cx,
+            centerY = cy,
+            scaleX = outerScale * innerScaleFactor,
+            scaleY = outerScale * innerScaleFactor,
+            outPath = scratch.innerPath
+        )
+        buildSmoothClosedContourPath(
+            points = contour,
+            centerX = cx,
+            centerY = cy,
+            scaleX = outerScale * deepScaleFactor,
+            scaleY = outerScale * deepScaleFactor,
+            outPath = scratch.deepPath
+        )
+
+        val paint = scratch.paint
+        paint.shader = null
+        paint.color = Color.WHITE
+
+        canvas.save()
+        canvas.clipPath(scratch.outerPath)
+        if (featherPx >= 2.5f) {
+            paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+            canvas.drawPath(scratch.innerPath, paint)
+            paint.maskFilter = null
+            canvas.drawPath(scratch.deepPath, paint)
+        } else {
+            paint.maskFilter = null
+            canvas.drawPath(scratch.outerPath, paint)
+        }
+        canvas.restore()
+    }
+
+    /**
+     * Builds a C1-continuous closed quadratic Bezier spline tracing the exact contour points
+     * scaled smoothly around (centerX, centerY).
+     */
+    fun buildSmoothClosedContourPath(
+        points: List<PointF>,
+        centerX: Float,
+        centerY: Float,
+        scaleX: Float,
+        scaleY: Float = scaleX,
+        outPath: Path
+    ) {
+        outPath.reset()
+        val n = points.size
+        if (n < 3) return
+        val last = points[n - 1]
+        val first = points[0]
+        val lastX = centerX + (last.x - centerX) * scaleX
+        val lastY = centerY + (last.y - centerY) * scaleY
+        val firstX = centerX + (first.x - centerX) * scaleX
+        val firstY = centerY + (first.y - centerY) * scaleY
+        outPath.moveTo((lastX + firstX) * 0.5f, (lastY + firstY) * 0.5f)
+
+        for (i in 0 until n) {
+            val curr = points[i]
+            val next = points[(i + 1) % n]
+            val cxPt = centerX + (curr.x - centerX) * scaleX
+            val cyPt = centerY + (curr.y - centerY) * scaleY
+            val nxPt = centerX + (next.x - centerX) * scaleX
+            val nyPt = centerY + (next.y - centerY) * scaleY
+            outPath.quadTo(cxPt, cyPt, (cxPt + nxPt) * 0.5f, (cyPt + nyPt) * 0.5f)
+        }
+        outPath.close()
+    }
+
+    /**
+     * Constructs an anatomical face contour (arched forehead -> cheekbones -> tapered jawline -> curved chin)
+     * when ML Kit contour points are unavailable on distant or fast-tracked frames.
+     */
+    fun buildAnatomicalFaceContourPoints(
+        bounds: RectF,
+        headEulerAngleZ: Float = 0f
+    ): List<PointF> {
+        val cx = bounds.centerX()
+        val cy = bounds.centerY()
+        val hw = (bounds.width() * 0.48f).coerceAtLeast(4f)
+        val hh = (bounds.height() * 0.48f).coerceAtLeast(5f)
+        // Ordered clockwise from forehead top center -> right cheek -> chin -> left cheek
+        val normOffsets = arrayOf(
+            0.00f to -1.00f,  // forehead top center
+            0.46f to -0.92f,  // right forehead arch
+            0.80f to -0.68f,  // right temple
+            0.96f to -0.30f,  // right upper cheekbone
+            0.98f to 0.08f,   // right mid cheek
+            0.86f to 0.44f,   // right jaw angle
+            0.60f to 0.76f,   // right lower jawline
+            0.28f to 0.96f,   // right chin taper
+            0.00f to 1.00f,   // chin tip
+            -0.28f to 0.96f,  // left chin taper
+            -0.60f to 0.76f,  // left lower jawline
+            -0.86f to 0.44f,  // left jaw angle
+            -0.98f to 0.08f,  // left mid cheek
+            -0.96f to -0.30f, // left upper cheekbone
+            -0.80f to -0.68f, // left temple
+            -0.46f to -0.92f  // left forehead arch
+        )
+        val rad = Math.toRadians(headEulerAngleZ.toDouble())
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        return normOffsets.map { (ox, oy) ->
+            val lx = ox * hw
+            val ly = oy * hh
+            if (headEulerAngleZ == 0f) {
+                PointF(cx + lx, cy + ly)
+            } else {
+                PointF(cx + lx * cosA - ly * sinA, cy + lx * sinA + ly * cosA)
+            }
         }
     }
 
@@ -681,7 +813,7 @@ object BlurRenderer {
         source: Bitmap,
         intensity: Float,
         grayscale: Boolean = false,
-        referenceGaussianStyle: Boolean = false
+        referenceGaussianStyle: Boolean = true
     ): Bitmap {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
 

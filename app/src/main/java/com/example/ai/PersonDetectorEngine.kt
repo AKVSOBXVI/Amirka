@@ -228,8 +228,7 @@ class PersonDetectorEngine(
         facialFeaturesOnly: Boolean = false
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
-        facialFeaturesOnly && target != BlurTarget.EYES_ONLY -> streamFaceDetector
-        target == BlurTarget.FULL_FACE && powerProfile == PowerProfile.HIGH_PRECISION -> streamFaceDetector
+        target != BlurTarget.EYES_ONLY && (facialFeaturesOnly || powerProfile != PowerProfile.BATTERY_SAVER) -> streamFaceDetector
         target == BlurTarget.EYES_ONLY || personFilter != PersonFilter.WOMEN_AND_MEN -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
     }
@@ -543,23 +542,7 @@ class PersonDetectorEngine(
                     (cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 22f || usedBodyAttireFallback ||
                         (nextGenderState?.emaFemaleConf ?: 0.5f) in minFemConf..0.78f)
 
-                val resolvedRegion = if (!facialFeaturesOnly && isUnclearVerifiedFemale && target == BlurTarget.FULL_FACE) {
-                    // Expand coverage cleanly to cover headscarf/hijab & upper jawline/neck when face angle is unclear in streams
-                    val b = resolvedRegionBase.bounds
-                    val padW = b.width() * 0.14f
-                    val padTop = b.height() * 0.20f
-                    val padBottom = b.height() * 0.22f
-                    resolvedRegionBase.copy(
-                        bounds = RectF(
-                            (b.left - padW).coerceIn(0f, frameW),
-                            (b.top - padTop).coerceIn(0f, frameH),
-                            (b.right + padW).coerceIn(0f, frameW),
-                            (b.bottom + padBottom).coerceIn(0f, frameH)
-                        )
-                    )
-                } else {
-                    resolvedRegionBase
-                }
+                val resolvedRegion = resolvedRegionBase
 
                 allHumanFaceRegions.add(resolvedRegion)
 

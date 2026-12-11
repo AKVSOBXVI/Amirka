@@ -1894,7 +1894,179 @@ class PersonTrackingAndBlurTest {
         val declared = packageInfo.requestedPermissions?.toSet().orEmpty()
         assertTrue(declared.contains(android.Manifest.permission.CAMERA))
     }
+
+    @Test
+    fun faceContourPathMaskingFollowsCurvedJawlineAndChinWhileLeavingBoxCornersHairNeckAndClothesClear() {
+        val width = 260
+        val height = 280
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(32, 68, 118)
+        val clothesColor = Color.rgb(42, 48, 96)
+        val neckColor = Color.rgb(212, 168, 140)
+        val hairColor = Color.rgb(28, 22, 20)
+        val skinColor = Color.rgb(232, 184, 152)
+
+        canvas.drawColor(bgColor)
+        // Shoulders & clothes
+        canvas.drawRect(45f, 202f, 215f, 272f, Paint().apply { color = clothesColor })
+        // Neck below chin
+        canvas.drawRect(112f, 174f, 148f, 216f, Paint().apply { color = neckColor })
+        // Hair framing the temples & forehead
+        canvas.drawOval(RectF(58f, 34f, 202f, 186f), Paint().apply { color = hairColor })
+
+        // Realistic tapered human face contour: forehead arch -> cheekbones -> tapered jaw -> chin tip
+        val faceContour = listOf(
+            PointF(130f, 60f),   // forehead top center
+            PointF(152f, 64f),   // right forehead arch
+            PointF(168f, 78f),   // right temple
+            PointF(178f, 102f),  // right upper cheekbone
+            PointF(176f, 126f),  // right cheek
+            PointF(166f, 148f),  // right jaw angle
+            PointF(152f, 166f),  // right jawline taper
+            PointF(138f, 178f),  // right chin taper
+            PointF(130f, 180f),  // chin tip
+            PointF(122f, 178f),  // left chin taper
+            PointF(108f, 166f),  // left jawline taper
+            PointF(94f, 148f),   // left jaw angle
+            PointF(84f, 126f),   // left cheek
+            PointF(82f, 102f),   // left upper cheekbone
+            PointF(92f, 78f),    // left temple
+            PointF(108f, 64f)    // left forehead arch
+        )
+        val facePath = android.graphics.Path()
+        BlurRenderer.buildSmoothClosedContourPath(faceContour, 130f, 120f, 1.0f, 1.0f, facePath)
+        canvas.drawPath(facePath, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = skinColor })
+        // Crisp facial features inside the contour
+        canvas.drawCircle(108f, 100f, 6f, Paint().apply { color = Color.rgb(18, 18, 22) })
+        canvas.drawCircle(152f, 100f, 6f, Paint().apply { color = Color.rgb(18, 18, 22) })
+        canvas.drawRect(114f, 142f, 146f, 150f, Paint().apply { color = Color.rgb(168, 46, 56) })
+
+        val bounds = RectF(82f, 60f, 178f, 180f)
+        val region = DetectedFaceRegion(
+            trackingId = 31,
+            bounds = bounds,
+            faceContour = faceContour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(region)
+        )
+
+        val output = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            tightFacialFeaturesOnly = false,
+            referenceGaussianStyle = true
+        )
+
+        // Core features and chin inside contour must be blurred
+        assertNotEquals(Color.rgb(18, 18, 22), output.getPixel(108, 100))
+        assertNotEquals(Color.rgb(18, 18, 22), output.getPixel(152, 100))
+        assertNotEquals(Color.rgb(168, 46, 56), output.getPixel(130, 146))
+        assertNotEquals(skinColor, output.getPixel(130, 118))
+
+        // Corners INSIDE bounds RectF(82..178, 60..180) that sit OUTSIDE the tapered face contour must NOT be blurred
+        assertEquals(source.getPixel(86, 168), output.getPixel(86, 168))
+        assertEquals(source.getPixel(174, 168), output.getPixel(174, 168))
+        assertEquals(source.getPixel(85, 65), output.getPixel(85, 65))
+        assertEquals(source.getPixel(175, 65), output.getPixel(175, 65))
+
+        // Hair above forehead, neck below chin, clothes/shoulders, and background must remain completely clear
+        assertEquals(hairColor, output.getPixel(130, 48))
+        assertEquals(neckColor, output.getPixel(130, 192))
+        assertEquals(clothesColor, output.getPixel(130, 235))
+        assertEquals(bgColor, output.getPixel(20, 20))
+
+        // Selective overlay verifies soft inward feathering gradient from core to contour edge
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f
+        )!!
+        val coreAlpha = Color.alpha(overlay.getPixel(130, 118))
+        val edgeFeatherAlpha = Color.alpha(overlay.getPixel(171, 118))
+        val outsideJawCornerAlpha = Color.alpha(overlay.getPixel(86, 168))
+        assertTrue("Expected opaque core inside face contour, alpha=$coreAlpha", coreAlpha >= 230)
+        assertTrue(
+            "Expected soft feathering near cheek contour edge (0 < alpha < coreAlpha), got edge=$edgeFeatherAlpha core=$coreAlpha",
+            edgeFeatherAlpha in 1 until coreAlpha
+        )
+        assertEquals(0, outsideJawCornerAlpha)
+    }
+
+    @Test
+    fun shieldOverlayRendererFollowsCurvedFaceContourWithoutBleedingIntoBoundingBoxCorners() {
+        val w = 260
+        val h = 260
+        val output = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        val blurredBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 175, 145))
+        }
+        val taperedContour = listOf(
+            PointF(130f, 60f),
+            PointF(152f, 64f),
+            PointF(168f, 78f),
+            PointF(178f, 102f),
+            PointF(176f, 126f),
+            PointF(166f, 148f),
+            PointF(152f, 166f),
+            PointF(138f, 178f),
+            PointF(130f, 180f),
+            PointF(122f, 178f),
+            PointF(108f, 166f),
+            PointF(94f, 148f),
+            PointF(84f, 126f),
+            PointF(82f, 102f),
+            PointF(92f, 78f),
+            PointF(108f, 64f)
+        )
+
+        ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = RectF(82f, 60f, 178f, 180f),
+            viewW = w.toFloat(),
+            viewH = h.toFloat(),
+            blurredBmp = blurredBmp,
+            baseColor = Color.rgb(18, 28, 30),
+            centerAlpha = 240,
+            bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG),
+            maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+            },
+            fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG),
+            srcRect = Rect(),
+            gradMatrix = Matrix(),
+            isHorizontalBand = false,
+            angleDeg = 0f,
+            contourPoints = taperedContour
+        )
+
+        assertTrue(Color.alpha(output.getPixel(130, 118)) >= 240)
+        assertTrue(Color.alpha(output.getPixel(130, 148)) >= 240)
+        // Soft feathered edge near cheek perimeter is intermediate
+        val edgeAlpha = Color.alpha(output.getPixel(171, 118))
+        assertTrue("Expected soft feathering at cheek contour edge, got $edgeAlpha", edgeAlpha in 10..240)
+        // Bounding-box corners outside the tapered contour remain 100% transparent
+        assertEquals(0, Color.alpha(output.getPixel(86, 168)))
+        assertEquals(0, Color.alpha(output.getPixel(174, 168)))
+        assertEquals(0, Color.alpha(output.getPixel(85, 65)))
+        assertEquals(0, Color.alpha(output.getPixel(175, 65)))
+    }
 }
+
 
 
 
