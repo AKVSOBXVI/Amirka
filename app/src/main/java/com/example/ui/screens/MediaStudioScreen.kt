@@ -48,6 +48,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Cameraswitch
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.Image
@@ -55,19 +56,23 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -130,12 +135,16 @@ fun MediaStudioScreen(
     isExpandedScreen: Boolean,
     onImageSelected: (Uri) -> Unit,
     onClearImagePreview: () -> Unit = {},
+    onSaveImage: () -> Unit = {},
     onScanLiveCameraFrame: (Bitmap) -> Unit = { it.recycle() },
     onResetLiveCameraTracking: () -> Unit = {},
     canScanLiveCameraFrame: () -> Boolean = { true },
     onVideoSelected: (Uri) -> Unit,
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
+    onStartVideoBlur: () -> Unit = {},
+    onCancelVideoBlur: () -> Unit = {},
+    onSaveVideo: () -> Unit = {},
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -293,6 +302,7 @@ fun MediaStudioScreen(
                         onResetLiveCameraTracking = onResetLiveCameraTracking,
                         canScanLiveCameraFrame = canScanLiveCameraFrame,
                         onClearImagePreview = onClearImagePreview,
+                        onSaveImage = onSaveImage,
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -321,6 +331,9 @@ fun MediaStudioScreen(
                         },
                         onScanLiveVideoFrame = onScanLiveVideoFrame,
                         onResetLiveVideoTracking = onResetLiveVideoTracking,
+                        onStartVideoBlur = onStartVideoBlur,
+                        onCancelVideoBlur = onCancelVideoBlur,
+                        onSaveVideo = onSaveVideo,
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -386,6 +399,7 @@ private fun PhotoStudioContent(
     onResetLiveCameraTracking: () -> Unit,
     canScanLiveCameraFrame: () -> Boolean,
     onClearImagePreview: () -> Unit,
+    onSaveImage: () -> Unit,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -422,7 +436,8 @@ private fun PhotoStudioContent(
                         onScanLiveCameraFrame = onScanLiveCameraFrame,
                         onResetLiveCameraTracking = onResetLiveCameraTracking,
                         canScanLiveCameraFrame = canScanLiveCameraFrame,
-                        onClearImagePreview = onClearImagePreview
+                        onClearImagePreview = onClearImagePreview,
+                        onSaveImage = onSaveImage
                     )
                 }
             }
@@ -490,7 +505,8 @@ private fun PhotoStudioContent(
                     onScanLiveCameraFrame = onScanLiveCameraFrame,
                     onResetLiveCameraTracking = onResetLiveCameraTracking,
                     canScanLiveCameraFrame = canScanLiveCameraFrame,
-                    onClearImagePreview = onClearImagePreview
+                    onClearImagePreview = onClearImagePreview,
+                    onSaveImage = onSaveImage
                 )
             }
             item {
@@ -537,7 +553,8 @@ private fun PhotoPreviewPane(
     onScanLiveCameraFrame: (Bitmap) -> Unit,
     onResetLiveCameraTracking: () -> Unit,
     canScanLiveCameraFrame: () -> Boolean,
-    onClearImagePreview: () -> Unit
+    onClearImagePreview: () -> Unit,
+    onSaveImage: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -803,18 +820,40 @@ private fun PhotoPreviewPane(
                             }
                         }
 
+                        var showSaveImageConfirmDialog by remember(imageState.sourceUriString) { mutableStateOf(false) }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            PrivacyBadgePill(
-                                text = "معالجة بالذاكرة فقط • دون حفظ",
+                            Button(
+                                onClick = { showSaveImageConfirmDialog = true },
+                                shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .testTag("in_memory_only_badge")
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("save_image_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (imageState.savedSuccessfully) {
+                                        Icons.Rounded.CheckCircle
+                                    } else {
+                                        Icons.Rounded.Save
+                                    },
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    if (imageState.savedSuccessfully) {
+                                        "تم الحفظ في المعرض ✓"
+                                    } else {
+                                        "حفظ الصورة"
+                                    }
+                                )
+                            }
+
                             OutlinedButton(
                                 onClick = onClearImagePreview,
                                 shape = RoundedCornerShape(14.dp),
@@ -830,6 +869,49 @@ private fun PhotoPreviewPane(
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text("مسح المعاينة")
                             }
+                        }
+
+                        PrivacyBadgePill(
+                            text = if (imageState.savedSuccessfully) {
+                                "تم حفظ نسخة مموّهة في Pictures/GhaddAlBasar"
+                            } else {
+                                "معالجة بالذاكرة فقط • دون حفظ ما لم تختر الحفظ"
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("in_memory_only_badge")
+                        )
+
+                        if (showSaveImageConfirmDialog) {
+                            AlertDialog(
+                                onDismissRequest = { showSaveImageConfirmDialog = false },
+                                modifier = Modifier.testTag("confirm_save_image_dialog"),
+                                title = { Text("حفظ الصورة المموّهة") },
+                                text = {
+                                    Text(
+                                        "سيتم حفظ نسخة من الصورة المموّهة بالتعديلات الحالية في معرض الصور (مجلد Pictures/GhaddAlBasar). لن يتم حفظ أي ملفات تلقائياً بدون تأكيدك."
+                                    )
+                                },
+                                confirmButton = {
+                                    Button(
+                                        onClick = {
+                                            showSaveImageConfirmDialog = false
+                                            onSaveImage()
+                                        },
+                                        modifier = Modifier.testTag("confirm_save_image_button")
+                                    ) {
+                                        Text("تأكيد الحفظ")
+                                    }
+                                },
+                                dismissButton = {
+                                    TextButton(
+                                        onClick = { showSaveImageConfirmDialog = false },
+                                        modifier = Modifier.testTag("cancel_save_image_button")
+                                    ) {
+                                        Text("إلغاء")
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -1118,6 +1200,9 @@ private fun VideoStudioContent(
     onPickVideo: () -> Unit,
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
+    onStartVideoBlur: () -> Unit,
+    onCancelVideoBlur: () -> Unit,
+    onSaveVideo: () -> Unit,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -1258,16 +1343,141 @@ private fun VideoStudioContent(
                                 onResetTracking = onResetLiveVideoTracking
                             )
 
+                            var showSaveVideoConfirmDialog by remember(sourceUriString) { mutableStateOf(false) }
+
                             Text(
                                 text = "المدة: ${(durationMs / 1000f).roundToInt()} ثانية$dimensionsLabel • المناطق المتتبعة: ${liveVideoRegions.size}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
+                            when (videoState) {
+                                is VideoStudioState.Processing -> {
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("video_save_progress_card")
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "جارٍ تجهيز وحفظ الفيديو المموّه... ${(videoState.progress * 100f).roundToInt()}%",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            LinearProgressIndicator(
+                                                progress = { videoState.progress.coerceIn(0f, 1f) },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Text(
+                                                text = "الإطار ${videoState.currentFrame} من ${videoState.totalFrames}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            OutlinedButton(
+                                                onClick = onCancelVideoBlur,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("cancel_video_save_button")
+                                            ) {
+                                                Text("إلغاء المعالجة")
+                                            }
+                                        }
+                                    }
+                                }
+
+                                is VideoStudioState.Selected,
+                                is VideoStudioState.Completed -> {
+                                    val savedToGallery = (videoState as? VideoStudioState.Completed)?.savedToGallery == true
+                                    Button(
+                                        onClick = { showSaveVideoConfirmDialog = true },
+                                        shape = RoundedCornerShape(14.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("save_video_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (savedToGallery) {
+                                                Icons.Rounded.CheckCircle
+                                            } else {
+                                                Icons.Rounded.Save
+                                            },
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            if (savedToGallery) {
+                                                "تم الحفظ في المعرض ✓"
+                                            } else {
+                                                "حفظ الفيديو"
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            val badgeText = if (videoState is VideoStudioState.Completed && videoState.savedToGallery) {
+                                "تم حفظ الفيديو المموّه في Movies/GhaddAlBasar"
+                            } else {
+                                "معالجة فورية بالذاكرة فقط • بدون حفظ ما لم تختر الحفظ"
+                            }
                             PrivacyBadgePill(
-                                text = "معالجة فورية بالذاكرة فقط • بدون حفظ ملفات",
-                                modifier = Modifier.testTag("in_memory_only_badge")
+                                text = badgeText,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag(
+                                        if (videoState is VideoStudioState.Completed && videoState.savedToGallery) {
+                                            "video_saved_status_badge"
+                                        } else {
+                                            "in_memory_only_badge"
+                                        }
+                                    )
                             )
+
+                            if (showSaveVideoConfirmDialog) {
+                                AlertDialog(
+                                    onDismissRequest = { showSaveVideoConfirmDialog = false },
+                                    modifier = Modifier.testTag("confirm_save_video_dialog"),
+                                    title = { Text("حفظ الفيديو المموّه") },
+                                    text = {
+                                        Text(
+                                            "سيتم تصدير الفيديو مع التمويه الضبابي المتتبع لملامح وميلان الوجه وحفظه في مجلد الأفلام (Movies/GhaddAlBasar). لن تُحفظ أي ملفات تلقائياً بدون طلبك."
+                                        )
+                                    },
+                                    confirmButton = {
+                                        Button(
+                                            onClick = {
+                                                showSaveVideoConfirmDialog = false
+                                                val completed = videoState as? VideoStudioState.Completed
+                                                if (completed != null && !completed.savedToGallery) {
+                                                    onSaveVideo()
+                                                } else {
+                                                    onStartVideoBlur()
+                                                }
+                                            },
+                                            modifier = Modifier.testTag("confirm_save_video_button")
+                                        ) {
+                                            Text("تأكيد الحفظ")
+                                        }
+                                    },
+                                    dismissButton = {
+                                        TextButton(
+                                            onClick = { showSaveVideoConfirmDialog = false },
+                                            modifier = Modifier.testTag("cancel_save_video_button")
+                                        ) {
+                                            Text("إلغاء")
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }

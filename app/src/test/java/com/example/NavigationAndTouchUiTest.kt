@@ -5,6 +5,8 @@ import android.content.Context
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsSelected
@@ -33,6 +35,7 @@ import com.example.ui.theme.GhaddAlBasarTheme
 import com.google.firebase.auth.FirebaseUser
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -385,4 +388,86 @@ class NavigationAndTouchUiTest {
         assertTrue(composeRule.onAllNodesWithTag("share_video_button").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithTag("start_video_blur_button").fetchSemanticsNodes().isEmpty())
     }
+
+    @Test
+    fun savePhotoAndSaveVideoButtons_requireConfirmationAndTriggerCallbacks() {
+        var saveImageCalls = 0
+        var startAndSaveVideoCalls = 0
+        val dummyBmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        val readyImage = com.example.domain.model.ImageStudioState.Ready(
+            sourceUriString = "content://test/photo.jpg",
+            originalBitmap = dummyBmp,
+            blurredBitmap = dummyBmp,
+            detection = com.example.domain.model.DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = emptyList(),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 5L
+            ),
+            savedSuccessfully = false
+        )
+        val selectedVideo = com.example.domain.model.VideoStudioState.Selected(
+            sourceUriString = "content://test/video.mp4",
+            durationMs = 4000L,
+            width = 640,
+            height = 480
+        )
+
+        var studioMode by androidx.compose.runtime.mutableStateOf(com.example.ui.screens.StudioMode.PHOTO)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                GhaddAlBasarTheme(darkTheme = true) {
+                    com.example.ui.screens.MediaStudioScreen(
+                        selectedMode = studioMode,
+                        onModeChange = { studioMode = it },
+                        settings = com.example.domain.model.AppSettings(),
+                        imageState = readyImage,
+                        videoState = selectedVideo,
+                        liveVideoRegions = emptyList(),
+                        liveVideoOverlayBitmap = null,
+                        isExpandedScreen = false,
+                        onImageSelected = {},
+                        onSaveImage = { saveImageCalls++ },
+                        onVideoSelected = {},
+                        onScanLiveVideoFrame = { it.recycle() },
+                        onResetLiveVideoTracking = {},
+                        onStartVideoBlur = { startAndSaveVideoCalls++ },
+                        onBlurStyleChange = {},
+                        onBlurTargetChange = {},
+                        onPersonFilterChange = {},
+                        onBlurIntensityChange = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Photo mode: clicking save opens confirmation dialog first (never auto-saves)
+        composeRule.onNodeWithTag("save_image_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, saveImageCalls)
+        composeRule.onNodeWithTag("confirm_save_image_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("confirm_save_image_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, saveImageCalls)
+
+        // Video mode: clicking save opens confirmation dialog before export & gallery save
+        composeRule.onNodeWithTag("video_mode_tab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("save_video_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, startAndSaveVideoCalls)
+        composeRule.onNodeWithTag("confirm_save_video_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("confirm_save_video_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, startAndSaveVideoCalls)
+    }
 }
+

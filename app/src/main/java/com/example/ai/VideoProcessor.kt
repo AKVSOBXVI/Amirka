@@ -97,6 +97,7 @@ object VideoProcessor {
         detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
+        var lastPredictedAngles: List<Float> = emptyList()
         var lastDetectorConfirmedMs = 0L
         var consecutiveEmptyDetectorFrames = 0
         var encoder: MediaCodec? = null
@@ -206,6 +207,7 @@ object VideoProcessor {
                         lastDetection?.maskBitmap?.recycle()
                         lastDetection = null
                         lastPredictedRects = emptyList()
+                        lastPredictedAngles = emptyList()
                         lastDetectorConfirmedMs = 0L
                         lastDetectorRunMs = -1000L
                         consecutiveEmptyDetectorFrames = 0
@@ -237,6 +239,7 @@ object VideoProcessor {
 
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
+                    val predictedAngles: List<Float>
 
                     if ((canStaticHold || shouldSmartSkipForLoad) && lastDetection != null) {
                         if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
@@ -249,7 +252,15 @@ object VideoProcessor {
                             motionTracker.pruneExpiredTracks(frameTimeMs)
                         }
                         predictedRects = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        predictedAngles = PersonMotionTracker.matchAnglesToPredictedBounds(
+                            predictedBounds = predictedRects,
+                            detectedBounds = emptyList(),
+                            detectedAnglesDeg = emptyList(),
+                            previousPredictedBounds = lastPredictedRects,
+                            previousAnglesDeg = lastPredictedAngles
+                        )
                         lastPredictedRects = predictedRects
+                        lastPredictedAngles = predictedAngles
                     } else {
                         consecutiveHeavySkips = 0
                         lastDetection?.maskBitmap?.recycle()
@@ -365,11 +376,23 @@ object VideoProcessor {
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        predictedAngles = if (predictedRects.isEmpty()) {
+                            emptyList()
+                        } else {
+                            PersonMotionTracker.matchAnglesToPredictedBounds(
+                                predictedBounds = predictedRects,
+                                detectedBounds = normalizedDetections,
+                                detectedAnglesDeg = extracted.eyeAnglesDeg,
+                                previousPredictedBounds = lastPredictedRects,
+                                previousAnglesDeg = lastPredictedAngles
+                            )
+                        }
                         if (predictedRects.isEmpty() && staleGone) {
                             lastDetectorConfirmedMs = 0L
                         }
                         lastDetection = detection
                         lastPredictedRects = predictedRects
+                        lastPredictedAngles = predictedAngles
                     }
 
                     if (predictedRects.isNotEmpty() || (detection.hasFilteredTargetPeople && consecutiveEmptyDetectorFrames == 0)) {
@@ -383,6 +406,7 @@ object VideoProcessor {
                         target = settings.blurTarget,
                         intensity = settings.blurIntensity,
                         trackedNormalizedRegions = predictedRects,
+                        trackedAnglesDeg = predictedAngles,
                         grayscale = settings.grayscaleBlur,
                         tightFacialFeaturesOnly = true,
                         referenceGaussianStyle = true,

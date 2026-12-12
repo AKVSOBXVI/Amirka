@@ -119,7 +119,8 @@ object BlurRenderer {
             FaceMaskShape.FACIAL_FEATURES_TIGHT
         } else {
             FaceMaskShape.STANDARD_CONTOUR
-        }
+        },
+        trackedAnglesDeg: List<Float> = emptyList()
     ): Bitmap {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -150,7 +151,8 @@ object BlurRenderer {
             grayscale = grayscale,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             referenceGaussianStyle = referenceGaussianStyle,
-            faceMaskShape = faceMaskShape
+            faceMaskShape = faceMaskShape,
+            trackedAnglesDeg = trackedAnglesDeg
         )
     }
 
@@ -170,7 +172,8 @@ object BlurRenderer {
             FaceMaskShape.FACIAL_FEATURES_TIGHT
         } else {
             FaceMaskShape.STANDARD_CONTOUR
-        }
+        },
+        trackedAnglesDeg: List<Float> = emptyList()
     ): Bitmap? {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -202,7 +205,8 @@ object BlurRenderer {
             grayscale = grayscale,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             referenceGaussianStyle = referenceGaussianStyle,
-            faceMaskShape = faceMaskShape
+            faceMaskShape = faceMaskShape,
+            trackedAnglesDeg = trackedAnglesDeg
         )
     }
 
@@ -220,7 +224,8 @@ object BlurRenderer {
             FaceMaskShape.FACIAL_FEATURES_TIGHT
         } else {
             FaceMaskShape.STANDARD_CONTOUR
-        }
+        },
+        trackedAnglesDeg: List<Float> = emptyList()
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -246,7 +251,8 @@ object BlurRenderer {
             target = target,
             trackedNormalizedRegions = trackedNormalizedRegions,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
-            faceMaskShape = faceMaskShape
+            faceMaskShape = faceMaskShape,
+            trackedAnglesDeg = trackedAnglesDeg
         )
 
         val pixelCount = width * height
@@ -305,7 +311,8 @@ object BlurRenderer {
             FaceMaskShape.FACIAL_FEATURES_TIGHT
         } else {
             FaceMaskShape.STANDARD_CONTOUR
-        }
+        },
+        trackedAnglesDeg: List<Float> = emptyList()
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
@@ -330,7 +337,8 @@ object BlurRenderer {
             target = target,
             trackedNormalizedRegions = trackedNormalizedRegions,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
-            faceMaskShape = faceMaskShape
+            faceMaskShape = faceMaskShape,
+            trackedAnglesDeg = trackedAnglesDeg
         )
 
         val pixelCount = width * height
@@ -371,7 +379,8 @@ object BlurRenderer {
             FaceMaskShape.FACIAL_FEATURES_TIGHT
         } else {
             FaceMaskShape.STANDARD_CONTOUR
-        }
+        },
+        trackedAnglesDeg: List<Float> = emptyList()
     ): Bitmap {
         val combinedMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val maskCanvas = Canvas(combinedMask)
@@ -462,7 +471,8 @@ object BlurRenderer {
             detection.limbRegions.isEmpty() &&
             (!includePersonMask || maskBmp == null || detection.personCoveragePercent < 2)
         ) {
-            for (normRect in trackedNormalizedRegions) {
+            for ((idx, normRect) in trackedNormalizedRegions.withIndex()) {
+                val angleDeg = trackedAnglesDeg.getOrElse(idx) { 0f }.coerceIn(-55f, 55f)
                 val pixelRect = RectF(
                     (normRect.left * width).coerceIn(0f, width.toFloat()),
                     (normRect.top * height).coerceIn(0f, height.toFloat()),
@@ -470,7 +480,19 @@ object BlurRenderer {
                     (normRect.bottom * height).coerceIn(0f, height.toFloat())
                 )
                 if (target == BlurTarget.EYES_ONLY) {
-                    drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = 0f, scratch = scratch)
+                    if (pixelRect.width() >= pixelRect.height() * 1.15f) {
+                        drawFeatheredRoundedRect(
+                            canvas = maskCanvas,
+                            cx = pixelRect.centerX(),
+                            cy = pixelRect.centerY(),
+                            halfW = (pixelRect.width() * 0.46f).coerceAtLeast(14f),
+                            halfH = (pixelRect.height() * 0.42f).coerceAtLeast(8f),
+                            angleDeg = angleDeg,
+                            scratch = scratch
+                        )
+                    } else {
+                        drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = angleDeg, scratch = scratch)
+                    }
                 } else {
                     when (faceMaskShape) {
                         FaceMaskShape.SQUARE_BOX -> drawSquareBoxMask(maskCanvas, pixelRect, scratch)
@@ -482,7 +504,7 @@ object BlurRenderer {
                                 pixelRect.bottom - pixelRect.height() * 0.08f
                             )
                             val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else pixelRect
-                            val anatomical = buildAnatomicalFaceContourPoints(targetRect)
+                            val anatomical = buildAnatomicalFaceContourPoints(targetRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
                                 contour = anatomical,
@@ -495,7 +517,7 @@ object BlurRenderer {
                             )
                         }
                         FaceMaskShape.PERIPHERAL_FACE_SOFT -> {
-                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect)
+                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
                                 contour = anatomical,
@@ -504,12 +526,12 @@ object BlurRenderer {
                                 contourW = pixelRect.width(),
                                 contourH = pixelRect.height(),
                                 outerScale = 1.12f,
-                                featherRatio = 0.23f,
+                                featherRatio = 0.20f,
                                 scratch = scratch
                             )
                         }
                         FaceMaskShape.STANDARD_CONTOUR -> {
-                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect)
+                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
                                 contour = anatomical,
@@ -534,10 +556,12 @@ object BlurRenderer {
         val rightEye = region.rightEyeCenter
         val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
         if (leftEye != null && rightEye != null) {
-            val dx = rightEye.x - leftEye.x
-            val dy = rightEye.y - leftEye.y
-            val midX = (leftEye.x + rightEye.x) * 0.5f
-            val midY = (leftEye.y + rightEye.y) * 0.5f
+            val screenLeft = if (leftEye.x <= rightEye.x) leftEye else rightEye
+            val screenRight = if (leftEye.x <= rightEye.x) rightEye else leftEye
+            val dx = screenRight.x - screenLeft.x
+            val dy = screenRight.y - screenLeft.y
+            val midX = (screenLeft.x + screenRight.x) * 0.5f
+            val midY = (screenLeft.y + screenRight.y) * 0.5f
             val eyeDist = sqrt(dx * dx + dy * dy)
                 .coerceAtLeast(region.bounds.width() * 0.34f)
             val halfW = (max(eyeDist * 1.05f, region.bounds.width() * 0.46f) * yawScale).coerceAtLeast(18f)
@@ -545,9 +569,9 @@ object BlurRenderer {
                 .coerceAtLeast(8f)
             val eyeAngleDeg = if (abs(dx) > 4f) {
                 Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                    .coerceIn(-35f, 35f)
+                    .coerceIn(-55f, 55f)
             } else {
-                region.headEulerAngleZ
+                region.headEulerAngleZ.coerceIn(-55f, 55f)
             }
 
             drawFeatheredRoundedRect(canvas, midX, midY, halfW, halfH, eyeAngleDeg, scratch)
@@ -817,8 +841,10 @@ object BlurRenderer {
         if (featherPx >= 2.5f) {
             paint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
             canvas.drawPath(scratch.innerPath, paint)
-            paint.maskFilter = null
+            val coreSoftPx = (featherPx * 0.32f).coerceIn(1.2f, 5.5f)
+            paint.maskFilter = BlurMaskFilter(coreSoftPx, BlurMaskFilter.Blur.NORMAL)
             canvas.drawPath(scratch.deepPath, paint)
+            paint.maskFilter = null
         } else {
             paint.maskFilter = null
             canvas.drawPath(scratch.outerPath, paint)

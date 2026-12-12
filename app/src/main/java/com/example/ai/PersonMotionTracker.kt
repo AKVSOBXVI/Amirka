@@ -239,12 +239,14 @@ class PersonMotionTracker(
                             val right = region.rightEyeCenter
                             val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
                             if (left != null && right != null) {
-                                val dx = right.x - left.x
-                                val dy = right.y - left.y
+                                val screenLeft = if (left.x <= right.x) left else right
+                                val screenRight = if (left.x <= right.x) right else left
+                                val dx = screenRight.x - screenLeft.x
+                                val dy = screenRight.y - screenLeft.y
                                 val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
                                     .coerceAtLeast(region.bounds.width() * 0.34f)
-                                val midX = (left.x + right.x) * 0.5f
-                                val midY = (left.y + right.y) * 0.5f
+                                val midX = (screenLeft.x + screenRight.x) * 0.5f
+                                val midY = (screenLeft.y + screenRight.y) * 0.5f
                                 val halfW = max(dist * 1.05f, region.bounds.width() * 0.46f) * yawScale
                                 val halfH = max(
                                     dist * 0.38f,
@@ -252,9 +254,9 @@ class PersonMotionTracker(
                                 )
                                 val angle = if (abs(dx) > 4f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
-                                        .coerceIn(-35f, 35f)
+                                        .coerceIn(-55f, 55f)
                                 } else {
-                                    region.headEulerAngleZ.coerceIn(-35f, 35f)
+                                    region.headEulerAngleZ.coerceIn(-55f, 55f)
                                 }
                                 normalizedDetections.add(
                                     RectF(
@@ -279,7 +281,7 @@ class PersonMotionTracker(
                                         ((visibleEye.y + halfH) / h).coerceIn(0f, 1f)
                                     )
                                 )
-                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
                             } else {
                                 val b = region.bounds
                                 val eyeY = b.top + b.height() * 0.39f
@@ -293,7 +295,7 @@ class PersonMotionTracker(
                                         ((eyeY + halfH) / h).coerceIn(0f, 1f)
                                     )
                                 )
-                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-35f, 35f))
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
                             }
                         }
                     } else if (allowSilhouetteFallback && result.maskBitmap != null) {
@@ -314,7 +316,23 @@ class PersonMotionTracker(
                 }
 
                 BlurTarget.FULL_FACE -> {
-                    if (result.faceBounds.isNotEmpty()) {
+                    if (result.faceRegions.isNotEmpty()) {
+                        for (region in result.faceRegions) {
+                            val face = region.bounds
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            normalizedDetections.add(
+                                RectF(
+                                    ((face.left - padW) / w).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                    ((face.right + padW) / w).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                )
+                            )
+                            detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
+                        }
+                    } else if (result.faceBounds.isNotEmpty()) {
                         for (face in result.faceBounds) {
                             val padW = face.width() * 0.22f
                             val padTop = face.height() * 0.34f
@@ -358,19 +376,37 @@ class PersonMotionTracker(
                         repeat(blobs.size) { detectedAnglesDeg.add(0f) }
                     }
                     if (target == BlurTarget.PERSONS_AND_FACES || result.maskBitmap == null) {
-                        for (face in result.faceBounds) {
-                            val padW = face.width() * 0.22f
-                            val padTop = face.height() * 0.34f
-                            val padBottom = face.height() * 0.20f
-                            normalizedDetections.add(
-                                RectF(
-                                    ((face.left - padW) / w).coerceIn(0f, 1f),
-                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
-                                    ((face.right + padW) / w).coerceIn(0f, 1f),
-                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                        if (result.faceRegions.isNotEmpty()) {
+                            for (region in result.faceRegions) {
+                                val face = region.bounds
+                                val padW = face.width() * 0.22f
+                                val padTop = face.height() * 0.34f
+                                val padBottom = face.height() * 0.20f
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((face.left - padW) / w).coerceIn(0f, 1f),
+                                        ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                        ((face.right + padW) / w).coerceIn(0f, 1f),
+                                        ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                    )
                                 )
-                            )
-                            detectedAnglesDeg.add(0f)
+                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
+                            }
+                        } else {
+                            for (face in result.faceBounds) {
+                                val padW = face.width() * 0.22f
+                                val padTop = face.height() * 0.34f
+                                val padBottom = face.height() * 0.20f
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((face.left - padW) / w).coerceIn(0f, 1f),
+                                        ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                        ((face.right + padW) / w).coerceIn(0f, 1f),
+                                        ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(0f)
+                            }
                         }
                     }
                 }
@@ -380,6 +416,68 @@ class PersonMotionTracker(
                 normalizedBounds = normalizedDetections,
                 eyeAnglesDeg = detectedAnglesDeg
             )
+        }
+
+        fun matchAnglesToPredictedBounds(
+            predictedBounds: List<RectF>,
+            detectedBounds: List<RectF>,
+            detectedAnglesDeg: List<Float>,
+            previousPredictedBounds: List<RectF> = emptyList(),
+            previousAnglesDeg: List<Float> = emptyList()
+        ): List<Float> {
+            if (predictedBounds.isEmpty()) return emptyList()
+            return predictedBounds.mapIndexed { idx, pred ->
+                val matchedDetected = if (detectedBounds.isNotEmpty() && detectedAnglesDeg.isNotEmpty()) {
+                    var bestIdx = -1
+                    var bestDistSq = Float.MAX_VALUE
+                    val px = pred.centerX()
+                    val py = pred.centerY()
+                    val limit = max(max(pred.width(), pred.height()) * 1.1f, 0.25f)
+                    val limitSq = limit * limit
+                    detectedBounds.forEachIndexed { dIdx, det ->
+                        val dx = det.centerX() - px
+                        val dy = det.centerY() - py
+                        val distSq = dx * dx + dy * dy
+                        if (distSq <= limitSq && distSq < bestDistSq) {
+                            bestDistSq = distSq
+                            bestIdx = dIdx
+                        }
+                    }
+                    if (bestIdx in detectedAnglesDeg.indices) detectedAnglesDeg[bestIdx] else null
+                } else {
+                    null
+                }
+
+                val matchedPrev = if (matchedDetected == null &&
+                    previousPredictedBounds.isNotEmpty() &&
+                    previousAnglesDeg.isNotEmpty()
+                ) {
+                    var bestIdx = -1
+                    var bestDistSq = Float.MAX_VALUE
+                    val px = pred.centerX()
+                    val py = pred.centerY()
+                    val limit = max(max(pred.width(), pred.height()) * 1.1f, 0.25f)
+                    val limitSq = limit * limit
+                    previousPredictedBounds.forEachIndexed { pIdx, prev ->
+                        val dx = prev.centerX() - px
+                        val dy = prev.centerY() - py
+                        val distSq = dx * dx + dy * dy
+                        if (distSq <= limitSq && distSq < bestDistSq) {
+                            bestDistSq = distSq
+                            bestIdx = pIdx
+                        }
+                    }
+                    if (bestIdx in previousAnglesDeg.indices) {
+                        previousAnglesDeg[bestIdx]
+                    } else {
+                        previousAnglesDeg.getOrNull(idx)
+                    }
+                } else {
+                    null
+                }
+
+                (matchedDetected ?: matchedPrev ?: 0f).coerceIn(-55f, 55f)
+            }
         }
     }
 }

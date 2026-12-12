@@ -2579,6 +2579,128 @@ class PersonTrackingAndBlurTest {
         // Nearby background outside distant face stays transparent
         assertEquals(0, Color.alpha(distantOverlay.getPixel(430, 197)))
     }
+
+    @Test
+    fun tiltedFaceContourAndTrackedAnglesRotateBlurAlongHeadRollRightAndLeft() {
+        val width = 320
+        val height = 360
+        val faceBounds = RectF(90f, 90f, 230f, 260f)
+        val cx = faceBounds.centerX()
+        val cy = faceBounds.centerY()
+
+        fun rotatePt(x: Float, y: Float, angleDeg: Float): PointF {
+            val rad = Math.toRadians(angleDeg.toDouble())
+            val cosA = kotlin.math.cos(rad).toFloat()
+            val sinA = kotlin.math.sin(rad).toFloat()
+            val dx = x - cx
+            val dy = y - cy
+            return PointF(cx + dx * cosA - dy * sinA, cy + dx * sinA + dy * cosA)
+        }
+
+        // Right-tilted (+30 deg clockwise) eye centers and facial landmarks
+        val rightTiltFeatures = listOf(
+            rotatePt(126f, 134f, 30f), rotatePt(194f, 134f, 30f),
+            rotatePt(136f, 152f, 30f), rotatePt(184f, 152f, 30f),
+            rotatePt(160f, 174f, 30f),
+            rotatePt(140f, 206f, 30f), rotatePt(180f, 206f, 30f)
+        )
+        val rightEnvelope = PersonDetectorEngine.buildFacialFeaturesEnvelope(
+            faceBounds = faceBounds,
+            faceContour = emptyList(),
+            featurePoints = rightTiltFeatures,
+            headEulerAngleZ = 30f
+        )
+        assertNotNull(rightEnvelope.bounds)
+        assertTrue(rightEnvelope.contour.size >= 8)
+
+        val screenLeftEyeRightTilt = rotatePt(136f, 152f, 30f)
+        val screenRightEyeRightTilt = rotatePt(184f, 152f, 30f)
+        val rightRegion = DetectedFaceRegion(
+            trackingId = 401,
+            bounds = faceBounds,
+            leftEyeCenter = screenRightEyeRightTilt,
+            rightEyeCenter = screenLeftEyeRightTilt,
+            headEulerAngleZ = 30f,
+            facialFeaturesBounds = rightEnvelope.bounds,
+            facialFeaturesContour = rightEnvelope.contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detectionRight = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 3L,
+            faceRegions = listOf(rightRegion)
+        )
+        val extractedRight = PersonMotionTracker.extractTargetBounds(
+            result = detectionRight,
+            target = BlurTarget.FULL_FACE,
+            frameWidth = width,
+            frameHeight = height,
+            allowSilhouetteFallback = false
+        )
+        assertEquals(1, extractedRight.eyeAnglesDeg.size)
+        assertEquals(30f, extractedRight.eyeAnglesDeg[0], 0.5f)
+
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(225, 182, 154))
+        }
+        val rightTiltOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detectionRight,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        assertTrue(Color.alpha(rightTiltOverlay.getPixel(screenLeftEyeRightTilt.x.toInt(), screenLeftEyeRightTilt.y.toInt())) >= 180)
+        assertTrue(Color.alpha(rightTiltOverlay.getPixel(screenRightEyeRightTilt.x.toInt(), screenRightEyeRightTilt.y.toInt())) >= 180)
+        assertEquals(0, Color.alpha(rightTiltOverlay.getPixel(160, 42)))
+
+        // Tracked fallback EYES_ONLY strip with explicit +35 deg clockwise vs -35 deg counter-clockwise tilt
+        val trackedRegion = listOf(RectF(0.28f, 0.36f, 0.72f, 0.50f))
+        val emptyDetection = DetectionMaskResult(null, emptyList(), 0, 0, 1L)
+        val matchedAnglesPos = PersonMotionTracker.matchAnglesToPredictedBounds(
+            predictedBounds = trackedRegion,
+            detectedBounds = trackedRegion,
+            detectedAnglesDeg = listOf(35f)
+        )
+        assertEquals(35f, matchedAnglesPos[0], 0.01f)
+
+        val overlayPos = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = emptyDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f,
+            trackedNormalizedRegions = trackedRegion,
+            trackedAnglesDeg = matchedAnglesPos,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        val overlayNeg = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = emptyDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f,
+            trackedNormalizedRegions = trackedRegion,
+            trackedAnglesDeg = listOf(-35f),
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        // At +35 deg clockwise, right-lower side (201, 184) is inside tilted strip while right-upper (201, 126) stays clear;
+        // at -35 deg counter-clockwise, the opposite diagonal (201, 126) is blurred while (201, 184) stays clear
+        assertTrue(Color.alpha(overlayPos.getPixel(201, 184)) > Color.alpha(overlayPos.getPixel(201, 126)) + 100)
+        assertTrue(Color.alpha(overlayNeg.getPixel(201, 126)) > Color.alpha(overlayNeg.getPixel(201, 184)) + 100)
+    }
 }
 
 

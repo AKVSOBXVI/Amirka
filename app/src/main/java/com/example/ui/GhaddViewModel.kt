@@ -251,11 +251,25 @@ class GhaddViewModel(
     private var cachedDetection: DetectionMaskResult? = null
     private var cachedSourceUri: String? = null
     private var cachedTargetUsed: BlurTarget? = null
+    private var lastSelectedVideo: VideoStudioState.Selected? = null
+
+    private fun invalidateCompletedVideoIfNeeded() {
+        val completed = _videoStudioState.value as? VideoStudioState.Completed ?: return
+        runCatching { File(completed.outputFilePath).delete() }
+        val selected = lastSelectedVideo?.takeIf { it.sourceUriString == completed.sourceUriString }
+        _videoStudioState.value = selected ?: VideoStudioState.Selected(
+            sourceUriString = completed.sourceUriString,
+            durationMs = completed.durationMs,
+            width = 0,
+            height = 0
+        )
+    }
 
     fun setBlurStyle(style: BlurStyle) {
         viewModelScope.launch {
             settingsRepo.updateBlurStyle(style)
             rerenderCurrentImageIfReady(style = style)
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -266,6 +280,7 @@ class GhaddViewModel(
             if (_imageStudioState.value is ImageStudioState.Ready && uri != null) {
                 reprocessImageWithSettings(target = target, personFilter = settings.value.personFilter)
             }
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -276,6 +291,7 @@ class GhaddViewModel(
             if (_imageStudioState.value is ImageStudioState.Ready && uri != null) {
                 reprocessImageWithSettings(target = settings.value.blurTarget, personFilter = filter)
             }
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -283,6 +299,7 @@ class GhaddViewModel(
         viewModelScope.launch {
             settingsRepo.updateBlurIntensity(intensity)
             rerenderCurrentImageIfReady(intensity = intensity)
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -290,6 +307,7 @@ class GhaddViewModel(
         viewModelScope.launch {
             settingsRepo.updateGrayscaleBlur(enabled)
             rerenderCurrentImageIfReady(grayscale = enabled)
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -316,6 +334,7 @@ class GhaddViewModel(
                     aiObservationLevel = level
                 )
             }
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -330,6 +349,7 @@ class GhaddViewModel(
                     confidenceThreshold = threshold
                 )
             }
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -344,6 +364,7 @@ class GhaddViewModel(
                     immediateClearOnAbsence = enabled
                 )
             }
+            invalidateCompletedVideoIfNeeded()
         }
     }
 
@@ -564,19 +585,21 @@ class GhaddViewModel(
         viewModelScope.launch {
             try {
                 val info = VideoProcessor.extractMetadata(appContext, uri)
-                _videoStudioState.value = VideoStudioState.Selected(
+                val selected = VideoStudioState.Selected(
                     sourceUriString = uri.toString(),
                     durationMs = info.durationMs,
                     width = info.width,
                     height = info.height
                 )
+                lastSelectedVideo = selected
+                _videoStudioState.value = selected
             } catch (e: Exception) {
                 _videoStudioState.value = VideoStudioState.Error("تعذر قراءة بيانات الفيديو المختار.")
             }
         }
     }
 
-    fun startVideoBlurring() {
+    fun startVideoBlurring(autoSaveToGallery: Boolean = false) {
         val currentUriString = when (val state = _videoStudioState.value) {
             is VideoStudioState.Selected -> state.sourceUriString
             is VideoStudioState.Completed -> state.sourceUriString
@@ -611,26 +634,42 @@ class GhaddViewModel(
                     )
                 }
 
+                var savedToGallery = false
+                if (autoSaveToGallery) {
+                    val savedUri = MediaStorageHelper.saveVideoToGallery(appContext, result.outputFile)
+                    savedToGallery = savedUri != null
+                }
+
                 _videoStudioState.value = VideoStudioState.Completed(
                     sourceUriString = currentUriString,
                     outputFilePath = result.outputFile.absolutePath,
                     durationMs = result.durationMs,
                     detectedPeopleFrames = result.detectedPeopleFrames,
                     totalFrames = result.totalFrames,
-                    savedToGallery = false
+                    savedToGallery = savedToGallery
                 )
 
                 settingsRepo.recordVideoProtected(result.detectedPeopleFrames)
-                _uiMessages.tryEmit("اكتملت معالجة الفيديو محلياً بنجاح.")
+                if (autoSaveToGallery) {
+                    if (savedToGallery) {
+                        _uiMessages.tryEmit("تم حفظ الفيديو في مجلد الأفلام بنجاح.")
+                    } else {
+                        _uiMessages.tryEmit("اكتملت المعالجة، لكن تعذر حفظ الفيديو في المعرض.")
+                    }
+                } else {
+                    _uiMessages.tryEmit("اكتملت معالجة الفيديو محلياً بنجاح.")
+                }
             } catch (e: CancellationException) {
                 val meta = runCatching { VideoProcessor.extractMetadata(appContext, uri) }.getOrNull()
                 if (meta != null) {
-                    _videoStudioState.value = VideoStudioState.Selected(
+                    val selected = VideoStudioState.Selected(
                         sourceUriString = currentUriString,
                         durationMs = meta.durationMs,
                         width = meta.width,
                         height = meta.height
                     )
+                    lastSelectedVideo = selected
+                    _videoStudioState.value = selected
                 } else {
                     _videoStudioState.value = VideoStudioState.Empty
                 }
@@ -706,6 +745,7 @@ class GhaddViewModel(
     )
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private var lastLiveVideoSettingsSignature: String? = null
+    private var lastLiveAnglesDeg: List<Float> = emptyList()
 
     private var lastLiveCameraAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastLiveCameraTtlMs = AppSettings().effectiveStaleBoxTtlMs
@@ -716,6 +756,7 @@ class GhaddViewModel(
     )
     private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
+    private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
     private var lastLiveCameraSettingsSignature: String? = null
 
     private var lastBrowserAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
@@ -741,6 +782,7 @@ class GhaddViewModel(
         liveCameraConsecutiveSkips = 0
         liveCameraConsecutiveEmpty = 0
         lastLiveCameraNormalizedRegions = emptyList()
+        lastLiveCameraAnglesDeg = emptyList()
         lastLiveCameraSettingsSignature = null
         _liveCameraRegionsCount.value = 0
         _liveCameraOverlayBitmap.value = null
@@ -782,6 +824,7 @@ class GhaddViewModel(
                     liveCameraConsecutiveSkips = 0
                     liveCameraConsecutiveEmpty = 0
                     lastLiveCameraNormalizedRegions = emptyList()
+                    lastLiveCameraAnglesDeg = emptyList()
                     _liveCameraRegionsCount.value = 0
                     _liveCameraOverlayBitmap.value = null
                 }
@@ -913,7 +956,21 @@ class GhaddViewModel(
                     lastLiveCameraNonEmptyMs = 0L
                 }
 
+                val previousCameraRegions = lastLiveCameraNormalizedRegions
+                val previousCameraAngles = lastLiveCameraAnglesDeg
+                val predictedAngles = when {
+                    predicted.isEmpty() -> emptyList()
+                    else -> PersonMotionTracker.matchAnglesToPredictedBounds(
+                        predictedBounds = predicted,
+                        detectedBounds = normalized,
+                        detectedAnglesDeg = extracted.eyeAnglesDeg,
+                        previousPredictedBounds = previousCameraRegions,
+                        previousAnglesDeg = previousCameraAngles
+                    )
+                }
+
                 lastLiveCameraNormalizedRegions = predicted
+                lastLiveCameraAnglesDeg = predictedAngles
                 val overlay = if (predicted.isEmpty()) {
                     null
                 } else {
@@ -925,6 +982,7 @@ class GhaddViewModel(
                             target = activeSettings.blurTarget,
                             intensity = activeSettings.blurIntensity,
                             trackedNormalizedRegions = predicted,
+                            trackedAnglesDeg = predictedAngles,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = false,
                             referenceGaussianStyle = true,
@@ -950,6 +1008,7 @@ class GhaddViewModel(
         lastLiveDetectorRunMs = 0L
         liveConsecutiveSkips = 0
         liveConsecutiveEmpty = 0
+        lastLiveAnglesDeg = emptyList()
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -990,6 +1049,7 @@ class GhaddViewModel(
                     lastLiveDetectorRunMs = 0L
                     liveConsecutiveSkips = 0
                     liveConsecutiveEmpty = 0
+                    lastLiveAnglesDeg = emptyList()
                     _liveVideoRegions.value = emptyList()
                     _liveVideoOverlayBitmap.value = null
                 }
@@ -1031,6 +1091,7 @@ class GhaddViewModel(
                         liveConsecutiveSkips++
                         val remaining = liveVideoTracker.pruneExpiredTracks(nowMs)
                         if (remaining.isEmpty()) {
+                            lastLiveAnglesDeg = emptyList()
                             _liveVideoRegions.value = emptyList()
                             _liveVideoOverlayBitmap.value = null
                         }
@@ -1120,6 +1181,21 @@ class GhaddViewModel(
                     lastLiveNonEmptyMs = 0L
                 }
 
+                val previousLiveRegions = _liveVideoRegions.value
+                val previousLiveAngles = lastLiveAnglesDeg
+                val predictedLiveAngles = if (predicted.isEmpty()) {
+                    emptyList()
+                } else {
+                    PersonMotionTracker.matchAnglesToPredictedBounds(
+                        predictedBounds = predicted,
+                        detectedBounds = normalized,
+                        detectedAnglesDeg = extracted.eyeAnglesDeg,
+                        previousPredictedBounds = previousLiveRegions,
+                        previousAnglesDeg = previousLiveAngles
+                    )
+                }
+                lastLiveAnglesDeg = predictedLiveAngles
+
                 val overlay = if (predicted.isEmpty()) {
                     null
                 } else {
@@ -1131,6 +1207,7 @@ class GhaddViewModel(
                             target = activeSettings.blurTarget,
                             intensity = activeSettings.blurIntensity,
                             trackedNormalizedRegions = predicted,
+                            trackedAnglesDeg = predictedLiveAngles,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = true,
                             referenceGaussianStyle = true,

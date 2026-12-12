@@ -537,7 +537,7 @@ fun GhaddAlBasarApp(
                                     onVideoSelected = viewModel::selectVideo,
                                     onScanLiveVideoFrame = viewModel::scanLiveVideoFrame,
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
-                                    onStartVideoBlur = viewModel::startVideoBlurring,
+                                    onStartVideoBlur = { viewModel.startVideoBlurring(autoSaveToGallery = true) },
                                     onCancelVideoBlur = viewModel::cancelVideoProcessing,
                                     onSaveVideo = viewModel::saveProcessedVideo,
                                     onGetShareVideoUri = viewModel::getShareVideoUri,
