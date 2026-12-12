@@ -14,6 +14,7 @@ import android.graphics.RectF
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.AnimalExclusionFilter
 import com.example.ai.BlurRenderer
+import com.example.ai.FaceMaskShape
 import com.example.ai.FrameSceneAnalyzer
 import com.example.ai.GenderPrediction
 import com.example.ai.HaloMotionTracker
@@ -2126,8 +2127,9 @@ class PersonTrackingAndBlurTest {
             style = BlurStyle.GAUSSIAN,
             target = BlurTarget.FULL_FACE,
             intensity = 0.92f,
-            tightFacialFeaturesOnly = true,
-            referenceGaussianStyle = true
+            tightFacialFeaturesOnly = false,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
         )!!
 
         // Forehead, outer cheek (~78% radius), and chin receive strong full-face coverage rather than narrow center-only blur
@@ -2148,8 +2150,9 @@ class PersonTrackingAndBlurTest {
             style = BlurStyle.GAUSSIAN,
             target = BlurTarget.FULL_FACE,
             intensity = 0.92f,
-            tightFacialFeaturesOnly = true,
-            referenceGaussianStyle = true
+            tightFacialFeaturesOnly = false,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
         )!!
         assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 76)) >= 200)
         assertTrue(Color.alpha(fallbackOverlay.getPixel(130, 164)) >= 200)
@@ -2194,8 +2197,9 @@ class PersonTrackingAndBlurTest {
             target = BlurTarget.FULL_FACE,
             intensity = 0.85f,
             grayscale = false,
-            tightFacialFeaturesOnly = true,
-            referenceGaussianStyle = true
+            tightFacialFeaturesOnly = false,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
         )!!
 
         // 1. Center overlay preserves warm skin hue (R noticeably higher than B) instead of turning into a flat gray mass
@@ -2227,12 +2231,175 @@ class PersonTrackingAndBlurTest {
             target = BlurTarget.FULL_FACE,
             intensity = 0.85f,
             grayscale = true,
-            tightFacialFeaturesOnly = true,
-            referenceGaussianStyle = true
+            tightFacialFeaturesOnly = false,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
         )!!
         val grayCenter = grayCameraOverlay.getPixel(240, 295)
         assertTrue(kotlin.math.abs(Color.red(grayCenter) - Color.green(grayCenter)) <= 2)
         assertTrue(kotlin.math.abs(Color.green(grayCenter) - Color.blue(grayCenter)) <= 2)
+    }
+
+    @Test
+    fun pickedImageAndVideoFacialFeaturesOnlyKeepsHairAndEarsClear() {
+        val width = 320
+        val height = 360
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        canvas.drawColor(Color.rgb(230, 232, 236))
+
+        // Hair cap above forehead (y: 44..94) and ears on left/right (x: 78..94 and 226..242)
+        val hairPaint = Paint().apply { color = Color.rgb(38, 28, 22) }
+        val earPaint = Paint().apply { color = Color.rgb(218, 174, 146) }
+        val skinPaint = Paint().apply { color = Color.rgb(232, 188, 158) }
+        canvas.drawOval(RectF(86f, 44f, 234f, 150f), hairPaint)
+        canvas.drawOval(RectF(78f, 130f, 98f, 178f), earPaint)
+        canvas.drawOval(RectF(222f, 130f, 242f, 178f), earPaint)
+        canvas.drawOval(RectF(96f, 86f, 224f, 246f), skinPaint)
+
+        val faceBounds = RectF(96f, 86f, 224f, 246f)
+        val facialFeaturesBounds = RectF(118f, 128f, 202f, 206f)
+        val contour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds)
+        val region = DetectedFaceRegion(
+            trackingId = 91,
+            bounds = faceBounds,
+            faceContour = contour,
+            facialFeaturesBounds = facialFeaturesBounds,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.97f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 3L,
+            faceRegions = listOf(region)
+        )
+
+        val tightOverlay = BlurRenderer.renderFilteredOverlayOnly(
+            source = source,
+            detection = detection,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.88f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        // Central facial features (eyes/nose/mouth) are firmly blurred
+        assertTrue(Color.alpha(tightOverlay.getPixel(160, 166)) >= 210)
+        // Hair above forehead and ears on both sides remain completely unblurred
+        assertEquals(0, Color.alpha(tightOverlay.getPixel(160, 68)))
+        assertEquals(0, Color.alpha(tightOverlay.getPixel(88, 154)))
+        assertEquals(0, Color.alpha(tightOverlay.getPixel(232, 154)))
+
+        // Fallback without landmark bounds also leaves hair & ears clear
+        val fallbackDetection = detection.copy(
+            faceRegions = listOf(region.copy(facialFeaturesBounds = null))
+        )
+        val fallbackTightOverlay = BlurRenderer.renderFilteredOverlayOnly(
+            source = source,
+            detection = fallbackDetection,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.88f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        assertTrue(Color.alpha(fallbackTightOverlay.getPixel(160, 166)) >= 190)
+        assertEquals(0, Color.alpha(fallbackTightOverlay.getPixel(160, 68)))
+        assertEquals(0, Color.alpha(fallbackTightOverlay.getPixel(88, 154)))
+        assertEquals(0, Color.alpha(fallbackTightOverlay.getPixel(232, 154)))
+    }
+
+    @Test
+    fun activeShieldSquareBoxMaskCoversMatchedPersonAsSquareAndLeavesOthersClear() {
+        val width = 320
+        val height = 320
+        val outBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBitmap)
+
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val srcRect = Rect()
+        val gradMatrix = Matrix()
+        val scratch = ShieldOverlayRenderer.OverlayRenderScratch()
+
+        // Rect slightly taller than wide (96x116) -> squared to ~116x116 around center (160, 160)
+        val targetRect = RectF(112f, 102f, 208f, 218f)
+        ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = targetRect,
+            viewW = width.toFloat(),
+            viewH = height.toFloat(),
+            blurredBmp = null,
+            baseColor = Color.rgb(20, 28, 32),
+            centerAlpha = 240,
+            bitmapPaint = bitmapPaint,
+            maskDstInPaint = maskDstInPaint,
+            fallbackPaint = fallbackPaint,
+            srcRect = srcRect,
+            gradMatrix = gradMatrix,
+            isHorizontalBand = false,
+            scratch = scratch,
+            useSquareBoxMask = true
+        )
+
+        // Square corners near inner bounds (radius ~58px -> box [102..218]) must be filled, unlike an oval/circle
+        assertTrue(Color.alpha(outBitmap.getPixel(160, 160)) >= 230)
+        assertTrue(Color.alpha(outBitmap.getPixel(110, 110)) >= 220)
+        assertTrue(Color.alpha(outBitmap.getPixel(210, 210)) >= 220)
+        // Pixels outside the square remain transparent
+        assertEquals(0, Color.alpha(outBitmap.getPixel(85, 160)))
+        assertEquals(0, Color.alpha(outBitmap.getPixel(160, 85)))
+
+        // Also verify BlurRenderer SQUARE_BOX + StrictPersonFilter masks matched woman & excludes man
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        Canvas(source).drawColor(Color.rgb(215, 185, 165))
+        val womanRect = RectF(40f, 80f, 130f, 184f)
+        val manRect = RectF(190f, 80f, 280f, 184f)
+        val browserDetection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(womanRect, manRect),
+            personCoveragePercent = 0,
+            detectedFacesCount = 2,
+            processingTimeMs = 2L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 1,
+                    bounds = womanRect,
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.96f
+                ),
+                DetectedFaceRegion(
+                    trackingId = 2,
+                    bounds = manRect,
+                    gender = DetectedGender.MALE,
+                    femaleConfidence = 0.03f
+                )
+            )
+        )
+        val browserOverlay = BlurRenderer.renderFilteredOverlayOnly(
+            source = source,
+            detection = browserDetection,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            style = BlurStyle.SOLID_BLACK,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            faceMaskShape = FaceMaskShape.SQUARE_BOX
+        )!!
+        assertTrue(Color.alpha(browserOverlay.getPixel(85, 132)) >= 220)
+        // Corner inside woman's squared box is covered while man's region stays completely clear
+        assertTrue(Color.alpha(browserOverlay.getPixel(48, 92)) >= 140)
+        assertEquals(0, Color.alpha(browserOverlay.getPixel(235, 132)))
     }
 }
 

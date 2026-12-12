@@ -796,24 +796,7 @@ class ScreenShieldService : Service() {
                     } else {
                         List(predictedNorm.size) { 0f }
                     }
-                    val normalizedContours: List<List<PointF>> = if (!isBand &&
-                        activeSettings.blurTarget == BlurTarget.FULL_FACE &&
-                        result.faceRegions.size == predictedNorm.size
-                    ) {
-                        val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
-                        val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
-                        result.faceRegions.map { region ->
-                            if (region.faceContour.size >= 6) {
-                                region.faceContour.map { pt ->
-                                    PointF((pt.x / fw).coerceIn(0f, 1f), (pt.y / fh).coerceIn(0f, 1f))
-                                }
-                            } else {
-                                emptyList()
-                            }
-                        }
-                    } else {
-                        emptyList()
-                    }
+                    val normalizedContours: List<List<PointF>> = emptyList()
 
                     lastRenderedStyle = activeSettings.blurStyle
                     lastRenderedIntensity = activeSettings.blurIntensity
@@ -1097,9 +1080,28 @@ object ShieldOverlayRenderer {
         isHorizontalBand: Boolean = false,
         angleDeg: Float = 0f,
         scratch: OverlayRenderScratch? = null,
-        contourPoints: List<PointF> = emptyList()
+        contourPoints: List<PointF> = emptyList(),
+        useSquareBoxMask: Boolean = false
     ) {
         val s = scratch ?: OverlayRenderScratch()
+
+        if (!isHorizontalBand && useSquareBoxMask) {
+            drawSquareBoxRegion(
+                canvas = canvas,
+                rect = rect,
+                viewW = viewW,
+                viewH = viewH,
+                blurredBmp = blurredBmp,
+                baseColor = baseColor,
+                centerAlpha = centerAlpha,
+                bitmapPaint = bitmapPaint,
+                maskDstInPaint = maskDstInPaint,
+                fallbackPaint = fallbackPaint,
+                srcRect = srcRect,
+                s = s
+            )
+            return
+        }
 
         if (!isHorizontalBand && contourPoints.size >= 6) {
             drawFeatheredContourRegion(
@@ -1350,6 +1352,73 @@ object ShieldOverlayRenderer {
             }
 
             canvas.restore()
+        } finally {
+            canvas.restoreToCount(saveCount)
+        }
+    }
+
+    private fun drawSquareBoxRegion(
+        canvas: Canvas,
+        rect: RectF,
+        viewW: Float,
+        viewH: Float,
+        blurredBmp: Bitmap?,
+        baseColor: Int,
+        centerAlpha: Int,
+        bitmapPaint: Paint,
+        maskDstInPaint: Paint,
+        fallbackPaint: Paint,
+        srcRect: Rect,
+        s: OverlayRenderScratch
+    ) {
+        if (rect.width() <= 1f || rect.height() <= 1f) return
+        val w = rect.width().coerceAtLeast(4f)
+        val h = rect.height().coerceAtLeast(4f)
+        val makeSquare = h <= w * 1.48f
+        val hw = if (makeSquare) max(w, h) * 0.5f else w * 0.5f
+        val hh = if (makeSquare) max(w, h) * 0.5f else h * 0.5f
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+
+        val maxW = if (viewW > 0f) viewW else cx + hw + 1f
+        val maxH = if (viewH > 0f) viewH else cy + hh + 1f
+        val layerRect = s.layerRect
+        layerRect.set(
+            (cx - hw).coerceAtLeast(0f),
+            (cy - hh).coerceAtLeast(0f),
+            (cx + hw).coerceAtMost(maxW),
+            (cy + hh).coerceAtMost(maxH)
+        )
+        if (layerRect.width() <= 1f || layerRect.height() <= 1f) return
+
+        val cr = (min(layerRect.width(), layerRect.height()) * 0.06f).coerceIn(2f, 12f)
+        val roundRectPath = s.roundRectPath
+        roundRectPath.reset()
+        roundRectPath.addRoundRect(layerRect, cr, cr, Path.Direction.CW)
+
+        val saveCount = canvas.saveLayer(layerRect, null)
+        try {
+            canvas.save()
+            canvas.clipPath(roundRectPath)
+            if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
+                srcRect.set(
+                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
+                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
+                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
+                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
+                )
+                canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
+            } else {
+                fallbackPaint.color = Color.argb(
+                    centerAlpha.coerceIn(0, 255),
+                    Color.red(baseColor),
+                    Color.green(baseColor),
+                    Color.blue(baseColor)
+                )
+                canvas.drawRect(layerRect, fallbackPaint)
+            }
+            canvas.restore()
+            maskDstInPaint.shader = null
         } finally {
             canvas.restoreToCount(saveCount)
         }
@@ -1639,7 +1708,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 isHorizontalBand = isBandMode,
                 angleDeg = angle,
                 scratch = renderScratch,
-                contourPoints = screenContour
+                contourPoints = screenContour,
+                useSquareBoxMask = !isBandMode
             )
         }
     }

@@ -13,6 +13,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.ads.AdConsentUiState
 import com.example.ads.AdMobManager
 import com.example.ai.BlurRenderer
+import com.example.ai.FaceMaskShape
 import com.example.ai.FrameSceneAnalyzer
 import com.example.ai.MediaStorageHelper
 import com.example.ai.PersonDetectorEngine
@@ -423,7 +424,8 @@ class GhaddViewModel(
                         intensity = activeSettings.blurIntensity,
                         grayscale = activeSettings.grayscaleBlur,
                         tightFacialFeaturesOnly = true,
-                        referenceGaussianStyle = true
+                        referenceGaussianStyle = true,
+                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
                     )
                 }
 
@@ -489,7 +491,8 @@ class GhaddViewModel(
                 intensity = activeSettings.blurIntensity,
                 grayscale = activeSettings.grayscaleBlur,
                 tightFacialFeaturesOnly = true,
-                referenceGaussianStyle = true
+                referenceGaussianStyle = true,
+                faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
             )
         }
         cachedDetection = detection
@@ -519,7 +522,8 @@ class GhaddViewModel(
                 intensity = intensity,
                 grayscale = grayscale,
                 tightFacialFeaturesOnly = true,
-                referenceGaussianStyle = true
+                referenceGaussianStyle = true,
+                faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
             )
         }
         _imageStudioState.value = current.copy(
@@ -921,8 +925,9 @@ class GhaddViewModel(
                             intensity = activeSettings.blurIntensity,
                             trackedNormalizedRegions = predicted,
                             grayscale = activeSettings.grayscaleBlur,
-                            tightFacialFeaturesOnly = true,
-                            referenceGaussianStyle = true
+                            tightFacialFeaturesOnly = false,
+                            referenceGaussianStyle = true,
+                            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
                         )
                     }
                 }
@@ -1117,7 +1122,8 @@ class GhaddViewModel(
                             trackedNormalizedRegions = predicted,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = true,
-                            referenceGaussianStyle = true
+                            referenceGaussianStyle = true,
+                            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
                         )
                     }
                 }
@@ -1319,7 +1325,8 @@ class GhaddViewModel(
                             target = activeSettings.blurTarget,
                             intensity = activeSettings.blurIntensity,
                             trackedNormalizedRegions = finalPredictedNorm,
-                            grayscale = activeSettings.grayscaleBlur
+                            grayscale = activeSettings.grayscaleBlur,
+                            faceMaskShape = FaceMaskShape.SQUARE_BOX
                         )
                     }
                 }
