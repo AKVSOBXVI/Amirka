@@ -131,7 +131,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.015f)
+            .setMinFaceSize(0.010f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -148,7 +148,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.015f)
+            .setMinFaceSize(0.010f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -161,7 +161,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.015f)
+            .setMinFaceSize(0.010f)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -174,7 +174,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.02f)
+            .setMinFaceSize(0.010f)
             .build()
         FaceDetection.getClient(options)
     }
@@ -265,7 +265,8 @@ class PersonDetectorEngine(
             srcW = bitmap.width,
             srcH = bitmap.height,
             powerProfile = powerProfile,
-            streamMode = streamMode
+            streamMode = streamMode,
+            facialFeaturesOnly = facialFeaturesOnly
         )
         val inferBitmap = if (iw != bitmap.width || ih != bitmap.height) {
             Bitmap.createScaledBitmap(bitmap, iw, ih, true)
@@ -342,16 +343,46 @@ class PersonDetectorEngine(
             val frameH = bitmap.height.coerceAtLeast(1).toFloat()
             var hasAmbiguousFemaleFallback = false
 
+            val candidates = ArrayList<MappedFaceCandidate>(max(faces.size, 4))
             for (face in faces) {
-                val baseRegion = mapMlKitFace(face, invScaleX, invScaleY, frameW, frameH)
-                val landmarksCoherent = hasCoherentFacialLandmarks(face, baseRegion, invScaleX, invScaleY)
+                val mapped = mapMlKitFace(face, invScaleX, invScaleY, frameW, frameH)
+                val coherent = hasCoherentFacialLandmarks(face, mapped, invScaleX, invScaleY)
+                candidates.add(
+                    MappedFaceCandidate(
+                        region = mapped,
+                        inferFaceWidthPx = face.boundingBox.width().toFloat(),
+                        landmarksCoherent = coherent,
+                        featurePointCount = mapped.facialFeaturesContour.size
+                    )
+                )
+            }
+
+            if (facialFeaturesOnly) {
+                augmentWithDistantMultiScaleFaces(
+                    bitmap = bitmap,
+                    streamMode = streamMode,
+                    powerProfile = powerProfile,
+                    observationLevel = aiObservationLevel,
+                    candidates = candidates
+                )
+                refineCandidatesWithUpscaledLandmarks(
+                    bitmap = bitmap,
+                    streamMode = streamMode,
+                    powerProfile = powerProfile,
+                    candidates = candidates
+                )
+            }
+
+            for (candidate in candidates) {
+                val baseRegion = candidate.region
+                val landmarksCoherent = candidate.landmarksCoherent
                 val normRect = RectF(
                     (baseRegion.bounds.left / frameW).coerceIn(0f, 1f),
                     (baseRegion.bounds.top / frameH).coerceIn(0f, 1f),
                     (baseRegion.bounds.right / frameW).coerceIn(0f, 1f),
                     (baseRegion.bounds.bottom / frameH).coerceIn(0f, 1f)
                 )
-                val trackingId = if (streamMode) face.trackingId else null
+                val trackingId = if (streamMode) baseRegion.trackingId else null
                 val spatialSeed = if (streamMode) findSpatialSnapshot(normRect, nowMs) else null
 
                 val cachedHuman = if (streamMode) {
@@ -584,13 +615,13 @@ class PersonDetectorEngine(
             }
 
             // Closed-world body/attire/spatial fallback when face moves too far, turns away, or shrinks
-            if (faces.isEmpty() &&
+            if (candidates.isEmpty() &&
                 personFilter == PersonFilter.WOMEN_AND_MEN &&
                 silhouetteFallbackWhenNoFaces &&
                 rawMaskBitmap == null
             ) {
                 ensureBodyMaskComputed()
-            } else if (faces.isEmpty() &&
+            } else if (candidates.isEmpty() &&
                 personFilter != PersonFilter.WOMEN_AND_MEN &&
                 subjectSpeciesFilter != null &&
                 (silhouetteFallbackWhenNoFaces || target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
@@ -740,7 +771,7 @@ class PersonDetectorEngine(
                         )
                         limbRegions.addAll(extractedForPerson)
                     }
-                } else if (faces.isEmpty() && personFilter == PersonFilter.WOMEN_AND_MEN) {
+                } else if (candidates.isEmpty() && personFilter == PersonFilter.WOMEN_AND_MEN) {
                     // Faceless full-body or visible-limbs photo under WOMEN_AND_MEN: confirm human subject first
                     ensureBodyMaskComputed()
                     val mask = rawMaskBitmap
@@ -916,44 +947,12 @@ class PersonDetectorEngine(
             }
         }
 
-        val contourLimitRect = if (contourPts.size >= 6) {
-            RectF(
-                contourPts.minOf { it.x },
-                contourPts.minOf { it.y },
-                contourPts.maxOf { it.x },
-                contourPts.maxOf { it.y }
-            )
-        } else {
-            RectF(
-                bounds.left + bounds.width() * 0.06f,
-                bounds.top + bounds.height() * 0.08f,
-                bounds.right - bounds.width() * 0.06f,
-                bounds.bottom - bounds.height() * 0.03f
-            )
-        }
-
-        val facialFeaturesBounds = if (featurePoints.size >= 4) {
-            val fMinX = featurePoints.minOf { it.x }
-            val fMaxX = featurePoints.maxOf { it.x }
-            val fMinY = featurePoints.minOf { it.y }
-            val fMaxY = featurePoints.maxOf { it.y }
-            val fw = (fMaxX - fMinX).coerceAtLeast(bounds.width() * 0.45f)
-            val fh = (fMaxY - fMinY).coerceAtLeast(bounds.height() * 0.45f)
-            val padX = fw * 0.14f
-            val padTop = fh * 0.10f
-            val padBottom = fh * 0.16f
-            val rawLeft = (fMinX - padX).coerceAtLeast(contourLimitRect.left + contourLimitRect.width() * 0.02f)
-            val rawTop = (fMinY - padTop).coerceAtLeast(contourLimitRect.top + contourLimitRect.height() * 0.04f)
-            val rawRight = (fMaxX + padX).coerceAtMost(contourLimitRect.right - contourLimitRect.width() * 0.02f)
-            val rawBottom = (fMaxY + padBottom).coerceAtMost(contourLimitRect.bottom - contourLimitRect.height() * 0.01f)
-            if (rawRight > rawLeft + 6f && rawBottom > rawTop + 6f) {
-                RectF(rawLeft, rawTop, rawRight, rawBottom)
-            } else {
-                contourLimitRect
-            }
-        } else {
-            null
-        }
+        val envelope = buildFacialFeaturesEnvelope(
+            faceBounds = bounds,
+            faceContour = contourPts,
+            featurePoints = featurePoints,
+            headEulerAngleZ = tiltFromEyes.coerceIn(-45f, 45f)
+        )
 
         return DetectedFaceRegion(
             trackingId = face.trackingId,
@@ -965,8 +964,258 @@ class PersonDetectorEngine(
             eyeHeight = eyeHeight,
             headEulerAngleZ = tiltFromEyes.coerceIn(-45f, 45f),
             headEulerAngleY = face.headEulerAngleY,
-            facialFeaturesBounds = facialFeaturesBounds
+            facialFeaturesBounds = envelope.bounds,
+            facialFeaturesContour = envelope.contour
         )
+    }
+
+    private data class MappedFaceCandidate(
+        val region: DetectedFaceRegion,
+        val inferFaceWidthPx: Float,
+        val landmarksCoherent: Boolean,
+        val featurePointCount: Int
+    )
+
+    private suspend fun augmentWithDistantMultiScaleFaces(
+        bitmap: Bitmap,
+        streamMode: Boolean,
+        powerProfile: PowerProfile,
+        observationLevel: AiObservationLevel,
+        candidates: MutableList<MappedFaceCandidate>
+    ) {
+        val bw = bitmap.width
+        val bh = bitmap.height
+        if (bw < 240 || bh < 240) return
+        if (streamMode && (observationLevel == AiObservationLevel.FAST_RESPONSE || candidates.isNotEmpty())) return
+        if (!streamMode && observationLevel == AiObservationLevel.FAST_RESPONSE && candidates.isNotEmpty()) return
+
+        val tileNormRects = if (streamMode) {
+            listOf(RectF(0.12f, 0.04f, 0.88f, 0.68f))
+        } else if (observationLevel == AiObservationLevel.HUMAN_PRECISION || candidates.isEmpty()) {
+            listOf(
+                RectF(0.14f, 0.04f, 0.86f, 0.64f),
+                RectF(0.00f, 0.00f, 0.56f, 0.58f),
+                RectF(0.44f, 0.00f, 1.00f, 0.58f),
+                RectF(0.00f, 0.42f, 0.56f, 1.00f),
+                RectF(0.44f, 0.42f, 1.00f, 1.00f)
+            )
+        } else {
+            listOf(RectF(0.14f, 0.04f, 0.86f, 0.64f))
+        }
+
+        val minTileInferSide = when {
+            streamMode -> 720
+            powerProfile == PowerProfile.HIGH_PRECISION -> 960
+            else -> 800
+        }
+        val frameW = bw.toFloat()
+        val frameH = bh.toFloat()
+
+        for (normTile in tileNormRects) {
+            val left = (normTile.left * frameW).roundToInt().coerceIn(0, bw - 1)
+            val top = (normTile.top * frameH).roundToInt().coerceIn(0, bh - 1)
+            val right = (normTile.right * frameW).roundToInt().coerceIn(left + 1, bw)
+            val bottom = (normTile.bottom * frameH).roundToInt().coerceIn(top + 1, bh)
+            val tw = right - left
+            val th = bottom - top
+            if (tw < 96 || th < 96) continue
+
+            val cropped = runCatching { Bitmap.createBitmap(bitmap, left, top, tw, th) }.getOrNull() ?: continue
+            val tileMax = max(tw, th)
+            val upScale = if (tileMax < minTileInferSide) {
+                (minTileInferSide.toFloat() / tileMax.toFloat()).coerceIn(1f, 2.5f)
+            } else {
+                1f
+            }
+            val scaledW = max(96, (tw * upScale).roundToInt())
+            val scaledH = max(96, (th * upScale).roundToInt())
+            val inferTile = if (scaledW != tw || scaledH != th) {
+                Bitmap.createScaledBitmap(cropped, scaledW, scaledH, true)
+            } else {
+                cropped
+            }
+
+            try {
+                val tileFaces = runCatching {
+                    accurateFaceDetector.process(InputImage.fromBitmap(inferTile, 0)).awaitResult()
+                }.getOrDefault(emptyList())
+                val tileInvX = tw.toFloat() / inferTile.width.coerceAtLeast(1).toFloat()
+                val tileInvY = th.toFloat() / inferTile.height.coerceAtLeast(1).toFloat()
+
+                for (tileFace in tileFaces) {
+                    val mappedLocal = mapMlKitFace(tileFace, tileInvX, tileInvY, tw.toFloat(), th.toFloat())
+                    val mappedFull = offsetRegion(mappedLocal, left.toFloat(), top.toFloat(), frameW, frameH)
+                    val coherent = hasCoherentFacialLandmarks(tileFace, mappedLocal, tileInvX, tileInvY)
+                    val overlapIdx = findOverlappingCandidateIndex(candidates, mappedFull.bounds)
+                    if (overlapIdx < 0) {
+                        candidates.add(
+                            MappedFaceCandidate(
+                                region = mappedFull,
+                                inferFaceWidthPx = tileFace.boundingBox.width().toFloat(),
+                                landmarksCoherent = coherent,
+                                featurePointCount = mappedFull.facialFeaturesContour.size
+                            )
+                        )
+                    } else {
+                        val existing = candidates[overlapIdx]
+                        if (existing.region.facialFeaturesContour.size < mappedFull.facialFeaturesContour.size &&
+                            (mappedFull.leftEyeCenter != null || existing.region.leftEyeCenter == null)
+                        ) {
+                            candidates[overlapIdx] = existing.copy(
+                                region = mappedFull.copy(trackingId = existing.region.trackingId),
+                                inferFaceWidthPx = max(existing.inferFaceWidthPx, tileFace.boundingBox.width().toFloat()),
+                                landmarksCoherent = coherent || existing.landmarksCoherent,
+                                featurePointCount = mappedFull.facialFeaturesContour.size
+                            )
+                        }
+                    }
+                }
+            } finally {
+                if (inferTile !== cropped && !inferTile.isRecycled) inferTile.recycle()
+                if (!cropped.isRecycled) cropped.recycle()
+            }
+        }
+    }
+
+    private suspend fun refineCandidatesWithUpscaledLandmarks(
+        bitmap: Bitmap,
+        streamMode: Boolean,
+        powerProfile: PowerProfile,
+        candidates: MutableList<MappedFaceCandidate>
+    ) {
+        if (candidates.isEmpty()) return
+        val bw = bitmap.width.toFloat()
+        val bh = bitmap.height.toFloat()
+        val targetCropSide = if (!streamMode) 288 else 240
+        val maxRefinements = if (streamMode) 4 else candidates.size
+        var refinedCount = 0
+
+        for (i in candidates.indices) {
+            if (refinedCount >= maxRefinements) break
+            val c = candidates[i]
+            val missingFineLandmarks = c.region.facialFeaturesContour.size < 6 ||
+                c.region.facialFeaturesBounds == null ||
+                c.region.leftEyeCenter == null ||
+                c.region.rightEyeCenter == null
+            val isSmallDistantFace = c.inferFaceWidthPx < 115f
+            if (!missingFineLandmarks && !isSmallDistantFace) continue
+            if (streamMode && powerProfile == PowerProfile.BATTERY_SAVER && !missingFineLandmarks) continue
+
+            val b = c.region.bounds
+            val fw = b.width().coerceAtLeast(12f)
+            val fh = b.height().coerceAtLeast(12f)
+            val cropRect = RectF(
+                (b.left - fw * 0.36f).coerceIn(0f, bw),
+                (b.top - fh * 0.34f).coerceIn(0f, bh),
+                (b.right + fw * 0.36f).coerceIn(0f, bw),
+                (b.bottom + fh * 0.32f).coerceIn(0f, bh)
+            )
+            val rawCrop = extractRectCrop(bitmap, cropRect) ?: continue
+            val cropMax = max(rawCrop.width, rawCrop.height).coerceAtLeast(1)
+            val scale = targetCropSide.toFloat() / cropMax.toFloat()
+            val upW = max(64, (rawCrop.width * scale).roundToInt())
+            val upH = max(64, (rawCrop.height * scale).roundToInt())
+            val upCrop = if (upW != rawCrop.width || upH != rawCrop.height) {
+                Bitmap.createScaledBitmap(rawCrop, upW, upH, true)
+            } else {
+                rawCrop
+            }
+
+            try {
+                refinedCount++
+                val cropFaces = runCatching {
+                    accurateFaceDetector.process(InputImage.fromBitmap(upCrop, 0)).awaitResult()
+                }.getOrDefault(emptyList())
+                if (cropFaces.isEmpty()) continue
+
+                val invX = rawCrop.width.toFloat() / upCrop.width.coerceAtLeast(1).toFloat()
+                val invY = rawCrop.height.toFloat() / upCrop.height.coerceAtLeast(1).toFloat()
+                val originX = cropRect.left.roundToInt().toFloat()
+                val originY = cropRect.top.roundToInt().toFloat()
+
+                val bestMatch = cropFaces
+                    .map { f ->
+                        val local = mapMlKitFace(f, invX, invY, rawCrop.width.toFloat(), rawCrop.height.toFloat())
+                        val full = offsetRegion(local, originX, originY, bw, bh)
+                        Triple(f, local, full)
+                    }
+                    .maxByOrNull { (_, _, full) -> rectIoU(full.bounds, b) }
+                    ?: continue
+
+                val (rawFace, localRegion, fullRegion) = bestMatch
+                if (rectIoU(fullRegion.bounds, b) < 0.25f) continue
+
+                val improved = fullRegion.facialFeaturesContour.size >= max(6, c.region.facialFeaturesContour.size) ||
+                    (fullRegion.leftEyeCenter != null && fullRegion.rightEyeCenter != null &&
+                        (c.region.leftEyeCenter == null || c.region.rightEyeCenter == null))
+                if (improved) {
+                    val coherent = hasCoherentFacialLandmarks(rawFace, localRegion, invX, invY)
+                    candidates[i] = c.copy(
+                        region = fullRegion.copy(trackingId = c.region.trackingId),
+                        inferFaceWidthPx = rawFace.boundingBox.width().toFloat(),
+                        landmarksCoherent = coherent || c.landmarksCoherent,
+                        featurePointCount = fullRegion.facialFeaturesContour.size
+                    )
+                }
+            } finally {
+                if (upCrop !== rawCrop && !upCrop.isRecycled) upCrop.recycle()
+                if (!rawCrop.isRecycled) rawCrop.recycle()
+            }
+        }
+    }
+
+    private fun offsetRegion(
+        region: DetectedFaceRegion,
+        dx: Float,
+        dy: Float,
+        frameW: Float,
+        frameH: Float
+    ): DetectedFaceRegion {
+        fun shiftPt(pt: PointF) = PointF(
+            (pt.x + dx).coerceIn(0f, frameW),
+            (pt.y + dy).coerceIn(0f, frameH)
+        )
+        fun shiftRect(r: RectF) = RectF(
+            (r.left + dx).coerceIn(0f, frameW),
+            (r.top + dy).coerceIn(0f, frameH),
+            (r.right + dx).coerceIn(0f, frameW),
+            (r.bottom + dy).coerceIn(0f, frameH)
+        )
+        return region.copy(
+            bounds = shiftRect(region.bounds),
+            faceContour = region.faceContour.map(::shiftPt),
+            leftEyeCenter = region.leftEyeCenter?.let(::shiftPt),
+            rightEyeCenter = region.rightEyeCenter?.let(::shiftPt),
+            facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
+            facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)
+        )
+    }
+
+    private fun findOverlappingCandidateIndex(
+        candidates: List<MappedFaceCandidate>,
+        box: RectF
+    ): Int {
+        for (i in candidates.indices) {
+            val existing = candidates[i].region.bounds
+            if (rectIoU(existing, box) >= 0.30f) return i
+            if (existing.contains(box.centerX(), box.centerY()) &&
+                min(existing.width(), box.width()) / max(1f, max(existing.width(), box.width())) >= 0.55f
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun rectIoU(a: RectF, b: RectF): Float {
+        val il = max(a.left, b.left)
+        val it = max(a.top, b.top)
+        val ir = min(a.right, b.right)
+        val ib = min(a.bottom, b.bottom)
+        if (ir <= il || ib <= it) return 0f
+        val inter = (ir - il) * (ib - it)
+        val union = a.width() * a.height() + b.width() * b.height() - inter
+        return if (union <= 0f) 0f else inter / union
     }
 
     private fun hasCoherentFacialLandmarks(
@@ -1497,20 +1746,152 @@ class PersonDetectorEngine(
             )
         }
 
+        data class FacialFeaturesEnvelope(
+            val bounds: RectF?,
+            val contour: List<PointF>
+        )
+
+        internal fun buildFacialFeaturesEnvelope(
+            faceBounds: RectF,
+            faceContour: List<PointF>,
+            featurePoints: List<PointF>,
+            headEulerAngleZ: Float = 0f
+        ): FacialFeaturesEnvelope {
+            if (featurePoints.size < 4) {
+                return FacialFeaturesEnvelope(bounds = null, contour = emptyList())
+            }
+            val contourLimitRect = if (faceContour.size >= 6) {
+                RectF(
+                    faceContour.minOf { it.x },
+                    faceContour.minOf { it.y },
+                    faceContour.maxOf { it.x },
+                    faceContour.maxOf { it.y }
+                )
+            } else {
+                RectF(
+                    faceBounds.left + faceBounds.width() * 0.07f,
+                    faceBounds.top + faceBounds.height() * 0.09f,
+                    faceBounds.right - faceBounds.width() * 0.07f,
+                    faceBounds.bottom - faceBounds.height() * 0.04f
+                )
+            }
+
+            // Inner safe bounds that keep hairline above forehead, ears on sides, and neck below chin strictly outside
+            val safeLeft = contourLimitRect.left + contourLimitRect.width() * 0.055f
+            val safeTop = contourLimitRect.top + contourLimitRect.height() * 0.07f
+            val safeRight = contourLimitRect.right - contourLimitRect.width() * 0.055f
+            val safeBottom = contourLimitRect.bottom - contourLimitRect.height() * 0.03f
+
+            val fMinX = featurePoints.minOf { it.x }
+            val fMaxX = featurePoints.maxOf { it.x }
+            val fMinY = featurePoints.minOf { it.y }
+            val fMaxY = featurePoints.maxOf { it.y }
+            val fw = (fMaxX - fMinX).coerceAtLeast(faceBounds.width() * 0.42f)
+            val fh = (fMaxY - fMinY).coerceAtLeast(faceBounds.height() * 0.42f)
+            val padX = fw * 0.12f
+            val padTop = fh * 0.10f
+            val padBottom = fh * 0.14f
+
+            val rawLeft = (fMinX - padX).coerceAtLeast(safeLeft)
+            val rawTop = (fMinY - padTop).coerceAtLeast(safeTop)
+            val rawRight = (fMaxX + padX).coerceAtMost(safeRight)
+            val rawBottom = (fMaxY + padBottom).coerceAtMost(safeBottom)
+            val envBounds = if (rawRight > rawLeft + 6f && rawBottom > rawTop + 6f) {
+                RectF(rawLeft, rawTop, rawRight, rawBottom)
+            } else {
+                contourLimitRect
+            }
+
+            val hull = buildConvexHull(featurePoints)
+            val envContour = if (hull.size >= 6) {
+                val hcx = hull.map { it.x }.average().toFloat()
+                val hcy = hull.map { it.y }.average().toFloat()
+                hull.map { pt ->
+                    val dx = pt.x - hcx
+                    val dy = pt.y - hcy
+                    val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                    val ux = dx / dist
+                    val uy = dy / dist
+                    val ex = pt.x + ux * padX
+                    val ey = pt.y + uy * (if (dy < 0f) padTop else padBottom)
+                    PointF(
+                        ex.coerceIn(envBounds.left, envBounds.right),
+                        ey.coerceIn(envBounds.top, envBounds.bottom)
+                    )
+                }
+            } else {
+                BlurRenderer.buildAnatomicalFaceContourPoints(
+                    bounds = envBounds,
+                    headEulerAngleZ = headEulerAngleZ
+                )
+            }
+            return FacialFeaturesEnvelope(bounds = envBounds, contour = envContour)
+        }
+
+        private fun buildConvexHull(points: List<PointF>): List<PointF> {
+            if (points.size < 3) return points
+            val sorted = points.sortedWith(compareBy<PointF> { it.x }.thenBy { it.y })
+            fun cross(o: PointF, a: PointF, b: PointF): Float =
+                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+
+            val lower = ArrayList<PointF>(sorted.size)
+            for (p in sorted) {
+                while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], p) <= 0f) {
+                    lower.removeAt(lower.size - 1)
+                }
+                lower.add(p)
+            }
+            val upper = ArrayList<PointF>(sorted.size)
+            for (i in sorted.indices.reversed()) {
+                val p = sorted[i]
+                while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], p) <= 0f) {
+                    upper.removeAt(upper.size - 1)
+                }
+                upper.add(p)
+            }
+            lower.removeAt(lower.size - 1)
+            upper.removeAt(upper.size - 1)
+            lower.addAll(upper)
+            return lower
+        }
+
         fun computeInferenceDimensions(
             srcW: Int,
             srcH: Int,
             powerProfile: PowerProfile,
-            streamMode: Boolean
+            streamMode: Boolean,
+            facialFeaturesOnly: Boolean = false
         ): Pair<Int, Int> {
             val safeW = srcW.coerceAtLeast(1)
             val safeH = srcH.coerceAtLeast(1)
-            if (!streamMode) return safeW to safeH
+            if (!streamMode) {
+                if (facialFeaturesOnly) {
+                    val targetMinSide = when (powerProfile) {
+                        PowerProfile.HIGH_PRECISION -> 1280
+                        PowerProfile.BALANCED -> 1080
+                        PowerProfile.BATTERY_SAVER -> 860
+                    }
+                    val srcMax = max(safeW, safeH)
+                    if (srcMax in 64 until targetMinSide) {
+                        val upScale = (targetMinSide.toFloat() / srcMax.toFloat()).coerceAtMost(2.2f)
+                        return max(64, (safeW * upScale).roundToInt()) to max(64, (safeH * upScale).roundToInt())
+                    }
+                }
+                return safeW to safeH
+            }
 
-            val maxInferSide = when (powerProfile) {
-                PowerProfile.HIGH_PRECISION -> 720
-                PowerProfile.BALANCED -> 540
-                PowerProfile.BATTERY_SAVER -> 420
+            val maxInferSide = if (facialFeaturesOnly) {
+                when (powerProfile) {
+                    PowerProfile.HIGH_PRECISION -> 960
+                    PowerProfile.BALANCED -> 768
+                    PowerProfile.BATTERY_SAVER -> 560
+                }
+            } else {
+                when (powerProfile) {
+                    PowerProfile.HIGH_PRECISION -> 720
+                    PowerProfile.BALANCED -> 540
+                    PowerProfile.BATTERY_SAVER -> 420
+                }
             }
             val srcMax = max(safeW, safeH)
             if (srcMax <= maxInferSide) return safeW to safeH

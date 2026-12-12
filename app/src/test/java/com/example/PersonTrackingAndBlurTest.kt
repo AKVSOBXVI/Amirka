@@ -2401,6 +2401,184 @@ class PersonTrackingAndBlurTest {
         assertTrue(Color.alpha(browserOverlay.getPixel(48, 92)) >= 140)
         assertEquals(0, Color.alpha(browserOverlay.getPixel(235, 132)))
     }
+
+    @Test
+    fun detectLandmarksFirstBuildsConvexFeatureContourExcludingHairEarsAndNeckAndBlursDirectly() {
+        val width = 320
+        val height = 380
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val bgColor = Color.rgb(42, 54, 72)
+        val hairColor = Color.rgb(28, 22, 18)
+        val earColor = Color.rgb(212, 166, 138)
+        val neckColor = Color.rgb(210, 164, 136)
+        val faceColor = Color.rgb(232, 186, 154)
+
+        canvas.drawColor(bgColor)
+        canvas.drawRect(136f, 250f, 184f, 320f, Paint().apply { color = neckColor })
+        canvas.drawOval(RectF(80f, 44f, 240f, 172f), Paint().apply { color = hairColor })
+        canvas.drawOval(RectF(74f, 146f, 94f, 198f), Paint().apply { color = earColor })
+        canvas.drawOval(RectF(226f, 146f, 246f, 198f), Paint().apply { color = earColor })
+
+        val faceBounds = RectF(94f, 88f, 226f, 254f)
+        val outerContour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds)
+        val facePath = android.graphics.Path()
+        BlurRenderer.buildSmoothClosedContourPath(outerContour, faceBounds.centerX(), faceBounds.centerY(), 1f, 1f, facePath)
+        canvas.drawPath(facePath, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = faceColor })
+
+        // Distinct inner facial landmarks: eyebrows, eyes, nose, cheeks, lips
+        canvas.drawRect(118f, 130f, 146f, 135f, Paint().apply { color = Color.rgb(25, 20, 18) })
+        canvas.drawRect(174f, 130f, 202f, 135f, Paint().apply { color = Color.rgb(25, 20, 18) })
+        canvas.drawCircle(132f, 148f, 6f, Paint().apply { color = Color.rgb(18, 18, 22) })
+        canvas.drawCircle(188f, 148f, 6f, Paint().apply { color = Color.rgb(18, 18, 22) })
+        canvas.drawRect(154f, 152f, 166f, 182f, Paint().apply { color = Color.rgb(198, 148, 120) })
+        canvas.drawRect(138f, 200f, 182f, 212f, Paint().apply { color = Color.rgb(168, 52, 62) })
+
+        val detectedFeaturePoints = listOf(
+            PointF(118f, 130f), PointF(132f, 128f), PointF(146f, 132f), // left eyebrow
+            PointF(174f, 132f), PointF(188f, 128f), PointF(202f, 130f), // right eyebrow
+            PointF(122f, 148f), PointF(142f, 148f),                       // left eye
+            PointF(178f, 148f), PointF(198f, 148f),                       // right eye
+            PointF(160f, 150f), PointF(152f, 180f), PointF(168f, 180f),   // nose
+            PointF(124f, 178f), PointF(196f, 178f),                       // cheeks
+            PointF(138f, 204f), PointF(160f, 212f), PointF(182f, 204f)    // mouth
+        )
+
+        val envelope = PersonDetectorEngine.buildFacialFeaturesEnvelope(
+            faceBounds = faceBounds,
+            faceContour = outerContour,
+            featurePoints = detectedFeaturePoints
+        )
+        assertNotNull(envelope.bounds)
+        assertTrue(envelope.contour.size >= 6)
+
+        val region = DetectedFaceRegion(
+            trackingId = 101,
+            bounds = faceBounds,
+            faceContour = outerContour,
+            leftEyeCenter = PointF(132f, 148f),
+            rightEyeCenter = PointF(188f, 148f),
+            facialFeaturesBounds = envelope.bounds,
+            facialFeaturesContour = envelope.contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(region)
+        )
+
+        val blurred = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            grayscale = false,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )
+
+        // Eyes, nose, and mouth landmarks are obscured cleanly
+        assertNotEquals(Color.rgb(18, 18, 22), blurred.getPixel(132, 148))
+        assertNotEquals(Color.rgb(18, 18, 22), blurred.getPixel(188, 148))
+        assertNotEquals(Color.rgb(168, 52, 62), blurred.getPixel(160, 206))
+
+        // Hair above forehead, ears on both sides, neck below chin, and background remain completely untouched
+        assertEquals(hairColor, blurred.getPixel(160, 68))
+        assertEquals(earColor, blurred.getPixel(84, 172))
+        assertEquals(earColor, blurred.getPixel(236, 172))
+        assertEquals(neckColor, blurred.getPixel(160, 280))
+        assertEquals(bgColor, blurred.getPixel(20, 20))
+    }
+
+    @Test
+    fun distantSmallFaceInferenceDimensionsUpscaleWhenFacialFeaturesOnlyEnabled() {
+        // Modest 640x480 photo in facialFeaturesOnly mode upscales smoothly to detect small/distant faces
+        val (upW, upH) = PersonDetectorEngine.computeInferenceDimensions(
+            srcW = 640,
+            srcH = 480,
+            powerProfile = PowerProfile.HIGH_PRECISION,
+            streamMode = false,
+            facialFeaturesOnly = true
+        )
+        assertTrue("Expected upscaled width > 640 for distant faces, got $upW", upW > 900)
+        assertTrue("Expected aspect ratio preserved, got ${upW}x$upH", kotlin.math.abs((upW.toFloat() / upH.toFloat()) - (640f / 480f)) < 0.03f)
+
+        // Streamed video in facialFeaturesOnly mode retains higher resolution cap (up to 960px on HIGH_PRECISION)
+        val (vidW, vidH) = PersonDetectorEngine.computeInferenceDimensions(
+            srcW = 1280,
+            srcH = 720,
+            powerProfile = PowerProfile.HIGH_PRECISION,
+            streamMode = true,
+            facialFeaturesOnly = true
+        )
+        assertEquals(960, vidW)
+        assertEquals(540, vidH)
+
+        // Tiny distant face (28x34px inside 960x640 frame) still builds landmark envelope & blurs facial features
+        val distantFaceBounds = RectF(460f, 180f, 488f, 214f)
+        val distantFeaturePts = listOf(
+            PointF(466f, 190f), PointF(471f, 189f),
+            PointF(477f, 189f), PointF(482f, 190f),
+            PointF(468f, 194f), PointF(480f, 194f),
+            PointF(474f, 200f), PointF(470f, 206f), PointF(478f, 206f)
+        )
+        val envelope = PersonDetectorEngine.buildFacialFeaturesEnvelope(
+            faceBounds = distantFaceBounds,
+            faceContour = emptyList(),
+            featurePoints = distantFeaturePts
+        )
+        assertNotNull(envelope.bounds)
+        assertTrue(envelope.contour.size >= 6)
+
+        val scene = Bitmap.createBitmap(960, 640, Bitmap.Config.ARGB_8888)
+        Canvas(scene).apply {
+            drawColor(Color.rgb(60, 82, 98))
+            drawRect(distantFaceBounds, Paint().apply { color = Color.rgb(228, 182, 152) })
+            drawCircle(470f, 194f, 2.5f, Paint().apply { color = Color.rgb(20, 20, 24) })
+            drawCircle(478f, 194f, 2.5f, Paint().apply { color = Color.rgb(20, 20, 24) })
+        }
+        val distantOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = scene,
+            detection = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(distantFaceBounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 2L,
+                faceRegions = listOf(
+                    DetectedFaceRegion(
+                        trackingId = 303,
+                        bounds = distantFaceBounds,
+                        leftEyeCenter = PointF(470f, 194f),
+                        rightEyeCenter = PointF(478f, 194f),
+                        facialFeaturesBounds = envelope.bounds,
+                        facialFeaturesContour = envelope.contour,
+                        gender = DetectedGender.FEMALE,
+                        femaleConfidence = 0.95f
+                    )
+                )
+            ),
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            grayscale = true,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        val distantCenter = distantOverlay.getPixel(474, 197)
+        assertTrue(Color.alpha(distantCenter) >= 210)
+        assertTrue(kotlin.math.abs(Color.red(distantCenter) - Color.green(distantCenter)) <= 3)
+        // Nearby background outside distant face stays transparent
+        assertEquals(0, Color.alpha(distantOverlay.getPixel(430, 197)))
+    }
 }
 
 

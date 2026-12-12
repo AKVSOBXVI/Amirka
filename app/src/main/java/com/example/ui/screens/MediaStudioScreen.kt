@@ -1248,6 +1248,11 @@ private fun VideoStudioContent(
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 3L).coerceIn(20L, 48L),
+                                maxCaptureSide = when (settings.powerProfile) {
+                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 840
+                                    com.example.domain.model.PowerProfile.BALANCED -> 680
+                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 520
+                                },
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
                                 onResetTracking = onResetLiveVideoTracking
@@ -1354,6 +1359,7 @@ private fun LiveTrackedVideoPreviewBox(
     liveTrackingEnabled: Boolean,
     overlayBitmap: Bitmap?,
     scanIntervalMs: Long,
+    maxCaptureSide: Int = 680,
     canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit
@@ -1401,11 +1407,16 @@ private fun LiveTrackedVideoPreviewBox(
         }
     }
 
-    LaunchedEffect(liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs) {
+    LaunchedEffect(liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide) {
         val tv = textureViewRef ?: return@LaunchedEffect
         while (isActive && liveTrackingEnabled && isPlaying) {
             if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
-                val frame = runCatching { tv.getBitmap(360, 240) }.getOrNull()
+                val rawW = tv.width.coerceAtLeast(360)
+                val rawH = tv.height.coerceAtLeast(240)
+                val capScale = (maxCaptureSide.toFloat() / maxOf(rawW, rawH).toFloat()).coerceAtMost(1f)
+                val capW = (rawW * capScale).roundToInt().coerceAtLeast(480)
+                val capH = (rawH * capScale).roundToInt().coerceAtLeast(300)
+                val frame = runCatching { tv.getBitmap(capW, capH) }.getOrNull()
                 if (frame != null) {
                     onScanFrame(frame)
                 }

@@ -589,6 +589,35 @@ object BlurRenderer {
                 drawSquareBoxMask(canvas, region.bounds, scratch)
             }
             FaceMaskShape.FACIAL_FEATURES_TIGHT -> {
+                val featuresContour = region.facialFeaturesContour
+                if (featuresContour.size >= 6) {
+                    var minX = Float.MAX_VALUE
+                    var maxX = -Float.MAX_VALUE
+                    var minY = Float.MAX_VALUE
+                    var maxY = -Float.MAX_VALUE
+                    for (pt in featuresContour) {
+                        if (pt.x < minX) minX = pt.x
+                        if (pt.x > maxX) maxX = pt.x
+                        if (pt.y < minY) minY = pt.y
+                        if (pt.y > maxY) maxY = pt.y
+                    }
+                    val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.42f)
+                    val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.42f)
+                    val cx = (minX + maxX) * 0.5f
+                    val cy = (minY + maxY) * 0.5f
+                    drawFeatheredFaceContourPath(
+                        canvas = canvas,
+                        contour = featuresContour,
+                        cx = cx,
+                        cy = cy,
+                        contourW = cw,
+                        contourH = ch,
+                        outerScale = 1.00f,
+                        featherRatio = 0.19f,
+                        scratch = scratch
+                    )
+                    return
+                }
                 val featuresRect = region.facialFeaturesBounds
                 if (featuresRect != null && featuresRect.width() >= 6f && featuresRect.height() >= 6f) {
                     val anatomical = buildAnatomicalFaceContourPoints(
@@ -631,7 +660,7 @@ object BlurRenderer {
                         cy = cy,
                         contourW = cw,
                         contourH = ch,
-                        outerScale = 0.80f,
+                        outerScale = 0.78f,
                         featherRatio = 0.18f,
                         scratch = scratch
                     )
@@ -642,7 +671,7 @@ object BlurRenderer {
                     b.left + b.width() * 0.14f,
                     b.top + b.height() * 0.15f,
                     b.right - b.width() * 0.14f,
-                    b.bottom - b.height() * 0.08f
+                    b.bottom - b.height() * 0.10f
                 )
                 val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else b
                 val anatomical = buildAnatomicalFaceContourPoints(

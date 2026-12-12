@@ -264,7 +264,8 @@ object VideoProcessor {
                             silhouetteFallbackWhenNoFaces = hadTrackedBefore && !settings.immediateClearOnAbsence,
                             aiObservationLevel = settings.aiObservationLevel,
                             confidenceThreshold = settings.confidenceThreshold,
-                            immediateClearOnAbsence = settings.immediateClearOnAbsence
+                            immediateClearOnAbsence = settings.immediateClearOnAbsence,
+                            facialFeaturesOnly = true
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
@@ -382,7 +383,10 @@ object VideoProcessor {
                         target = settings.blurTarget,
                         intensity = settings.blurIntensity,
                         trackedNormalizedRegions = predictedRects,
-                        grayscale = settings.grayscaleBlur
+                        grayscale = settings.grayscaleBlur,
+                        tightFacialFeaturesOnly = true,
+                        referenceGaussianStyle = true,
+                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
                     )
                     if (scaledFrame !== processedFrame) scaledFrame.recycle()
 

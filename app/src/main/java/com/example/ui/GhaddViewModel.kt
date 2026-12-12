@@ -705,6 +705,7 @@ class GhaddViewModel(
         strictExpirationTtlMs = lastLiveTtlMs
     )
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
+    private var lastLiveVideoSettingsSignature: String? = null
 
     private var lastLiveCameraAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastLiveCameraTtlMs = AppSettings().effectiveStaleBoxTtlMs
@@ -993,7 +994,15 @@ class GhaddViewModel(
                     _liveVideoOverlayBitmap.value = null
                 }
 
-                val regionOrEntryChanged = diff.newEntryDetected ||
+                val liveSettingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
+                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.grayscaleBlur}|" +
+                    "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|" +
+                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}"
+                val liveSettingsChanged = liveSettingsSignature != lastLiveVideoSettingsSignature
+                lastLiveVideoSettingsSignature = liveSettingsSignature
+
+                val regionOrEntryChanged = liveSettingsChanged ||
+                    diff.newEntryDetected ||
                     diff.backgroundScrollDelta >= 12f ||
                     diff.regionVisualChanges.any { it }
 
@@ -1001,12 +1010,14 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 120L else 180L
-                val isStaticHold = sceneChange == SceneChangeType.STATIC &&
+                val isStaticHold = !liveSettingsChanged &&
+                    sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     _liveVideoOverlayBitmap.value != null &&
                     lastLiveDetectorRunMs > 0L &&
                     (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
-                val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
+                val shouldSmartSkip = !liveSettingsChanged &&
+                    sceneChange == SceneChangeType.MOTION &&
                     !activeSettings.immediateClearOnAbsence &&
                     !hasMovingLiveTrack &&
                     !regionOrEntryChanged &&
