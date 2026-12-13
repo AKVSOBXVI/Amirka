@@ -1,5 +1,6 @@
 package com.example.ai
 
+import android.content.Context
 import android.graphics.Bitmap
 import com.example.shared.SharedSpeciesFilterRules
 import com.example.shared.SharedSubjectLabel
@@ -39,12 +40,15 @@ interface SubjectSpeciesFilter : AutoCloseable {
  * so only genuine human subjects can receive blur overlays, while extracting zero-extra-cost
  * auxiliary facial-hair/attire cues when available.
  */
-class AnimalExclusionFilter : SubjectSpeciesFilter {
+class AnimalExclusionFilter(
+    private val context: Context? = null
+) : SubjectSpeciesFilter {
 
     @Volatile
     private var labelerInitialized = false
 
     private val imageLabeler: ImageLabeler by lazy {
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
         labelerInitialized = true
         val options = ImageLabelerOptions.Builder()
             .setConfidenceThreshold(0.35f)
@@ -53,6 +57,7 @@ class AnimalExclusionFilter : SubjectSpeciesFilter {
     }
 
     override suspend fun warmUp() {
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
         val dummy = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
         try {
             runCatching { imageLabeler.process(InputImage.fromBitmap(dummy, 0)).awaitTask() }

@@ -218,6 +218,181 @@ class SharedMotionTracker(
         return updatedTracks
     }
 
+    data class SharedPersistenceResult(
+        val tracks: List<SharedTrackedRegion>,
+        val heldByOcclusion: Boolean,
+        val heldByAntiFlicker: Boolean,
+        val clearedBySceneCutOrDeparture: Boolean
+    )
+
+    /**
+     * Live-stream tracking update with micro-jitter EMA smoothing and dual persistence windows:
+     * - [antiFlickerGraceMs] (~320ms, within 250-400ms) across eye-blinks or slight head turns.
+     * - [occlusionGraceMs] (~550ms, within 400-600ms) while partial occlusion (hand/fingers/hair)
+     *   covers the face/target with foreground human presence or surrounding halo confirmation.
+     * Clears immediately on [sceneCut] or [backgroundDepartureConfirmed] without occlusion.
+     */
+    fun updateWithPersistence(
+        detectedNormalizedBounds: List<NormRect>,
+        nowElapsedMs: Long = monotonicClockMs(),
+        foregroundOcclusionConfirmed: Boolean = false,
+        sceneCut: Boolean = false,
+        backgroundDepartureConfirmed: Boolean = false,
+        antiFlickerGraceMs: Long = 320L,
+        occlusionGraceMs: Long = 550L,
+        maxHoldMissedFrames: Int = 18
+    ): SharedPersistenceResult {
+        if (sceneCut) {
+            reset()
+            if (detectedNormalizedBounds.isEmpty()) {
+                return SharedPersistenceResult(
+                    tracks = emptyList(),
+                    heldByOcclusion = false,
+                    heldByAntiFlicker = false,
+                    clearedBySceneCutOrDeparture = true
+                )
+            }
+        }
+
+        if (detectedNormalizedBounds.isEmpty() && backgroundDepartureConfirmed && !foregroundOcclusionConfirmed) {
+            reset()
+            return SharedPersistenceResult(
+                tracks = emptyList(),
+                heldByOcclusion = false,
+                heldByAntiFlicker = false,
+                clearedBySceneCutOrDeparture = true
+            )
+        }
+
+        val activeGraceMs = if (foregroundOcclusionConfirmed) {
+            occlusionGraceMs.coerceAtLeast(antiFlickerGraceMs)
+        } else {
+            antiFlickerGraceMs
+        }
+        val effectiveFrameBudget = if (foregroundOcclusionConfirmed) {
+            max(maxHoldMissedFrames, 18)
+        } else {
+            max(maxMissedFrames, 10)
+        }
+
+        val unmatchedDetections = detectedNormalizedBounds.toMutableList()
+        val updatedTracks = mutableListOf<SharedTrackedRegion>()
+        var heldByOcclusion = false
+        var heldByAntiFlicker = false
+
+        for (existing in activeTracks) {
+            var bestIdx = -1
+            var bestScore = 0.10f
+
+            for (i in unmatchedDetections.indices) {
+                val score = computeMatchScore(existing, unmatchedDetections[i])
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = i
+                }
+            }
+
+            if (bestIdx >= 0) {
+                val matched = unmatchedDetections.removeAt(bestIdx)
+                val dx = matched.centerX - existing.bounds.centerX
+                val dy = matched.centerY - existing.bounds.centerY
+                val dw = abs(matched.width - existing.bounds.width)
+                val dh = abs(matched.height - existing.bounds.height)
+                val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
+
+                val reversedDir = dx * existing.velocityX < 0f || dy * existing.velocityY < 0f
+                val alpha = when {
+                    existing.framesMissed > 0 || displacement >= 0.055f || reversedDir -> 1.0f
+                    displacement < 0.025f -> 0.42f
+                    else -> 0.62f
+                }
+
+                val smoothedBounds = if (alpha >= 0.99f) {
+                    matched
+                } else {
+                    NormRect(
+                        left = existing.bounds.left + (matched.left - existing.bounds.left) * alpha,
+                        top = existing.bounds.top + (matched.top - existing.bounds.top) * alpha,
+                        right = existing.bounds.right + (matched.right - existing.bounds.right) * alpha,
+                        bottom = existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
+                    )
+                }
+                val smoothVx = if (dx * existing.velocityX < 0f) {
+                    dx
+                } else {
+                    existing.velocityX * 0.30f + dx * 0.70f
+                }
+                val smoothVy = if (dy * existing.velocityY < 0f) {
+                    dy
+                } else {
+                    existing.velocityY * 0.30f + dy * 0.70f
+                }
+
+                updatedTracks.add(
+                    SharedTrackedRegion(
+                        trackId = existing.trackId,
+                        bounds = smoothedBounds,
+                        velocityX = smoothVx.coerceIn(-0.24f, 0.24f),
+                        velocityY = smoothVy.coerceIn(-0.20f, 0.20f),
+                        framesMissed = 0,
+                        lastSeenElapsedMs = nowElapsedMs
+                    )
+                )
+            } else {
+                val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
+                val shouldKeepTrack = elapsedSinceSeen < activeGraceMs && existing.framesMissed < effectiveFrameBudget
+                if (shouldKeepTrack) {
+                    if (foregroundOcclusionConfirmed) {
+                        heldByOcclusion = true
+                    } else {
+                        heldByAntiFlicker = true
+                    }
+                    val dampedVx = existing.velocityX * 0.40f
+                    val dampedVy = existing.velocityY * 0.40f
+                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
+                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
+                    val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
+                    val heldBottom = (existing.bounds.bottom + dampedVy).coerceIn(0f, 1f)
+                    val coasted = if (heldRight - heldLeft > 0.02f && heldBottom - heldTop > 0.02f) {
+                        NormRect(heldLeft, heldTop, heldRight, heldBottom)
+                    } else {
+                        existing.bounds
+                    }
+                    updatedTracks.add(
+                        existing.copy(
+                            bounds = coasted,
+                            velocityX = dampedVx,
+                            velocityY = dampedVy,
+                            framesMissed = existing.framesMissed + 1
+                        )
+                    )
+                }
+            }
+        }
+
+        for (newRect in unmatchedDetections) {
+            updatedTracks.add(
+                SharedTrackedRegion(
+                    trackId = nextTrackId++,
+                    bounds = newRect,
+                    velocityX = 0f,
+                    velocityY = 0f,
+                    framesMissed = 0,
+                    lastSeenElapsedMs = nowElapsedMs
+                )
+            )
+        }
+
+        activeTracks.clear()
+        activeTracks.addAll(updatedTracks)
+        return SharedPersistenceResult(
+            tracks = updatedTracks,
+            heldByOcclusion = heldByOcclusion,
+            heldByAntiFlicker = heldByAntiFlicker,
+            clearedBySceneCutOrDeparture = sceneCut || (updatedTracks.isEmpty() && backgroundDepartureConfirmed)
+        )
+    }
+
     private fun computeMatchScore(existing: SharedTrackedRegion, b: NormRect): Float {
         val a = existing.bounds
         val predCx = (a.centerX + existing.velocityX).coerceIn(0f, 1f)

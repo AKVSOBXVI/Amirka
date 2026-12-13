@@ -67,7 +67,7 @@ class PersonDetectorEngine(
         LiteRtGenderClassifier(it)
     },
     private val subjectSpeciesFilter: SubjectSpeciesFilter? = context?.applicationContext?.let {
-        AnimalExclusionFilter()
+        AnimalExclusionFilter(it)
     }
 ) {
 
@@ -365,6 +365,15 @@ class PersonDetectorEngine(
                     observationLevel = aiObservationLevel,
                     candidates = candidates
                 )
+            }
+            if (streamMode && occludedNormalizedRegions.isNotEmpty()) {
+                augmentOccludedRegionsWithUpscaledFaces(
+                    bitmap = bitmap,
+                    occludedNormalizedRegions = occludedNormalizedRegions,
+                    candidates = candidates
+                )
+            }
+            if (facialFeaturesOnly) {
                 refineCandidatesWithUpscaledLandmarks(
                     bitmap = bitmap,
                     streamMode = streamMode,
@@ -399,17 +408,20 @@ class PersonDetectorEngine(
 
                 val prevGenderState = if (streamMode) {
                     trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
-                        ?: spatialSeed?.genderState?.takeIf {
-                            it.confirmedFrames >= if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 3 else 2
-                        }
+                        ?: spatialSeed?.genderState?.takeIf { it.hasReliableScore }
                 } else {
                     null
                 }
 
-                val cropIsOccluded = streamMode && occludedNormalizedRegions.any { occ ->
-                    normRect.centerX() in occ.left..occ.right &&
-                        normRect.centerY() in occ.top..occ.bottom
-                }
+                val hasPartialFaceOcclusion = !landmarksCoherent ||
+                    baseRegion.leftEyeCenter == null ||
+                    baseRegion.rightEyeCenter == null
+                val cropIsOccluded = streamMode && (
+                    occludedNormalizedRegions.any { occ ->
+                        normRect.centerX() in occ.left..occ.right &&
+                            normRect.centerY() in occ.top..occ.bottom
+                    } || (prevGenderState != null && hasPartialFaceOcclusion)
+                )
 
                 val minLockedFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 3 else 2
                 val hasVerifiedLockUnderOverlay = prevGenderState != null &&
@@ -614,23 +626,65 @@ class PersonDetectorEngine(
                 }
             }
 
-            // Closed-world body/attire/spatial fallback when face moves too far, turns away, or shrinks
+            var hasForegroundPersonPresence = false
+
+            val allFaceNormsSnapshot = allHumanFaceRegions.map { r ->
+                RectF(
+                    (r.bounds.left / frameW).coerceIn(0f, 1f),
+                    (r.bounds.top / frameH).coerceIn(0f, 1f),
+                    (r.bounds.right / frameW).coerceIn(0f, 1f),
+                    (r.bounds.bottom / frameH).coerceIn(0f, 1f)
+                )
+            }
+            val shouldInspectUnmatchedBodyBlobs = personFilter != PersonFilter.WOMEN_AND_MEN &&
+                subjectSpeciesFilter != null &&
+                (candidates.isEmpty() || !streamMode || needSegmentation || occludedNormalizedRegions.isNotEmpty()) &&
+                (silhouetteFallbackWhenNoFaces || occludedNormalizedRegions.isNotEmpty() ||
+                    personFilter == PersonFilter.WOMEN_ONLY ||
+                    target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
+
             if (candidates.isEmpty() &&
                 personFilter == PersonFilter.WOMEN_AND_MEN &&
-                silhouetteFallbackWhenNoFaces &&
-                rawMaskBitmap == null
-            ) {
-                ensureBodyMaskComputed()
-            } else if (candidates.isEmpty() &&
-                personFilter != PersonFilter.WOMEN_AND_MEN &&
-                subjectSpeciesFilter != null &&
-                (silhouetteFallbackWhenNoFaces || target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
+                (silhouetteFallbackWhenNoFaces || occludedNormalizedRegions.isNotEmpty() || needSegmentation)
             ) {
                 ensureBodyMaskComputed()
                 val mask = rawMaskBitmap
                 if (mask != null) {
                     val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.04f)
+                    if (blobs.isNotEmpty()) {
+                        hasForegroundPersonPresence = if (subjectSpeciesFilter != null) {
+                            blobs.any { normBlob ->
+                                val pixelBlob = RectF(
+                                    normBlob.left * frameW,
+                                    normBlob.top * frameH,
+                                    normBlob.right * frameW,
+                                    normBlob.bottom * frameH
+                                )
+                                val crop = extractRectCrop(bitmap, pixelBlob)
+                                if (crop != null) {
+                                    try {
+                                        !subjectSpeciesFilter.isNonHumanOrInanimateBlob(crop)
+                                    } finally {
+                                        crop.recycle()
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            rawCoverage >= 2
+                        }
+                    }
+                }
+            } else if (shouldInspectUnmatchedBodyBlobs) {
+                ensureBodyMaskComputed()
+                val mask = rawMaskBitmap
+                if (mask != null && subjectSpeciesFilter != null) {
+                    val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.04f)
                     for (normBlob in blobs) {
+                        if (allFaceNormsSnapshot.any { RectF.intersects(it, normBlob) }) {
+                            continue
+                        }
                         val pixelBlob = RectF(
                             normBlob.left * frameW,
                             normBlob.top * frameH,
@@ -648,23 +702,69 @@ class PersonDetectorEngine(
                             val latched = spatialSeed?.genderState?.latchedGender
                             val confirmed = spatialSeed?.genderState?.confirmedFrames ?: 0
                             val seedConf = spatialSeed?.genderState?.emaFemaleConf ?: 0.5f
-                            val requiredSeedFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 3 else 2
+                            val overlapsOccludedTrack = occludedNormalizedRegions.any { RectF.intersects(it, normBlob) }
+
+                            val resolvedHeadOrBodyBounds = if (spatialSeed != null &&
+                                (target == BlurTarget.FULL_FACE || target == BlurTarget.EYES_ONLY)
+                            ) {
+                                RectF(
+                                    (spatialSeed.normCenterX - spatialSeed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
+                                    (spatialSeed.normCenterY - spatialSeed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH,
+                                    (spatialSeed.normCenterX + spatialSeed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
+                                    (spatialSeed.normCenterY + spatialSeed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH
+                                ).also { it.intersect(pixelBlob) }.let { seeded ->
+                                    if (seeded.width() >= 12f && seeded.height() >= 12f) seeded else pixelBlob
+                                }
+                            } else {
+                                pixelBlob
+                            }
+                            val isFullBodyRegion = resolvedHeadOrBodyBounds === pixelBlob && spatialSeed == null
+
+                            // Upper head/bust inspection for faceless or rear-angled bodies with neutral clothing
+                            var headCueBias = 0f
+                            var headClassifierPred: GenderPrediction? = null
+                            if (abs(bodyAnalysis.auxiliaryGenderBias) < 0.08f && !overlapsOccludedTrack && latched == null) {
+                                val headCrop = extractUpperHeadBustCrop(bitmap, pixelBlob)
+                                if (headCrop != null) {
+                                    try {
+                                        val headSpecies = subjectSpeciesFilter.analyzeSubjectCrop(headCrop)
+                                        if (!headSpecies.isNonHuman) {
+                                            headCueBias = headSpecies.auxiliaryGenderBias
+                                            headClassifierPred = genderClassifier?.classifyFace(headCrop, highScrutiny = true)
+                                        }
+                                    } finally {
+                                        headCrop.recycle()
+                                    }
+                                }
+                            }
+                            val combinedBodyBias = (bodyAnalysis.auxiliaryGenderBias + headCueBias * 0.85f).coerceIn(-0.28f, 0.28f)
 
                             if (personFilter == PersonFilter.WOMEN_ONLY) {
                                 val priorWomanLocked = latched == DetectedGender.FEMALE &&
-                                    confirmed >= requiredSeedFrames &&
-                                    seedConf >= minFemConf
-                                val explicitFemaleBodyOrHijabCue = !immediateClearOnAbsence &&
-                                    aiObservationLevel != AiObservationLevel.HUMAN_PRECISION &&
-                                    bodyAnalysis.auxiliaryGenderBias >= 0.14f
-                                if (priorWomanLocked || explicitFemaleBodyOrHijabCue) {
-                                    val conf = max(0.72f, (0.60f + bodyAnalysis.auxiliaryGenderBias).coerceIn(0.70f, 0.92f))
+                                    confirmed >= 1 &&
+                                    seedConf >= maxOf(0.58f, minFemConf - 0.08f)
+                                val explicitFemaleBodyOrHijabCue = combinedBodyBias >= 0.08f
+                                val headClassifierFemaleCue = headClassifierPred != null &&
+                                    headClassifierPred.hasModelScore &&
+                                    headClassifierPred.viewsConsistent &&
+                                    combinedBodyBias > -0.06f &&
+                                    headClassifierPred.femaleConfidence >= maxOf(0.78f, minFemConf)
+                                val occludedWomanFallback = overlapsOccludedTrack &&
+                                    latched != DetectedGender.MALE &&
+                                    combinedBodyBias > -0.10f
+                                if (priorWomanLocked || explicitFemaleBodyOrHijabCue || headClassifierFemaleCue || occludedWomanFallback) {
+                                    hasForegroundPersonPresence = true
+                                    val conf = max(
+                                        maxOf(0.76f, minFemConf),
+                                        (0.66f + combinedBodyBias).coerceIn(0.74f, 0.95f)
+                                    )
                                     acceptedRegions.add(
                                         DetectedFaceRegion(
                                             trackingId = null,
-                                            bounds = pixelBlob,
+                                            bounds = resolvedHeadOrBodyBounds,
                                             gender = DetectedGender.FEMALE,
-                                            femaleConfidence = conf
+                                            femaleConfidence = conf,
+                                            isFullBodyFallback = isFullBodyRegion
                                         )
                                     )
                                     hasAmbiguousFemaleFallback = true
@@ -672,17 +772,32 @@ class PersonDetectorEngine(
                                     rejectedBounds.add(pixelBlob)
                                 }
                             } else {
-                                // MEN_ONLY: recover only spatially verified locked male subjects (never guess on unverified blobs)
+                                // MEN_ONLY: recover spatially verified locked male subjects or clear male attire/head cues
                                 val priorManLocked = latched == DetectedGender.MALE &&
-                                    confirmed >= requiredSeedFrames &&
-                                    seedConf <= maxFemForMale
-                                if (priorManLocked) {
+                                    confirmed >= 1 &&
+                                    seedConf <= minOf(0.42f, maxFemForMale + 0.08f)
+                                val explicitMaleBodyCue = combinedBodyBias <= -0.08f
+                                val headClassifierMaleCue = headClassifierPred != null &&
+                                    headClassifierPred.hasModelScore &&
+                                    headClassifierPred.viewsConsistent &&
+                                    combinedBodyBias < 0.06f &&
+                                    headClassifierPred.femaleConfidence <= minOf(0.22f, maxFemForMale)
+                                val occludedManFallback = overlapsOccludedTrack &&
+                                    latched != DetectedGender.FEMALE &&
+                                    combinedBodyBias < 0.10f
+                                if (priorManLocked || explicitMaleBodyCue || headClassifierMaleCue || occludedManFallback) {
+                                    hasForegroundPersonPresence = true
+                                    val conf = minOf(
+                                        minOf(0.24f, maxFemForMale),
+                                        (0.34f + combinedBodyBias).coerceIn(0.05f, 0.26f)
+                                    )
                                     acceptedRegions.add(
                                         DetectedFaceRegion(
                                             trackingId = null,
-                                            bounds = pixelBlob,
+                                            bounds = resolvedHeadOrBodyBounds,
                                             gender = DetectedGender.MALE,
-                                            femaleConfidence = min(0.28f, seedConf)
+                                            femaleConfidence = conf,
+                                            isFullBodyFallback = isFullBodyRegion
                                         )
                                     )
                                 } else {
@@ -694,10 +809,67 @@ class PersonDetectorEngine(
                         }
                     }
                 }
-            } else if (hasAmbiguousFemaleFallback && rawMaskBitmap == null &&
+            }
+            if (hasAmbiguousFemaleFallback && rawMaskBitmap == null &&
                 (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
             ) {
                 ensureBodyMaskComputed()
+            }
+
+            // Also check foreground human presence if an existing tracked target went occluded while other faces exist
+            if (streamMode &&
+                candidates.isNotEmpty() &&
+                occludedNormalizedRegions.isNotEmpty() &&
+                !hasForegroundPersonPresence
+            ) {
+                val acceptedNorms = acceptedRegions.map { r ->
+                    RectF(
+                        (r.bounds.left / frameW).coerceIn(0f, 1f),
+                        (r.bounds.top / frameH).coerceIn(0f, 1f),
+                        (r.bounds.right / frameW).coerceIn(0f, 1f),
+                        (r.bounds.bottom / frameH).coerceIn(0f, 1f)
+                    )
+                }
+                val rejectedNorms = rejectedBounds.map { rb ->
+                    RectF(
+                        (rb.left / frameW).coerceIn(0f, 1f),
+                        (rb.top / frameH).coerceIn(0f, 1f),
+                        (rb.right / frameW).coerceIn(0f, 1f),
+                        (rb.bottom / frameH).coerceIn(0f, 1f)
+                    )
+                }
+                val hasUnmatchedOccludedTrack = occludedNormalizedRegions.any { occ ->
+                    acceptedNorms.none { RectF.intersects(it, occ) } &&
+                        rejectedNorms.none { RectF.intersects(it, occ) }
+                }
+                if (hasUnmatchedOccludedTrack) {
+                    ensureBodyMaskComputed()
+                    val mask = rawMaskBitmap
+                    if (mask != null) {
+                        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.04f)
+                        hasForegroundPersonPresence = blobs.any { normBlob ->
+                            occludedNormalizedRegions.any { RectF.intersects(it, normBlob) } &&
+                                (subjectSpeciesFilter == null || run {
+                                    val cropRect = RectF(
+                                        normBlob.left * frameW,
+                                        normBlob.top * frameH,
+                                        normBlob.right * frameW,
+                                        normBlob.bottom * frameH
+                                    )
+                                    val crop = extractRectCrop(bitmap, cropRect)
+                                    if (crop != null) {
+                                        try {
+                                            !subjectSpeciesFilter.isNonHumanOrInanimateBlob(crop)
+                                        } finally {
+                                            crop.recycle()
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                })
+                        }
+                    }
+                }
             }
 
             // Closed-world mask hygiene:
@@ -822,7 +994,10 @@ class PersonDetectorEngine(
                 processingTimeMs = (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L),
                 faceRegions = acceptedRegions,
                 rejectedFaceBounds = rejectedBounds,
-                limbRegions = limbRegions
+                limbRegions = limbRegions,
+                hasForegroundPersonPresence = hasForegroundPersonPresence ||
+                    acceptedRegions.isNotEmpty() ||
+                    limbRegions.isNotEmpty()
             )
         } finally {
             if (inferBitmap !== bitmap && !inferBitmap.isRecycled) {
@@ -1171,6 +1346,100 @@ class PersonDetectorEngine(
                 if (!rawCrop.isRecycled) rawCrop.recycle()
             }
         }
+    }
+
+    private suspend fun augmentOccludedRegionsWithUpscaledFaces(
+        bitmap: Bitmap,
+        occludedNormalizedRegions: List<RectF>,
+        candidates: MutableList<MappedFaceCandidate>
+    ) {
+        val bw = bitmap.width.toFloat()
+        val bh = bitmap.height.toFloat()
+        if (bw < 64f || bh < 64f) return
+
+        var rescuedCount = 0
+        for (occ in occludedNormalizedRegions) {
+            if (rescuedCount >= 2) break
+            val occPx = RectF(
+                (occ.left * bw).coerceIn(0f, bw),
+                (occ.top * bh).coerceIn(0f, bh),
+                (occ.right * bw).coerceIn(0f, bw),
+                (occ.bottom * bh).coerceIn(0f, bh)
+            )
+            if (occPx.width() < 12f || occPx.height() < 12f) continue
+            val alreadyMatched = candidates.any { c ->
+                RectF.intersects(c.region.bounds, occPx) || rectIoU(c.region.bounds, occPx) >= 0.15f
+            }
+            if (alreadyMatched) continue
+
+            val padW = occPx.width() * 0.35f
+            val padH = occPx.height() * 0.35f
+            val cropRect = RectF(
+                (occPx.left - padW).coerceIn(0f, bw),
+                (occPx.top - padH).coerceIn(0f, bh),
+                (occPx.right + padW).coerceIn(0f, bw),
+                (occPx.bottom + padH).coerceIn(0f, bh)
+            )
+            val rawCrop = extractRectCrop(bitmap, cropRect) ?: continue
+            val cropMax = max(rawCrop.width, rawCrop.height).coerceAtLeast(1)
+            val targetSide = 256
+            val scale = (targetSide.toFloat() / cropMax.toFloat()).coerceIn(1f, 3.0f)
+            val upW = max(64, (rawCrop.width * scale).roundToInt())
+            val upH = max(64, (rawCrop.height * scale).roundToInt())
+            val upCrop = if (upW != rawCrop.width || upH != rawCrop.height) {
+                Bitmap.createScaledBitmap(rawCrop, upW, upH, true)
+            } else {
+                rawCrop
+            }
+
+            try {
+                rescuedCount++
+                val cropFaces = runCatching {
+                    accurateFaceDetector.process(InputImage.fromBitmap(upCrop, 0)).awaitResult()
+                }.getOrDefault(emptyList())
+                val invX = rawCrop.width.toFloat() / upCrop.width.coerceAtLeast(1).toFloat()
+                val invY = rawCrop.height.toFloat() / upCrop.height.coerceAtLeast(1).toFloat()
+                val originX = cropRect.left.roundToInt().toFloat()
+                val originY = cropRect.top.roundToInt().toFloat()
+
+                for (face in cropFaces) {
+                    val localRegion = mapMlKitFace(face, invX, invY, rawCrop.width.toFloat(), rawCrop.height.toFloat())
+                    val fullRegion = offsetRegion(localRegion, originX, originY, bw, bh)
+                    if (findOverlappingCandidateIndex(candidates, fullRegion.bounds) < 0) {
+                        val coherent = hasCoherentFacialLandmarks(face, localRegion, invX, invY)
+                        candidates.add(
+                            MappedFaceCandidate(
+                                region = fullRegion,
+                                inferFaceWidthPx = face.boundingBox.width().toFloat(),
+                                landmarksCoherent = coherent,
+                                featurePointCount = fullRegion.facialFeaturesContour.size
+                            )
+                        )
+                    }
+                }
+            } finally {
+                if (upCrop !== rawCrop && !upCrop.isRecycled) upCrop.recycle()
+                if (!rawCrop.isRecycled) rawCrop.recycle()
+            }
+        }
+    }
+
+    private fun extractUpperHeadBustCrop(bitmap: Bitmap, pixelBlob: RectF): Bitmap? {
+        val bw = bitmap.width.toFloat()
+        val bh = bitmap.height.toFloat()
+        val isBustOrCloseUp = pixelBlob.height() <= pixelBlob.width() * 1.55f
+        val headHeight = if (isBustOrCloseUp) {
+            min(pixelBlob.height() * 0.72f, pixelBlob.width() * 1.25f)
+        } else {
+            min(pixelBlob.height() * 0.42f, pixelBlob.width() * 1.20f)
+        }
+        val headRect = RectF(
+            pixelBlob.left.coerceIn(0f, bw),
+            pixelBlob.top.coerceIn(0f, bh),
+            pixelBlob.right.coerceIn(0f, bw),
+            (pixelBlob.top + headHeight).coerceIn(pixelBlob.top + 16f, pixelBlob.bottom).coerceIn(0f, bh)
+        )
+        return extractRectCrop(bitmap, headRect)
     }
 
     private fun offsetRegion(
@@ -1585,7 +1854,7 @@ class PersonDetectorEngine(
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
-        private const val SPATIAL_SNAPSHOT_TTL_MS = 380L
+        private const val SPATIAL_SNAPSHOT_TTL_MS = 700L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2."
@@ -1671,7 +1940,13 @@ class PersonDetectorEngine(
         fun ensureMlKitAccelerationStoreReady(context: Context?) {
             val filesDir = context?.filesDir ?: return
             runCatching {
+                if (!filesDir.exists()) {
+                    filesDir.mkdirs()
+                }
                 val accelDir = File(filesDir, ACCEL_DIR_NAME)
+                if (accelDir.exists() && !accelDir.isDirectory) {
+                    accelDir.delete()
+                }
                 if (!accelDir.exists()) {
                     accelDir.mkdirs()
                 }

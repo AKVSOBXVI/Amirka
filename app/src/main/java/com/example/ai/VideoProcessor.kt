@@ -85,13 +85,12 @@ object VideoProcessor {
         if (outFile.exists()) outFile.delete()
 
         val retriever = MediaMetadataRetriever()
-        val absenceConfirmFrames = settings.effectiveAbsenceConfirmFrames
-        val staleBoxTtlMs = settings.effectiveStaleBoxTtlMs
         val motionTracker = PersonMotionTracker(
-            maxMissedFrames = absenceConfirmFrames,
-            holdGracePeriodMs = staleBoxTtlMs,
-            strictExpirationTtlMs = staleBoxTtlMs
+            maxMissedFrames = maxOf(settings.effectiveAbsenceConfirmFrames, 18),
+            holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+            strictExpirationTtlMs = null
         )
+        val haloTracker = HaloMotionTracker(maxBlindFollowMs = 600L)
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
         detector.resetTrackingState()
@@ -202,6 +201,7 @@ object VideoProcessor {
                     val sceneChange = diff.changeType
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
                         motionTracker.reset()
+                        haloTracker.reset()
                         genderStabilizer.clear()
                         detector.resetTrackingState()
                         lastDetection?.maskBitmap?.recycle()
@@ -218,12 +218,15 @@ object VideoProcessor {
                         diff.backgroundScrollDelta >= 12f ||
                         diff.regionVisualChanges.any { it }
 
-                    val hasMovingTrack = motionTracker.currentTracks().any {
+                    val currentVideoTracks = motionTracker.currentTracks()
+                    val hasMovingTrack = currentVideoTracks.any {
                         abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                     }
+                    val hasMissedTrack = currentVideoTracks.any { it.framesMissed > 0 }
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
                         !settings.immediateClearOnAbsence &&
                         !hasMovingTrack &&
+                        !hasMissedTrack &&
                         !regionOrEntryChanged &&
                         lastDetection != null &&
                         lastPredictedRects.isNotEmpty() &&
@@ -234,6 +237,7 @@ object VideoProcessor {
                     val maxStaticHoldWithoutVerifyMs = if (settings.immediateClearOnAbsence) 120L else 180L
                     val canStaticHold = sceneChange == SceneChangeType.STATIC &&
                         !regionOrEntryChanged &&
+                        !hasMissedTrack &&
                         lastDetectorRunMs >= 0L &&
                         (frameTimeMs - lastDetectorRunMs) < maxStaticHoldWithoutVerifyMs
 
@@ -272,7 +276,8 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = hadTrackedBefore && !settings.immediateClearOnAbsence,
+                            silhouetteFallbackWhenNoFaces = true,
+                            occludedNormalizedRegions = lastPredictedRects,
                             aiObservationLevel = settings.aiObservationLevel,
                             confidenceThreshold = settings.confidenceThreshold,
                             immediateClearOnAbsence = settings.immediateClearOnAbsence,
@@ -329,15 +334,13 @@ object VideoProcessor {
                             target = settings.blurTarget,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            allowSilhouetteFallback = hadTrackedBefore &&
-                                !settings.immediateClearOnAbsence &&
-                                settings.personFilter == PersonFilter.WOMEN_AND_MEN
+                            allowSilhouetteFallback = true
                         )
                         val normalizedDetections = extracted.normalizedBounds
-                        if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
+                        val rejectedNorm = if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
                             detection.rejectedFaceBounds.isNotEmpty()
                         ) {
-                            val rejectedNorm = detection.rejectedFaceBounds.map { rb ->
+                            detection.rejectedFaceBounds.map { rb ->
                                 RectF(
                                     (rb.left / encWidth.toFloat()).coerceIn(0f, 1f),
                                     (rb.top / encHeight.toFloat()).coerceIn(0f, 1f),
@@ -345,7 +348,12 @@ object VideoProcessor {
                                     (rb.bottom / encHeight.toFloat()).coerceIn(0f, 1f)
                                 )
                             }
+                        } else {
+                            emptyList()
+                        }
+                        if (rejectedNorm.isNotEmpty()) {
                             motionTracker.evictTracksOverlapping(rejectedNorm, normalizedDetections)
+                            haloTracker.evictSignaturesOverlapping(rejectedNorm, normalizedDetections)
                         }
 
                         if (normalizedDetections.isNotEmpty()) {
@@ -355,24 +363,51 @@ object VideoProcessor {
                             consecutiveEmptyDetectorFrames++
                         }
 
-                        val expiredByTtl = lastDetectorConfirmedMs > 0L &&
-                            (frameTimeMs - lastDetectorConfirmedMs) >= staleBoxTtlMs
-                        val clearedByVisualDiff = settings.immediateClearOnAbsence &&
-                            normalizedDetections.isEmpty() &&
-                            diff.regionVisualChanges.any { it }
-                        val staleGone = clearedByVisualDiff ||
-                            consecutiveEmptyDetectorFrames >= absenceConfirmFrames ||
-                            expiredByTtl
-
-                        val trackedRegions = if (staleGone) {
-                            motionTracker.reset()
-                            emptyList()
-                        } else {
-                            motionTracker.update(
-                                detectedNormalizedBounds = normalizedDetections,
+                        val haloBounds = if (normalizedDetections.isEmpty() &&
+                            hadTrackedBefore &&
+                            lastPredictedRects.isNotEmpty() &&
+                            sceneChange != SceneChangeType.SCENE_CUT &&
+                            rejectedNorm.isEmpty() &&
+                            diff.backgroundScrollDelta < 12f
+                        ) {
+                            haloTracker.trackViaHalo(
+                                bitmap = scaledFrame,
+                                occludedRegions = lastPredictedRects,
+                                target = settings.blurTarget,
                                 nowElapsedMs = frameTimeMs
                             )
+                        } else {
+                            emptyList()
                         }
+
+                        val foregroundOcclusionConfirmed = detection.hasForegroundPersonPresence || haloBounds.isNotEmpty()
+                        val backgroundDepartureConfirmed = normalizedDetections.isEmpty() &&
+                            !foregroundOcclusionConfirmed &&
+                            (diff.backgroundScrollDelta >= 12f || rejectedNorm.isNotEmpty())
+
+                        val persistence = motionTracker.updateWithPersistence(
+                            detectedNormalizedBounds = if (normalizedDetections.isNotEmpty()) normalizedDetections else haloBounds,
+                            nowElapsedMs = frameTimeMs,
+                            foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
+                            sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
+                            backgroundDepartureConfirmed = backgroundDepartureConfirmed,
+                            antiFlickerGraceMs = if (settings.immediateClearOnAbsence) 280L else PersonMotionTracker.ANTI_FLICKER_GRACE_MS,
+                            occlusionGraceMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS
+                        )
+                        val trackedRegions = persistence.tracks
+                        if (persistence.clearedBySceneCutOrDeparture || trackedRegions.isEmpty()) {
+                            haloTracker.reset()
+                            if (trackedRegions.isEmpty()) lastDetectorConfirmedMs = 0L
+                        }
+                        if (trackedRegions.isNotEmpty() && normalizedDetections.isNotEmpty()) {
+                            haloTracker.updateSignatures(
+                                bitmap = scaledFrame,
+                                tracks = trackedRegions,
+                                occludedRegions = lastPredictedRects,
+                                target = settings.blurTarget
+                            )
+                        }
+
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         predictedRects = trackedRegions.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
@@ -386,9 +421,6 @@ object VideoProcessor {
                                 previousPredictedBounds = lastPredictedRects,
                                 previousAnglesDeg = lastPredictedAngles
                             )
-                        }
-                        if (predictedRects.isEmpty() && staleGone) {
-                            lastDetectorConfirmedMs = 0L
                         }
                         lastDetection = detection
                         lastPredictedRects = predictedRects

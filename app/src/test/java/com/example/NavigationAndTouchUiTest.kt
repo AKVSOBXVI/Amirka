@@ -469,5 +469,76 @@ class NavigationAndTouchUiTest {
         composeRule.waitForIdle()
         assertEquals(1, startAndSaveVideoCalls)
     }
+
+    @Test
+    fun cameraCapturePreview_showsRetakeAndExplicitSaveWithoutAutoSaving() {
+        var saveImageCalls = 0
+        var clearCalls = 0
+        val dummyBmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        val capturedReady = com.example.domain.model.ImageStudioState.Ready(
+            sourceUriString = "memory://camera_capture_123",
+            originalBitmap = dummyBmp,
+            blurredBitmap = dummyBmp,
+            detection = com.example.domain.model.DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = emptyList(),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 4L
+            ),
+            savedSuccessfully = false,
+            isCameraCapture = true
+        )
+
+        composeRule.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                GhaddAlBasarTheme(darkTheme = true) {
+                    com.example.ui.screens.MediaStudioScreen(
+                        selectedMode = com.example.ui.screens.StudioMode.PHOTO,
+                        onModeChange = {},
+                        settings = com.example.domain.model.AppSettings(),
+                        imageState = capturedReady,
+                        videoState = com.example.domain.model.VideoStudioState.Empty,
+                        liveVideoRegions = emptyList(),
+                        liveVideoOverlayBitmap = null,
+                        isExpandedScreen = false,
+                        onImageSelected = {},
+                        onClearImagePreview = { clearCalls++ },
+                        onSaveImage = { saveImageCalls++ },
+                        onVideoSelected = {},
+                        onScanLiveVideoFrame = { it.recycle() },
+                        onResetLiveVideoTracking = {},
+                        onBlurStyleChange = {},
+                        onBlurTargetChange = {},
+                        onPersonFilterChange = {},
+                        onBlurIntensityChange = {}
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Must stay strictly in-memory without calling save until user confirms
+        assertEquals(0, saveImageCalls)
+
+        composeRule.onNodeWithTag("retake_camera_photo_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, clearCalls)
+        assertEquals(0, saveImageCalls)
+
+        composeRule.onNodeWithTag("save_image_button")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertEquals(0, saveImageCalls)
+        composeRule.onNodeWithTag("confirm_save_image_dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("confirm_save_image_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, saveImageCalls)
+    }
 }
 

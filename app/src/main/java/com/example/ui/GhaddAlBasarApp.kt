@@ -533,6 +533,7 @@ fun GhaddAlBasarApp(
                                     onResetLiveCameraTracking = viewModel::resetLiveCameraTracking,
                                     canScanLiveCameraFrame = viewModel::canScanLiveCameraFrame,
                                     onSaveImage = viewModel::saveProcessedImage,
+                                    onCaptureCameraPhoto = viewModel::captureAndBlurCameraPhoto,
                                     onCreateShareImageUri = viewModel::createShareImageUri,
                                     onVideoSelected = viewModel::selectVideo,
                                     onScanLiveVideoFrame = viewModel::scanLiveVideoFrame,

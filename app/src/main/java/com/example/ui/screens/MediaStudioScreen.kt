@@ -13,6 +13,9 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
@@ -56,6 +59,7 @@ import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -136,6 +140,7 @@ fun MediaStudioScreen(
     onImageSelected: (Uri) -> Unit,
     onClearImagePreview: () -> Unit = {},
     onSaveImage: () -> Unit = {},
+    onCaptureCameraPhoto: (Bitmap) -> Unit = { it.recycle() },
     onScanLiveCameraFrame: (Bitmap) -> Unit = { it.recycle() },
     onResetLiveCameraTracking: () -> Unit = {},
     canScanLiveCameraFrame: () -> Boolean = { true },
@@ -303,6 +308,27 @@ fun MediaStudioScreen(
                         canScanLiveCameraFrame = canScanLiveCameraFrame,
                         onClearImagePreview = onClearImagePreview,
                         onSaveImage = onSaveImage,
+                        onCaptureCameraPhoto = { capturedBmp ->
+                            isLiveCameraActive = false
+                            onResetLiveCameraTracking()
+                            onCaptureCameraPhoto(capturedBmp)
+                        },
+                        onReopenLiveCamera = {
+                            onClearImagePreview()
+                            val grantedNow = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            hasCameraPermission = grantedNow
+                            if (grantedNow) {
+                                cameraPermissionDenied = false
+                                isLiveCameraActive = true
+                            } else {
+                                runCatching {
+                                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            }
+                        },
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -400,6 +426,8 @@ private fun PhotoStudioContent(
     canScanLiveCameraFrame: () -> Boolean,
     onClearImagePreview: () -> Unit,
     onSaveImage: () -> Unit,
+    onCaptureCameraPhoto: (Bitmap) -> Unit,
+    onReopenLiveCamera: () -> Unit,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
     onPersonFilterChange: (PersonFilter) -> Unit,
@@ -437,7 +465,9 @@ private fun PhotoStudioContent(
                         onResetLiveCameraTracking = onResetLiveCameraTracking,
                         canScanLiveCameraFrame = canScanLiveCameraFrame,
                         onClearImagePreview = onClearImagePreview,
-                        onSaveImage = onSaveImage
+                        onSaveImage = onSaveImage,
+                        onCaptureCameraPhoto = onCaptureCameraPhoto,
+                        onReopenLiveCamera = onReopenLiveCamera
                     )
                 }
             }
@@ -504,11 +534,13 @@ private fun PhotoStudioContent(
                     onDismissCameraPermissionWarning = onDismissCameraPermissionWarning,
                     onScanLiveCameraFrame = onScanLiveCameraFrame,
                     onResetLiveCameraTracking = onResetLiveCameraTracking,
-                    canScanLiveCameraFrame = canScanLiveCameraFrame,
-                    onClearImagePreview = onClearImagePreview,
-                    onSaveImage = onSaveImage
-                )
-            }
+                        canScanLiveCameraFrame = canScanLiveCameraFrame,
+                        onClearImagePreview = onClearImagePreview,
+                        onSaveImage = onSaveImage,
+                        onCaptureCameraPhoto = onCaptureCameraPhoto,
+                        onReopenLiveCamera = onReopenLiveCamera
+                    )
+                }
             item {
                 BlurControlsCard(
                     blurStyle = settings.blurStyle,
@@ -554,7 +586,9 @@ private fun PhotoPreviewPane(
     onResetLiveCameraTracking: () -> Unit,
     canScanLiveCameraFrame: () -> Boolean,
     onClearImagePreview: () -> Unit,
-    onSaveImage: () -> Unit
+    onSaveImage: () -> Unit,
+    onCaptureCameraPhoto: (Bitmap) -> Unit,
+    onReopenLiveCamera: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -598,6 +632,7 @@ private fun PhotoPreviewPane(
                 canScanFrame = canScanLiveCameraFrame,
                 onScanFrame = onScanLiveCameraFrame,
                 onResetTracking = onResetLiveCameraTracking,
+                onCapturePhoto = onCaptureCameraPhoto,
                 onClose = onToggleLiveCamera
             )
             return@Column
@@ -871,6 +906,25 @@ private fun PhotoPreviewPane(
                             }
                         }
 
+                        if (imageState.isCameraCapture) {
+                            OutlinedButton(
+                                onClick = onReopenLiveCamera,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("retake_camera_photo_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("التقاط جديد بالكاميرا")
+                            }
+                        }
+
                         PrivacyBadgePill(
                             text = if (imageState.savedSuccessfully) {
                                 "تم حفظ نسخة مموّهة في Pictures/GhaddAlBasar"
@@ -927,16 +981,20 @@ private fun LiveCameraBlurPreviewBox(
     canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit,
+    onCapturePhoto: (Bitmap) -> Unit,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
+    var activeLensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
     var isPaused by remember { mutableStateOf(false) }
+    var isCapturingPhoto by remember { mutableStateOf(false) }
     var previewAspectRatio by remember { mutableFloatStateOf(3f / 4f) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
@@ -977,6 +1035,7 @@ private fun LiveCameraBlurPreviewBox(
                                 CameraSelector.LENS_FACING_FRONT
                             }
                         }
+                        activeLensFacing = actualLensFacing
                         val selector = CameraSelector.Builder().requireLensFacing(actualLensFacing).build()
 
                         val resolutionSelector = ResolutionSelector.Builder()
@@ -1036,25 +1095,113 @@ private fun LiveCameraBlurPreviewBox(
                             }
                         }
 
-                        val useCaseGroup = UseCaseGroup.Builder().apply {
-                            pv.viewPort?.let { setViewPort(it) }
-                            addUseCase(preview)
-                            addUseCase(imageAnalysis)
-                        }.build()
+                        val imageCapture = ImageCapture.Builder()
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                            .setResolutionSelector(resolutionSelector)
+                            .build()
 
-                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, useCaseGroup)
+                        val boundWithCapture = runCatching {
+                            val groupWithCapture = UseCaseGroup.Builder().apply {
+                                pv.viewPort?.let { setViewPort(it) }
+                                addUseCase(preview)
+                                addUseCase(imageAnalysis)
+                                addUseCase(imageCapture)
+                            }.build()
+                            cameraProvider.bindToLifecycle(lifecycleOwner, selector, groupWithCapture)
+                            true
+                        }.getOrDefault(false)
+
+                        if (boundWithCapture) {
+                            imageCaptureRef = imageCapture
+                        } else {
+                            cameraProvider.unbindAll()
+                            val fallbackGroup = UseCaseGroup.Builder().apply {
+                                pv.viewPort?.let { setViewPort(it) }
+                                addUseCase(preview)
+                                addUseCase(imageAnalysis)
+                            }.build()
+                            cameraProvider.bindToLifecycle(lifecycleOwner, selector, fallbackGroup)
+                            imageCaptureRef = null
+                        }
                         cameraError = null
                     } catch (_: Throwable) {
+                        imageCaptureRef = null
                         cameraError = "الكاميرا غير متاحة أو قيد الاستخدام حالياً."
                     }
                 }, mainExecutor)
 
                 onDispose {
                     disposed = true
+                    imageCaptureRef = null
                     runCatching { boundProvider?.unbindAll() }
                 }
             }
         }
+    }
+
+    fun captureCurrentFrameInMemory() {
+        if (isCapturingPhoto) return
+        val pv = previewViewRef
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val cap = imageCaptureRef
+
+        fun fallbackFromPreviewBitmap() {
+            val previewBmp = pv?.bitmap?.let { bmp ->
+                runCatching { bmp.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+            }
+            isCapturingPhoto = false
+            if (previewBmp != null && !previewBmp.isRecycled) {
+                onCapturePhoto(previewBmp)
+            }
+        }
+
+        if (cap == null) {
+            isCapturingPhoto = true
+            fallbackFromPreviewBitmap()
+            return
+        }
+
+        isCapturingPhoto = true
+        cap.takePicture(
+            analysisExecutor,
+            object : ImageCapture.OnImageCapturedCallback() {
+                override fun onCaptureSuccess(image: ImageProxy) {
+                    val capturedBmp = try {
+                        val rawBmp = image.toBitmap()
+                        val rotation = image.imageInfo.rotationDegrees
+                        val isFront = activeLensFacing == CameraSelector.LENS_FACING_FRONT
+                        if (rotation != 0 || isFront) {
+                            val matrix = Matrix().apply {
+                                if (rotation != 0) postRotate(rotation.toFloat())
+                                if (isFront) postScale(-1f, 1f)
+                            }
+                            Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+                                .also { if (it !== rawBmp) rawBmp.recycle() }
+                        } else {
+                            rawBmp
+                        }
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        image.close()
+                    }
+                    mainExecutor.execute {
+                        if (capturedBmp != null && !capturedBmp.isRecycled && capturedBmp.width > 0 && capturedBmp.height > 0) {
+                            isCapturingPhoto = false
+                            onCapturePhoto(capturedBmp)
+                        } else {
+                            fallbackFromPreviewBitmap()
+                        }
+                    }
+                }
+
+                override fun onError(exception: ImageCaptureException) {
+                    mainExecutor.execute {
+                        fallbackFromPreviewBitmap()
+                    }
+                }
+            }
+        )
     }
 
     Surface(
@@ -1152,38 +1299,60 @@ private fun LiveCameraBlurPreviewBox(
                             )
                         }
 
-                        FilledTonalIconButton(
-                            onClick = {
-                                isPaused = !isPaused
-                                if (isPaused) onResetTracking()
-                            },
+                        Button(
+                            onClick = { captureCurrentFrameInMemory() },
+                            enabled = !isCapturingPhoto && !isPaused,
+                            shape = RoundedCornerShape(50),
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
-                                .testTag("pause_camera_preview_button")
+                                .testTag("capture_camera_photo_button")
                         ) {
                             Icon(
-                                imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                                contentDescription = if (isPaused) "استئناف المعاينة" else "إيقاف مؤقت"
+                                imageVector = Icons.Rounded.CameraAlt,
+                                contentDescription = "التقاط صورة",
+                                modifier = Modifier.size(18.dp)
                             )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isCapturingPhoto) "جارٍ المعالجة..." else "التقاط صورة")
                         }
 
-                        FilledTonalIconButton(
-                            onClick = onClose,
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("close_camera_preview_button")
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "إغلاق الكاميرا"
-                            )
+                            FilledTonalIconButton(
+                                onClick = {
+                                    isPaused = !isPaused
+                                    if (isPaused) onResetTracking()
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("pause_camera_preview_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                    contentDescription = if (isPaused) "استئناف المعاينة" else "إيقاف مؤقت"
+                                )
+                            }
+
+                            FilledTonalIconButton(
+                                onClick = onClose,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("close_camera_preview_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "إغلاق الكاميرا"
+                                )
+                            }
                         }
                     }
                 }
             }
 
             PrivacyBadgePill(
-                text = "بث مباشر في الذاكرة فقط • بدون التقاط أو حفظ صور",
+                text = "معالجة فورية في الذاكرة • لا يُحفظ أي ملف إلا عند اختيارك الحفظ",
                 modifier = Modifier.testTag("in_memory_only_badge")
             )
         }

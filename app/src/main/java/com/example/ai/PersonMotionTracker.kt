@@ -108,6 +108,41 @@ class PersonMotionTracker(
             nowElapsedMs = nowElapsedMs
         ).map { it.toAndroid() }
 
+    data class TrackedPersistenceResult(
+        val tracks: List<TrackedPersonRegion>,
+        val heldByOcclusion: Boolean,
+        val heldByAntiFlicker: Boolean,
+        val clearedBySceneCutOrDeparture: Boolean
+    )
+
+    fun updateWithPersistence(
+        detectedNormalizedBounds: List<RectF>,
+        nowElapsedMs: Long = safeElapsedRealtime(),
+        foregroundOcclusionConfirmed: Boolean = false,
+        sceneCut: Boolean = false,
+        backgroundDepartureConfirmed: Boolean = false,
+        antiFlickerGraceMs: Long = ANTI_FLICKER_GRACE_MS,
+        occlusionGraceMs: Long = OCCLUSION_PERSISTENCE_GRACE_MS,
+        maxHoldMissedFrames: Int = 18
+    ): TrackedPersistenceResult {
+        val res = sharedTracker.updateWithPersistence(
+            detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
+            nowElapsedMs = nowElapsedMs,
+            foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
+            sceneCut = sceneCut,
+            backgroundDepartureConfirmed = backgroundDepartureConfirmed,
+            antiFlickerGraceMs = antiFlickerGraceMs,
+            occlusionGraceMs = occlusionGraceMs,
+            maxHoldMissedFrames = maxHoldMissedFrames
+        )
+        return TrackedPersistenceResult(
+            tracks = res.tracks.map { it.toAndroid() },
+            heldByOcclusion = res.heldByOcclusion,
+            heldByAntiFlicker = res.heldByAntiFlicker,
+            clearedBySceneCutOrDeparture = res.clearedBySceneCutOrDeparture
+        )
+    }
+
     private fun SharedTrackedRegion.toAndroid(): TrackedPersonRegion = TrackedPersonRegion(
         trackId = trackId,
         bounds = bounds.toRectF(),
@@ -120,6 +155,8 @@ class PersonMotionTracker(
     companion object {
         const val DEFAULT_SAFETY_PADDING_RATIO = 0.15f
         const val MIN_ANTI_FLICKER_HOLD_MS = 200L
+        const val ANTI_FLICKER_GRACE_MS = 320L
+        const val OCCLUSION_PERSISTENCE_GRACE_MS = 550L
         const val DEFAULT_STALE_BOX_TTL_MS = 320L
         const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
 
@@ -235,6 +272,19 @@ class PersonMotionTracker(
                 BlurTarget.EYES_ONLY -> {
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
+                            if (region.isFullBodyFallback) {
+                                val b = region.bounds
+                                normalizedDetections.add(
+                                    RectF(
+                                        (b.left / w).coerceIn(0f, 1f),
+                                        (b.top / h).coerceIn(0f, 1f),
+                                        (b.right / w).coerceIn(0f, 1f),
+                                        (b.bottom / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(0f)
+                                continue
+                            }
                             val left = region.leftEyeCenter
                             val right = region.rightEyeCenter
                             val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
@@ -319,6 +369,18 @@ class PersonMotionTracker(
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
                             val face = region.bounds
+                            if (region.isFullBodyFallback) {
+                                normalizedDetections.add(
+                                    RectF(
+                                        (face.left / w).coerceIn(0f, 1f),
+                                        (face.top / h).coerceIn(0f, 1f),
+                                        (face.right / w).coerceIn(0f, 1f),
+                                        (face.bottom / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(0f)
+                                continue
+                            }
                             val padW = face.width() * 0.22f
                             val padTop = face.height() * 0.34f
                             val padBottom = face.height() * 0.20f

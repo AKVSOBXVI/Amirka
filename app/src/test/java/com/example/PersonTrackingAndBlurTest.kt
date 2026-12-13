@@ -2701,9 +2701,254 @@ class PersonTrackingAndBlurTest {
         assertTrue(Color.alpha(overlayPos.getPixel(201, 184)) > Color.alpha(overlayPos.getPixel(201, 126)) + 100)
         assertTrue(Color.alpha(overlayNeg.getPixel(201, 126)) > Color.alpha(overlayNeg.getPixel(201, 184)) + 100)
     }
+
+    @Test
+    fun mlKitAccelerationStoreReady_createsDirectoryAndAnalyticsFileEvenIfBlockedByRegularFile() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val filesDir = context.filesDir
+        val accelDir = java.io.File(filesDir, "com.google.mlkit.acceleration")
+        accelDir.deleteRecursively()
+        // Create a blocking regular file at the directory path first
+        assertTrue(accelDir.createNewFile())
+        assertTrue(accelDir.isFile)
+
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
+
+        assertTrue(accelDir.exists())
+        assertTrue(accelDir.isDirectory)
+        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2.")
+        assertTrue(analyticsFile.exists())
+        assertTrue(analyticsFile.isFile)
+    }
+
+    @Test
+    fun temporalPersistence_holdsThroughAntiFlickerAndHandOcclusion_andClearsOnSceneCutOrDeparture() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = 18,
+            holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        val targetRect = RectF(0.25f, 0.20f, 0.55f, 0.72f)
+
+        // Frame 1: Initial detection
+        val res1 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(targetRect),
+            nowElapsedMs = 1000L
+        )
+        assertEquals(1, res1.tracks.size)
+        assertFalse(res1.heldByAntiFlicker)
+        assertFalse(res1.heldByOcclusion)
+
+        // Frame 2 (+150ms): Blink / minor head turn (no occlusion flag) -> anti-flicker hold (320ms window)
+        val resAntiFlicker = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1150L,
+            foregroundOcclusionConfirmed = false
+        )
+        assertEquals(1, resAntiFlicker.tracks.size)
+        assertTrue(resAntiFlicker.heldByAntiFlicker)
+
+        // Frame 3 (+380ms): Hand/fingers block the face, foreground occlusion confirmed -> stays blurred (550ms window)
+        val resOcclusion = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1380L,
+            foregroundOcclusionConfirmed = true
+        )
+        assertEquals(1, resOcclusion.tracks.size)
+        assertTrue(resOcclusion.heldByOcclusion)
+
+        // Frame 4 (+570ms): Exceeds 550ms occlusion window -> drops cleanly
+        val resExpired = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1570L,
+            foregroundOcclusionConfirmed = true
+        )
+        assertTrue(resExpired.tracks.isEmpty())
+
+        // Re-lock and verify immediate clearing on background departure & scene cut
+        tracker.updateWithPersistence(listOf(targetRect), nowElapsedMs = 2000L)
+        val resDeparture = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 2050L,
+            foregroundOcclusionConfirmed = false,
+            backgroundDepartureConfirmed = true
+        )
+        assertTrue(resDeparture.tracks.isEmpty())
+        assertTrue(resDeparture.clearedBySceneCutOrDeparture)
+
+        tracker.updateWithPersistence(listOf(targetRect), nowElapsedMs = 3000L)
+        val resSceneCut = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(targetRect),
+            nowElapsedMs = 3030L,
+            sceneCut = true
+        )
+        assertEquals(1, resSceneCut.tracks.size)
+        assertTrue(resSceneCut.clearedBySceneCutOrDeparture)
+    }
+
+    @Test
+    fun facelessBodyAttireRules_supportWomenBodyCuesAndSymmetricMenBodyCuesWithoutBlurringAnimals() {
+        val womanCardiganLabels = listOf(
+            com.example.shared.SharedSubjectLabel("Person", 0.90f),
+            com.example.shared.SharedSubjectLabel("Cardigan", 0.84f),
+            com.example.shared.SharedSubjectLabel("Female", 0.80f)
+        )
+        assertFalse(com.example.shared.SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(womanCardiganLabels, true))
+        val womanBias = com.example.shared.SharedSpeciesFilterRules.computeBodyAuxiliaryGenderBias(womanCardiganLabels)
+        assertTrue("Expected positive female body bias, got $womanBias", womanBias >= 0.12f)
+
+        val manBlazerLabels = listOf(
+            com.example.shared.SharedSubjectLabel("Person", 0.90f),
+            com.example.shared.SharedSubjectLabel("Blazer", 0.86f),
+            com.example.shared.SharedSubjectLabel("Menswear", 0.82f)
+        )
+        assertFalse(com.example.shared.SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(manBlazerLabels, true))
+        val manBias = com.example.shared.SharedSpeciesFilterRules.computeBodyAuxiliaryGenderBias(manBlazerLabels)
+        assertTrue("Expected negative male body bias, got $manBias", manBias <= -0.12f)
+
+        val catLabels = listOf(
+            com.example.shared.SharedSubjectLabel("Cat", 0.92f),
+            com.example.shared.SharedSubjectLabel("Pet", 0.88f)
+        )
+        assertTrue(com.example.shared.SharedSpeciesFilterRules.isNonHumanOrInanimateLabels(catLabels, true))
+    }
+
+    @Test
+    fun fullBodyFallbackWomanCoversEntireBodyEvenInEyesOnlyOrFullFaceTargets() {
+        val w = 240
+        val h = 360
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 185, 165))
+        }
+        val bodyRect = RectF(60f, 36f, 180f, 324f)
+        val fallbackRegion = DetectedFaceRegion(
+            trackingId = null,
+            bounds = bodyRect,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.86f,
+            isFullBodyFallback = true
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(bodyRect),
+            personCoveragePercent = 35,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(fallbackRegion)
+        )
+
+        val extractedEyes = PersonMotionTracker.extractTargetBounds(
+            result = detection,
+            target = BlurTarget.EYES_ONLY,
+            frameWidth = w,
+            frameHeight = h,
+            allowSilhouetteFallback = true
+        )
+        assertEquals(1, extractedEyes.normalizedBounds.size)
+        val norm = extractedEyes.normalizedBounds[0]
+        // Full-body fallback MUST keep full height (~0.80) rather than slicing to a thin eye/chest band
+        assertTrue("Expected full body height >= 0.75, got ${norm.height()}", norm.height() >= 0.75f)
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f
+        )!!
+        // Both upper body (head/shoulders) and lower body inside bodyRect are blurred
+        assertTrue(Color.alpha(overlay.getPixel(120, 95)) >= 210)
+        assertTrue(Color.alpha(overlay.getPixel(120, 260)) >= 210)
+        // Surrounding background stays clear
+        assertEquals(0, Color.alpha(overlay.getPixel(15, 180)))
+    }
+
+    @Test
+    fun expandedFemaleAttireTokensBiasPositiveWhileNeutralLabelsStayZero() {
+        val shawlPurseBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.92f),
+                SubjectLabelScore("Shawl", 0.84f),
+                SubjectLabelScore("Purse", 0.78f)
+            )
+        )
+        assertTrue("Shawl + purse should bias positively toward female body, got $shawlPurseBias", shawlPurseBias >= 0.12f)
+
+        val neutralClothingBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.95f),
+                SubjectLabelScore("Clothing", 0.90f),
+                SubjectLabelScore("Hair", 0.86f)
+            )
+        )
+        assertEquals(0f, neutralClothingBias, 0.001f)
+    }
+
+    @Test
+    fun steadyTrackerHoldsThroughBlinkAndReacquiresCleanlyWithoutFlicker() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = 18,
+            holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        val box1 = RectF(0.30f, 0.22f, 0.54f, 0.56f)
+        val init = tracker.updateWithPersistence(listOf(box1), nowElapsedMs = 100L)
+        assertEquals(1, init.tracks.size)
+        val trackId = init.tracks[0].trackId
+
+        // 240ms miss (blink / quick angle shift, stationary background) stays locked to same trackId
+        val blinkHold = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 340L,
+            foregroundOcclusionConfirmed = false,
+            backgroundDepartureConfirmed = false,
+            antiFlickerGraceMs = 280L
+        )
+        assertEquals(1, blinkHold.tracks.size)
+        assertEquals(trackId, blinkHold.tracks[0].trackId)
+        assertTrue(blinkHold.heldByAntiFlicker)
+
+        // Face re-appears slightly shifted -> keeps same trackId smoothly
+        val reacquired = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.32f, 0.23f, 0.56f, 0.57f)),
+            nowElapsedMs = 380L
+        )
+        assertEquals(1, reacquired.tracks.size)
+        assertEquals(trackId, reacquired.tracks[0].trackId)
+        assertEquals(0, reacquired.tracks[0].framesMissed)
+    }
+
+    @Test
+    fun cleanCorruptedWebViewSeedFiles_deletesEmptyOrUnsignedSeedsAndPreservesValidSignedSeed() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val dataRoot = context.filesDir.parentFile!!
+        val webViewDir = java.io.File(dataRoot, "app_webview")
+        webViewDir.deleteRecursively()
+        assertTrue(webViewDir.mkdirs())
+
+        val emptySeed = java.io.File(webViewDir, "variations_seed")
+        assertTrue(emptySeed.createNewFile())
+        // Unsigned seed: field 2 (country = "US") without field 1 (signature)
+        val unsignedSeed = java.io.File(webViewDir, "variations_seed_new")
+        unsignedSeed.writeBytes(byteArrayOf(0x12, 0x02, 'U'.code.toByte(), 'S'.code.toByte()))
+        val stamp = java.io.File(webViewDir, "variations_seed_stamp")
+        stamp.writeText("12345")
+
+        GhaddAlBasarApplication.cleanCorruptedWebViewSeedFiles(context)
+
+        assertFalse("Empty variations_seed must be removed", emptySeed.exists())
+        assertFalse("Unsigned variations_seed_new must be removed", unsignedSeed.exists())
+        assertFalse("Stamp must be cleared when corrupt seeds are removed", stamp.exists())
+
+        // Valid signed seed: field 1 (signature = "sig") + field 2 (country = "US")
+        emptySeed.writeBytes(
+            byteArrayOf(
+                0x0A, 0x03, 's'.code.toByte(), 'i'.code.toByte(), 'g'.code.toByte(),
+                0x12, 0x02, 'U'.code.toByte(), 'S'.code.toByte()
+            )
+        )
+        GhaddAlBasarApplication.cleanCorruptedWebViewSeedFiles(context)
+        assertTrue("Valid signed seed must be preserved", emptySeed.exists())
+    }
 }
-
-
-
-
 

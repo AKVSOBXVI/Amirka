@@ -166,4 +166,13 @@ object MediaStorageHelper {
         val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
+
+    fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int): Bitmap {
+        val maxSide = max(bitmap.width, bitmap.height)
+        if (maxSide <= maxDimension || maxDimension <= 0) return bitmap
+        val scale = maxDimension.toFloat() / maxSide.toFloat()
+        val targetW = max(1, (bitmap.width * scale).roundToInt())
+        val targetH = max(1, (bitmap.height * scale).roundToInt())
+        return Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+    }
 }

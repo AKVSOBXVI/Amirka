@@ -63,7 +63,8 @@ data class DetectedFaceRegion(
     val gender: DetectedGender = DetectedGender.UNKNOWN,
     val femaleConfidence: Float = 0.5f,
     val facialFeaturesBounds: RectF? = null,
-    val facialFeaturesContour: List<PointF> = emptyList()
+    val facialFeaturesContour: List<PointF> = emptyList(),
+    val isFullBodyFallback: Boolean = false
 )
 
 /**
@@ -405,7 +406,8 @@ data class DetectionMaskResult(
     val processingTimeMs: Long,
     val faceRegions: List<DetectedFaceRegion> = emptyList(),
     val rejectedFaceBounds: List<RectF> = emptyList(),
-    val limbRegions: List<LimbBlurRegion> = emptyList()
+    val limbRegions: List<LimbBlurRegion> = emptyList(),
+    val hasForegroundPersonPresence: Boolean = false
 ) {
     val hasDetectedPeople: Boolean
         get() = detectedFacesCount > 0 || faceRegions.isNotEmpty() || limbRegions.isNotEmpty() || personCoveragePercent >= 2
@@ -422,7 +424,8 @@ sealed interface ImageStudioState {
         val originalBitmap: Bitmap,
         val blurredBitmap: Bitmap,
         val detection: DetectionMaskResult,
-        val savedSuccessfully: Boolean = false
+        val savedSuccessfully: Boolean = false,
+        val isCameraCapture: Boolean = false
     ) : ImageStudioState
     data class Error(val messageAr: String) : ImageStudioState
 }

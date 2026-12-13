@@ -306,11 +306,16 @@ object SharedSpeciesFilterRules {
     private val HUMAN_EVIDENCE_TOKENS = setOf(
         "person", "human", "face", "head", "hair", "beard", "mustache", "smile",
         "selfie", "man", "woman", "girl", "boy", "child", "people", "portrait",
-        "clothing", "clothes", "shirt", "dress", "jacket", "outerwear", "coat",
-        "hijab", "headscarf", "scarf", "glasses", "sunglasses", "eyewear",
-        "eyebrow", "forehead", "cheek", "chin", "neck", "shoulder", "hand",
-        "arm", "skin", "crowd", "fashion", "eye", "nose", "mouth", "ear",
-        "suit", "necktie", "tie", "tuxedo", "skirt", "gown", "blouse", "abaya"
+        "female", "male", "lady", "gentleman", "torso", "leg", "legs", "foot", "feet",
+        "clothing", "clothes", "apparel", "shirt", "dress", "jacket", "outerwear", "coat",
+        "sleeve", "pants", "trousers", "jeans", "hijab", "headscarf", "scarf",
+        "glasses", "sunglasses", "eyewear", "eyebrow", "forehead", "cheek", "chin",
+        "neck", "shoulder", "hand", "arm", "skin", "crowd", "fashion", "eye",
+        "nose", "mouth", "ear", "suit", "necktie", "tie", "tuxedo", "skirt",
+        "gown", "blouse", "abaya", "cardigan", "tunic", "blazer",
+        "hairstyle", "braid", "ponytail", "heels", "stiletto", "leggings", "tights",
+        "purse", "clutch", "shawl", "niqab", "khimar", "chador", "burqa",
+        "swimsuit", "bikini", "camisole", "brassiere", "lingerie"
     )
 
     private val STRONG_MALE_CUE_TOKENS = setOf(
@@ -318,7 +323,7 @@ object SharedSpeciesFilterRules {
     )
 
     private val BODY_MALE_CUE_TOKENS = setOf(
-        "beard", "mustache", "goatee", "whiskers", "stubble", "suit", "necktie", "tie", "tuxedo"
+        "beard", "mustache", "goatee", "whiskers", "stubble", "suit", "necktie", "tie", "tuxedo", "blazer", "menswear"
     )
 
     private val MODERATE_MALE_CUE_TOKENS = setOf(
@@ -330,7 +335,11 @@ object SharedSpeciesFilterRules {
     )
 
     private val BODY_FEMALE_CUE_TOKENS = setOf(
-        "hijab", "headscarf", "veil", "lipstick", "dress", "gown", "skirt", "miniskirt", "blouse", "abaya", "handbag", "earrings"
+        "hijab", "headscarf", "veil", "lipstick", "dress", "gown", "skirt", "miniskirt",
+        "blouse", "abaya", "handbag", "earrings", "female", "cardigan", "tunic", "sundress",
+        "hairstyle", "braid", "ponytail", "heels", "stiletto", "leggings", "tights",
+        "purse", "clutch", "shawl", "niqab", "khimar", "chador", "burqa",
+        "swimsuit", "bikini", "camisole"
     )
 
     private val MODERATE_FEMALE_CUE_TOKENS = setOf(

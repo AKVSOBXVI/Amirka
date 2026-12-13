@@ -434,18 +434,69 @@ object BlurRenderer {
         when (target) {
             BlurTarget.EYES_ONLY -> {
                 for (region in regionsToRender) {
-                    drawEyesOnlyMask(maskCanvas, region, scratch)
+                    if (region.isFullBodyFallback) {
+                        if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
+                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
+                        } else {
+                            drawFeatheredRoundedRect(
+                                canvas = maskCanvas,
+                                cx = region.bounds.centerX(),
+                                cy = region.bounds.centerY(),
+                                halfW = region.bounds.width() * 0.50f,
+                                halfH = region.bounds.height() * 0.50f,
+                                scratch = scratch,
+                                featherRatio = 0.14f,
+                                cornerRatio = 0.30f
+                            )
+                        }
+                    } else {
+                        drawEyesOnlyMask(maskCanvas, region, scratch)
+                    }
                 }
             }
             BlurTarget.FULL_FACE, BlurTarget.PERSONS_AND_FACES -> {
                 for (region in regionsToRender) {
-                    drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
+                    if (region.isFullBodyFallback) {
+                        if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
+                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
+                        } else {
+                            drawFeatheredRoundedRect(
+                                canvas = maskCanvas,
+                                cx = region.bounds.centerX(),
+                                cy = region.bounds.centerY(),
+                                halfW = region.bounds.width() * 0.50f,
+                                halfH = region.bounds.height() * 0.50f,
+                                scratch = scratch,
+                                featherRatio = 0.14f,
+                                cornerRatio = 0.30f
+                            )
+                        }
+                    } else {
+                        drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
+                    }
                 }
             }
             BlurTarget.FULL_PERSON -> {
                 if (maskBmp == null) {
                     for (region in regionsToRender) {
-                        drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
+                        if (region.isFullBodyFallback) {
+                            if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
+                                drawSquareBoxMask(maskCanvas, region.bounds, scratch)
+                            } else {
+                                drawFeatheredRoundedRect(
+                                    canvas = maskCanvas,
+                                    cx = region.bounds.centerX(),
+                                    cy = region.bounds.centerY(),
+                                    halfW = region.bounds.width() * 0.50f,
+                                    halfH = region.bounds.height() * 0.50f,
+                                    scratch = scratch,
+                                    featherRatio = 0.14f,
+                                    cornerRatio = 0.30f
+                                )
+                            }
+                        } else {
+                            drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
+                        }
                     }
                 }
             }
@@ -480,7 +531,18 @@ object BlurRenderer {
                     (normRect.bottom * height).coerceIn(0f, height.toFloat())
                 )
                 if (target == BlurTarget.EYES_ONLY) {
-                    if (pixelRect.width() >= pixelRect.height() * 1.15f) {
+                    if (pixelRect.height() >= pixelRect.width() * 1.85f) {
+                        drawFeatheredRoundedRect(
+                            canvas = maskCanvas,
+                            cx = pixelRect.centerX(),
+                            cy = pixelRect.centerY(),
+                            halfW = (pixelRect.width() * 0.48f).coerceAtLeast(14f),
+                            halfH = (pixelRect.height() * 0.48f).coerceAtLeast(18f),
+                            scratch = scratch,
+                            featherRatio = 0.14f,
+                            cornerRatio = 0.30f
+                        )
+                    } else if (pixelRect.width() >= pixelRect.height() * 1.15f) {
                         drawFeatheredRoundedRect(
                             canvas = maskCanvas,
                             cx = pixelRect.centerX(),
