@@ -1135,7 +1135,8 @@ class PersonDetectorEngine(
             faceBounds = bounds,
             faceContour = contourPts,
             featurePoints = featurePoints,
-            headEulerAngleZ = screenTiltDeg
+            headEulerAngleZ = screenTiltDeg,
+            headEulerAngleY = face.headEulerAngleY
         )
 
         return DetectedFaceRegion(
@@ -2039,12 +2040,14 @@ class PersonDetectorEngine(
             faceBounds: RectF,
             faceContour: List<PointF>,
             featurePoints: List<PointF>,
-            headEulerAngleZ: Float = 0f
+            headEulerAngleZ: Float = 0f,
+            headEulerAngleY: Float = 0f
         ): FacialFeaturesEnvelope {
             if (featurePoints.size < 4) {
                 return FacialFeaturesEnvelope(bounds = null, contour = emptyList())
             }
-            val contourLimitRect = if (faceContour.size >= 6) {
+            val hasFaceContour = faceContour.size >= 6
+            val contourLimitRect = if (hasFaceContour) {
                 RectF(
                     faceContour.minOf { it.x },
                     faceContour.minOf { it.y },
@@ -2053,136 +2056,132 @@ class PersonDetectorEngine(
                 )
             } else {
                 RectF(
-                    faceBounds.left + faceBounds.width() * 0.07f,
-                    faceBounds.top + faceBounds.height() * 0.09f,
-                    faceBounds.right - faceBounds.width() * 0.07f,
-                    faceBounds.bottom - faceBounds.height() * 0.04f
+                    faceBounds.left + faceBounds.width() * 0.035f,
+                    faceBounds.top + faceBounds.height() * 0.06f,
+                    faceBounds.right - faceBounds.width() * 0.035f,
+                    faceBounds.bottom - faceBounds.height() * 0.02f
                 )
             }
 
-            // Inner safe bounds that keep hairline above forehead, ears on sides, and neck below chin strictly outside
-            val safeLeft = contourLimitRect.left + contourLimitRect.width() * 0.055f
-            val safeTop = contourLimitRect.top + contourLimitRect.height() * 0.07f
-            val safeRight = contourLimitRect.right - contourLimitRect.width() * 0.055f
-            val safeBottom = contourLimitRect.bottom - contourLimitRect.height() * 0.03f
+            // Pivot stably around the full-face contour center (or faceBounds center) so landmark
+            // jitter or partial occlusion cannot pull the mask away from either cheek.
+            val pivotX = if (hasFaceContour) {
+                faceContour.map { it.x }.average().toFloat()
+            } else {
+                faceBounds.centerX()
+            }
+            val pivotY = if (hasFaceContour) {
+                faceContour.map { it.y }.average().toFloat()
+            } else {
+                faceBounds.centerY()
+            }
 
             val rad = Math.toRadians(headEulerAngleZ.toDouble())
             val cosA = kotlin.math.cos(rad).toFloat()
             val sinA = kotlin.math.sin(rad).toFloat()
-            val cx = featurePoints.map { it.x }.average().toFloat()
-            val cy = featurePoints.map { it.y }.average().toFloat()
 
-            // Measure extents in head-tilted local frame (u = eye-to-eye axis, v = brow-to-chin axis)
-            var uMin = Float.MAX_VALUE
-            var uMax = -Float.MAX_VALUE
-            var vMin = Float.MAX_VALUE
-            var vMax = -Float.MAX_VALUE
+            // Measure landmark extents in head-tilted local frame (u = cheek-to-cheek, v = brow-to-chin)
+            var fUMin = Float.MAX_VALUE
+            var fUMax = -Float.MAX_VALUE
+            var fVMin = Float.MAX_VALUE
+            var fVMax = -Float.MAX_VALUE
             for (pt in featurePoints) {
-                val dx = pt.x - cx
-                val dy = pt.y - cy
+                val dx = pt.x - pivotX
+                val dy = pt.y - pivotY
                 val u = dx * cosA + dy * sinA
                 val v = -dx * sinA + dy * cosA
-                if (u < uMin) uMin = u
-                if (u > uMax) uMax = u
-                if (v < vMin) vMin = v
-                if (v > vMax) vMax = v
+                if (u < fUMin) fUMin = u
+                if (u > fUMax) fUMax = u
+                if (v < fVMin) fVMin = v
+                if (v > fVMax) fVMax = v
             }
 
-            val fMinX = featurePoints.minOf { it.x }
-            val fMaxX = featurePoints.maxOf { it.x }
-            val fMinY = featurePoints.minOf { it.y }
-            val fMaxY = featurePoints.maxOf { it.y }
-            val fw = (uMax - uMin).coerceAtLeast(faceBounds.width() * 0.42f)
-            val fh = (vMax - vMin).coerceAtLeast(faceBounds.height() * 0.42f)
-            val padU = fw * 0.13f
-            val padVTop = fh * 0.10f
-            val padVBottom = fh * 0.14f
-
-            val rawLeft = (fMinX - padU).coerceAtLeast(safeLeft)
-            val rawTop = (fMinY - padVTop).coerceAtLeast(safeTop)
-            val rawRight = (fMaxX + padU).coerceAtMost(safeRight)
-            val rawBottom = (fMaxY + padVBottom).coerceAtMost(safeBottom)
-            val envBounds = if (rawRight > rawLeft + 6f && rawBottom > rawTop + 6f) {
-                RectF(rawLeft, rawTop, rawRight, rawBottom)
+            val outerRefPoints = if (hasFaceContour) {
+                faceContour
             } else {
-                contourLimitRect
-            }
-
-            val envContour = if (abs(headEulerAngleZ) >= 4f) {
-                val localW = ((uMax - uMin) + padU * 2f)
-                    .coerceIn(faceBounds.width() * 0.42f, contourLimitRect.width() * 0.89f)
-                val localH = ((vMax - vMin) + padVTop + padVBottom)
-                    .coerceIn(faceBounds.height() * 0.42f, contourLimitRect.height() * 0.90f)
-                val vShift = (padVBottom - padVTop) * 0.5f
-                val localRect = RectF(
-                    cx - localW * 0.5f,
-                    cy + vShift - localH * 0.5f,
-                    cx + localW * 0.5f,
-                    cy + vShift + localH * 0.5f
+                listOf(
+                    PointF(contourLimitRect.left, contourLimitRect.top),
+                    PointF(contourLimitRect.right, contourLimitRect.top),
+                    PointF(contourLimitRect.right, contourLimitRect.bottom),
+                    PointF(contourLimitRect.left, contourLimitRect.bottom)
                 )
-                BlurRenderer.buildAnatomicalFaceContourPoints(
-                    bounds = localRect,
-                    headEulerAngleZ = headEulerAngleZ
-                ).map { pt ->
-                    PointF(
-                        pt.x.coerceIn(safeLeft, safeRight),
-                        pt.y.coerceIn(safeTop, safeBottom)
-                    )
-                }
+            }
+            var cUMin = Float.MAX_VALUE
+            var cUMax = -Float.MAX_VALUE
+            var cVMin = Float.MAX_VALUE
+            var cVMax = -Float.MAX_VALUE
+            for (pt in outerRefPoints) {
+                val dx = pt.x - pivotX
+                val dy = pt.y - pivotY
+                val u = dx * cosA + dy * sinA
+                val v = -dx * sinA + dy * cosA
+                if (u < cUMin) cUMin = u
+                if (u > cUMax) cUMax = u
+                if (v < cVMin) cVMin = v
+                if (v > cVMax) cVMax = v
+            }
+
+            val cW = (cUMax - cUMin).coerceAtLeast(faceBounds.width() * 0.62f)
+            val cH = (cVMax - cVMin).coerceAtLeast(faceBounds.height() * 0.62f)
+            val fw = (fUMax - fUMin).coerceAtLeast(cW * 0.48f)
+            val fh = (fVMax - fVMin).coerceAtLeast(cH * 0.45f)
+
+            // Safe interior bounds inside the skin perimeter: leaves scalp hair, outer ears, and neck untouched
+            val sideSafeInset = if (hasFaceContour) cW * 0.015f else cW * 0.035f
+            val topSafeInset = if (hasFaceContour) cH * 0.050f else cH * 0.075f
+            val bottomSafeInset = if (hasFaceContour) cH * 0.012f else cH * 0.020f
+            val safeUMin = cUMin + sideSafeInset
+            val safeUMax = (cUMax - sideSafeInset).coerceAtLeast(safeUMin + 6f)
+            val safeVMin = cVMin + topSafeInset
+            val safeVMax = (cVMax - bottomSafeInset).coerceAtLeast(safeVMin + 6f)
+
+            // Generous cheek, brow, and chin padding around inner landmarks, plus guaranteed cheek-to-cheek
+            // span from the face oval so neither side cheek nor jaw corners are ever exposed.
+            val yawExtra = (abs(headEulerAngleY) / 45f).coerceIn(0f, 0.14f)
+            val padU = fw * (0.24f + yawExtra)
+            val padVTop = fh * 0.18f
+            val padVBottom = fh * 0.22f
+
+            val targetUMin = kotlin.math.min(fUMin - padU, cUMin + cW * 0.030f)
+                .coerceIn(safeUMin, safeUMax - 4f)
+            val targetUMax = kotlin.math.max(fUMax + padU, cUMax - cW * 0.030f)
+                .coerceIn(targetUMin + 4f, safeUMax)
+            val targetVMin = kotlin.math.min(fVMin - padVTop, cVMin + cH * 0.068f)
+                .coerceIn(safeVMin, safeVMax - 4f)
+            val targetVMax = kotlin.math.max(fVMax + padVBottom, cVMax - cH * 0.018f)
+                .coerceIn(targetVMin + 4f, safeVMax)
+
+            val localW = (targetUMax - targetUMin).coerceAtLeast(6f)
+            val localH = (targetVMax - targetVMin).coerceAtLeast(6f)
+            val uMid = (targetUMin + targetUMax) * 0.5f
+            val vMid = (targetVMin + targetVMax) * 0.5f
+            val cxWorld = pivotX + uMid * cosA - vMid * sinA
+            val cyWorld = pivotY + uMid * sinA + vMid * cosA
+
+            val localRect = RectF(
+                cxWorld - localW * 0.5f,
+                cyWorld - localH * 0.5f,
+                cxWorld + localW * 0.5f,
+                cyWorld + localH * 0.5f
+            )
+            // Build a continuous anatomical cheek-to-cheek & brow-to-chin contour (no sharp convex-hull chords)
+            val envContour = BlurRenderer.buildAnatomicalFaceContourPoints(
+                bounds = localRect,
+                headEulerAngleZ = headEulerAngleZ
+            )
+            val envBounds = if (envContour.isNotEmpty()) {
+                RectF(
+                    envContour.minOf { it.x },
+                    envContour.minOf { it.y },
+                    envContour.maxOf { it.x },
+                    envContour.maxOf { it.y }
+                )
             } else {
-                val hull = buildConvexHull(featurePoints)
-                if (hull.size >= 6) {
-                    val hcx = hull.map { it.x }.average().toFloat()
-                    val hcy = hull.map { it.y }.average().toFloat()
-                    hull.map { pt ->
-                        val dx = pt.x - hcx
-                        val dy = pt.y - hcy
-                        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
-                        val ux = dx / dist
-                        val uy = dy / dist
-                        val ex = pt.x + ux * padU
-                        val ey = pt.y + uy * (if (dy < 0f) padVTop else padVBottom)
-                        PointF(
-                            ex.coerceIn(envBounds.left, envBounds.right),
-                            ey.coerceIn(envBounds.top, envBounds.bottom)
-                        )
-                    }
-                } else {
-                    BlurRenderer.buildAnatomicalFaceContourPoints(
-                        bounds = envBounds,
-                        headEulerAngleZ = headEulerAngleZ
-                    )
-                }
+                localRect
             }
             return FacialFeaturesEnvelope(bounds = envBounds, contour = envContour)
         }
 
-        private fun buildConvexHull(points: List<PointF>): List<PointF> {
-            if (points.size < 3) return points
-            val sorted = points.sortedWith(compareBy<PointF> { it.x }.thenBy { it.y })
-            fun cross(o: PointF, a: PointF, b: PointF): Float =
-                (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
-
-            val lower = ArrayList<PointF>(sorted.size)
-            for (p in sorted) {
-                while (lower.size >= 2 && cross(lower[lower.size - 2], lower[lower.size - 1], p) <= 0f) {
-                    lower.removeAt(lower.size - 1)
-                }
-                lower.add(p)
-            }
-            val upper = ArrayList<PointF>(sorted.size)
-            for (i in sorted.indices.reversed()) {
-                val p = sorted[i]
-                while (upper.size >= 2 && cross(upper[upper.size - 2], upper[upper.size - 1], p) <= 0f) {
-                    upper.removeAt(upper.size - 1)
-                }
-                upper.add(p)
-            }
-            lower.removeAt(lower.size - 1)
-            upper.removeAt(upper.size - 1)
-            lower.addAll(upper)
-            return lower
-        }
 
         fun computeInferenceDimensions(
             srcW: Int,

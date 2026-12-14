@@ -3027,5 +3027,230 @@ class PersonTrackingAndBlurTest {
             0.001f
         )
     }
+
+    @Test
+    fun facialFeaturesTightCoversFullCheeksBrowsMouthAndChinWithoutSideGapsWhileKeepingHairEarsNeckClear() {
+        val width = 320
+        val height = 360
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(228, 184, 154))
+        }
+        val faceBounds = RectF(80f, 80f, 240f, 280f) // w=160, h=200, cx=160, cy=180
+        val outerContour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds)
+
+        // Realistic ML Kit inner landmarks (note: cheek landmarks are cheek centers, not side edges)
+        val featurePoints = listOf(
+            PointF(116f, 138f), PointF(132f, 134f), PointF(148f, 138f), // left eyebrow
+            PointF(172f, 138f), PointF(188f, 134f), PointF(204f, 138f), // right eyebrow
+            PointF(122f, 156f), PointF(144f, 156f),                       // left eye
+            PointF(176f, 156f), PointF(198f, 156f),                       // right eye
+            PointF(160f, 158f), PointF(150f, 194f), PointF(170f, 194f),   // nose
+            PointF(124f, 192f), PointF(196f, 192f),                       // cheek centers
+            PointF(134f, 224f), PointF(160f, 232f), PointF(186f, 224f)    // mouth
+        )
+
+        val envelope = PersonDetectorEngine.buildFacialFeaturesEnvelope(
+            faceBounds = faceBounds,
+            faceContour = outerContour,
+            featurePoints = featurePoints
+        )
+        assertNotNull(envelope.bounds)
+        assertTrue(envelope.contour.size >= 12)
+
+        val region = DetectedFaceRegion(
+            trackingId = 501,
+            bounds = faceBounds,
+            faceContour = outerContour,
+            leftEyeCenter = PointF(133f, 156f),
+            rightEyeCenter = PointF(187f, 156f),
+            facialFeaturesBounds = envelope.bounds,
+            facialFeaturesContour = envelope.contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(region)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        // Full cheek-to-cheek & brow-to-chin coverage with zero side/interior gaps
+        assertTrue("Left outer cheek must be solidly blurred", Color.alpha(overlay.getPixel(104, 188)) >= 230)
+        assertTrue("Right outer cheek must be solidly blurred", Color.alpha(overlay.getPixel(216, 188)) >= 230)
+        assertTrue("Left eyebrow/temple side must be solidly blurred", Color.alpha(overlay.getPixel(114, 138)) >= 230)
+        assertTrue("Right eyebrow/temple side must be solidly blurred", Color.alpha(overlay.getPixel(206, 138)) >= 230)
+        assertTrue("Left mouth corner/lower cheek must be solidly blurred", Color.alpha(overlay.getPixel(126, 224)) >= 230)
+        assertTrue("Right mouth corner/lower cheek must be solidly blurred", Color.alpha(overlay.getPixel(194, 224)) >= 230)
+        assertTrue("Chin must be solidly blurred", Color.alpha(overlay.getPixel(160, 256)) >= 230)
+
+        // Hair above forehead, ears outside cheeks, and neck below chin remain completely untouched
+        assertEquals(0, Color.alpha(overlay.getPixel(160, 62)))
+        assertEquals(0, Color.alpha(overlay.getPixel(68, 178)))
+        assertEquals(0, Color.alpha(overlay.getPixel(252, 178)))
+        assertEquals(0, Color.alpha(overlay.getPixel(160, 298)))
+    }
+
+    @Test
+    fun facialFeaturesFallbacks_faceContourBoundsAndVideoTracking_coverCheeksAndChinWithoutCenterCollapse() {
+        val width = 320
+        val height = 360
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(224, 182, 152))
+        }
+        val faceBounds = RectF(80f, 80f, 240f, 280f)
+        val outerContour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds)
+
+        // 1. faceContour-only fallback (no facialFeaturesContour / facialFeaturesBounds)
+        val contourOnlyDetection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceBounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 502,
+                    bounds = faceBounds,
+                    faceContour = outerContour,
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.96f
+                )
+            )
+        )
+        val contourFallbackOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = contourOnlyDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        assertTrue(Color.alpha(contourFallbackOverlay.getPixel(108, 186)) >= 210)
+        assertTrue(Color.alpha(contourFallbackOverlay.getPixel(212, 186)) >= 210)
+        assertTrue(Color.alpha(contourFallbackOverlay.getPixel(160, 246)) >= 210)
+        assertEquals(0, Color.alpha(contourFallbackOverlay.getPixel(160, 62)))
+        assertEquals(0, Color.alpha(contourFallbackOverlay.getPixel(68, 178)))
+        assertEquals(0, Color.alpha(contourFallbackOverlay.getPixel(252, 178)))
+
+        // 2. bounds-only fallback (distant/fast face without contours)
+        val boundsOnlyDetection = contourOnlyDetection.copy(
+            faceRegions = listOf(contourOnlyDetection.faceRegions[0].copy(faceContour = emptyList()))
+        )
+        val boundsFallbackOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = boundsOnlyDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        assertTrue(Color.alpha(boundsFallbackOverlay.getPixel(106, 186)) >= 210)
+        assertTrue(Color.alpha(boundsFallbackOverlay.getPixel(214, 186)) >= 210)
+        assertTrue(Color.alpha(boundsFallbackOverlay.getPixel(160, 250)) >= 210)
+        assertEquals(0, Color.alpha(boundsFallbackOverlay.getPixel(160, 62)))
+
+        // 3. trackedNormalizedRegions video tracking fallback under FACIAL_FEATURES_TIGHT
+        val trackedOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = DetectionMaskResult(null, emptyList(), 0, 0, 1L),
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            trackedNormalizedRegions = listOf(RectF(80f / width, 80f / height, 240f / width, 280f / height)),
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        assertTrue(Color.alpha(trackedOverlay.getPixel(108, 188)) >= 210)
+        assertTrue(Color.alpha(trackedOverlay.getPixel(212, 188)) >= 210)
+        assertTrue(Color.alpha(trackedOverlay.getPixel(160, 248)) >= 210)
+        assertEquals(0, Color.alpha(trackedOverlay.getPixel(160, 62)))
+    }
+
+    @Test
+    fun tiltedAndYawedFacialEnvelope_coversVisibleCheekAndMouthCornersAlongRollAngle() {
+        val width = 320
+        val height = 360
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(225, 180, 150))
+        }
+        val faceBounds = RectF(80f, 80f, 240f, 280f)
+        val cx = faceBounds.centerX()
+        val cy = faceBounds.centerY()
+        val angleDeg = 25f
+        fun rotatePt(x: Float, y: Float): PointF {
+            val rad = Math.toRadians(angleDeg.toDouble())
+            val cosA = kotlin.math.cos(rad).toFloat()
+            val sinA = kotlin.math.sin(rad).toFloat()
+            val dx = x - cx
+            val dy = y - cy
+            return PointF(cx + dx * cosA - dy * sinA, cy + dx * sinA + dy * cosA)
+        }
+
+        val outerContour = BlurRenderer.buildAnatomicalFaceContourPoints(faceBounds, headEulerAngleZ = angleDeg)
+        val yawedFeatures = listOf(
+            rotatePt(126f, 138f), rotatePt(194f, 138f),
+            rotatePt(132f, 156f), rotatePt(188f, 156f),
+            rotatePt(170f, 184f), // shifted nose on 3/4 yaw
+            rotatePt(144f, 222f), rotatePt(190f, 222f)
+        )
+        val envelope = PersonDetectorEngine.buildFacialFeaturesEnvelope(
+            faceBounds = faceBounds,
+            faceContour = outerContour,
+            featurePoints = yawedFeatures,
+            headEulerAngleZ = angleDeg,
+            headEulerAngleY = 24f
+        )
+        val region = DetectedFaceRegion(
+            trackingId = 503,
+            bounds = faceBounds,
+            faceContour = outerContour,
+            leftEyeCenter = rotatePt(132f, 156f),
+            rightEyeCenter = rotatePt(188f, 156f),
+            headEulerAngleZ = angleDeg,
+            headEulerAngleY = 24f,
+            facialFeaturesBounds = envelope.bounds,
+            facialFeaturesContour = envelope.contour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = DetectionMaskResult(null, listOf(faceBounds), 0, 1, 2L, listOf(region)),
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            tightFacialFeaturesOnly = true,
+            referenceGaussianStyle = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        val rotatedLeftCheek = rotatePt(106f, 188f)
+        val rotatedRightCheek = rotatePt(214f, 188f)
+        val rotatedChin = rotatePt(160f, 252f)
+        val rotatedHairTop = rotatePt(160f, 52f)
+        assertTrue(Color.alpha(overlay.getPixel(rotatedLeftCheek.x.toInt(), rotatedLeftCheek.y.toInt())) >= 220)
+        assertTrue(Color.alpha(overlay.getPixel(rotatedRightCheek.x.toInt(), rotatedRightCheek.y.toInt())) >= 220)
+        assertTrue(Color.alpha(overlay.getPixel(rotatedChin.x.toInt(), rotatedChin.y.toInt())) >= 220)
+        assertEquals(0, Color.alpha(overlay.getPixel(rotatedHairTop.x.toInt(), rotatedHairTop.y.toInt())))
+    }
 }
 
