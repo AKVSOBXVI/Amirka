@@ -299,8 +299,16 @@ class GhaddViewModel(
 
     fun setBlurIntensity(intensity: Float) {
         viewModelScope.launch {
-            settingsRepo.updateBlurIntensity(intensity)
-            rerenderCurrentImageIfReady(intensity = intensity)
+            settingsRepo.updateBlurIntensity(intensity, manualOverride = true)
+            rerenderCurrentImageIfReady(intensity = intensity, aiAutoBlurStrength = false)
+            invalidateCompletedVideoIfNeeded()
+        }
+    }
+
+    fun setAiAutoBlurStrength(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateAiAutoBlurStrength(enabled)
+            rerenderCurrentImageIfReady(aiAutoBlurStrength = enabled)
             invalidateCompletedVideoIfNeeded()
         }
     }
@@ -448,7 +456,8 @@ class GhaddViewModel(
                         grayscale = activeSettings.grayscaleBlur,
                         tightFacialFeaturesOnly = true,
                         referenceGaussianStyle = true,
-                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
+                        aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
                     )
                 }
 
@@ -525,7 +534,8 @@ class GhaddViewModel(
                         grayscale = activeSettings.grayscaleBlur,
                         tightFacialFeaturesOnly = false,
                         referenceGaussianStyle = true,
-                        faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
+                        faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
+                        aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
                     )
                 }
 
@@ -606,7 +616,8 @@ class GhaddViewModel(
                 grayscale = activeSettings.grayscaleBlur,
                 tightFacialFeaturesOnly = !isCameraCapture,
                 referenceGaussianStyle = true,
-                faceMaskShape = faceMaskShape
+                faceMaskShape = faceMaskShape,
+                aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
             )
         }
         cachedDetection = detection
@@ -624,7 +635,8 @@ class GhaddViewModel(
     private suspend fun rerenderCurrentImageIfReady(
         style: BlurStyle = settings.value.blurStyle,
         intensity: Float = settings.value.blurIntensity,
-        grayscale: Boolean = settings.value.grayscaleBlur
+        grayscale: Boolean = settings.value.grayscaleBlur,
+        aiAutoBlurStrength: Boolean = settings.value.aiAutoBlurStrength
     ) {
         val current = _imageStudioState.value as? ImageStudioState.Ready ?: return
         val target = cachedTargetUsed ?: settings.value.blurTarget
@@ -643,7 +655,8 @@ class GhaddViewModel(
                 grayscale = grayscale,
                 tightFacialFeaturesOnly = !current.isCameraCapture,
                 referenceGaussianStyle = true,
-                faceMaskShape = faceMaskShape
+                faceMaskShape = faceMaskShape,
+                aiAutoBlurStrength = aiAutoBlurStrength
             )
         }
         _imageStudioState.value = current.copy(
@@ -847,6 +860,7 @@ class GhaddViewModel(
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private var lastLiveVideoSettingsSignature: String? = null
     private var lastLiveAnglesDeg: List<Float> = emptyList()
+    private var smoothedLiveVideoAiIntensity: Float? = null
 
     private var lastLiveCameraAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastLiveCameraTtlMs = AppSettings().effectiveStaleBoxTtlMs
@@ -860,6 +874,7 @@ class GhaddViewModel(
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
     private var lastLiveCameraSettingsSignature: String? = null
+    private var smoothedLiveCameraAiIntensity: Float? = null
 
     private var lastBrowserAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastBrowserTtlMs = AppSettings().effectiveStaleBoxTtlMs
@@ -887,6 +902,7 @@ class GhaddViewModel(
         lastLiveCameraNormalizedRegions = emptyList()
         lastLiveCameraAnglesDeg = emptyList()
         lastLiveCameraSettingsSignature = null
+        smoothedLiveCameraAiIntensity = null
         _liveCameraRegionsCount.value = 0
         _liveCameraOverlayBitmap.value = null
     }
@@ -929,12 +945,13 @@ class GhaddViewModel(
                     liveCameraConsecutiveEmpty = 0
                     lastLiveCameraNormalizedRegions = emptyList()
                     lastLiveCameraAnglesDeg = emptyList()
+                    smoothedLiveCameraAiIntensity = null
                     _liveCameraRegionsCount.value = 0
                     _liveCameraOverlayBitmap.value = null
                 }
 
                 val settingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
-                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.grayscaleBlur}|" +
+                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.aiAutoBlurStrength}|${activeSettings.grayscaleBlur}|" +
                     "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|${activeSettings.immediateClearOnAbsence}"
                 val settingsChanged = settingsSignature != lastLiveCameraSettingsSignature
                 lastLiveCameraSettingsSignature = settingsSignature
@@ -1106,18 +1123,36 @@ class GhaddViewModel(
                     null
                 } else {
                     withContext(Dispatchers.Default) {
+                        val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                            source = frameBitmap,
+                            detection = result,
+                            target = activeSettings.blurTarget,
+                            baseIntensity = activeSettings.blurIntensity,
+                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                            trackedNormalizedRegions = predicted
+                        )
+                        val effectiveCameraIntensity = if (activeSettings.aiAutoBlurStrength) {
+                            val prev = smoothedLiveCameraAiIntensity
+                            val next = if (prev == null) rawCameraIntensity else (prev * 0.72f + rawCameraIntensity * 0.28f)
+                            smoothedLiveCameraAiIntensity = next
+                            next
+                        } else {
+                            smoothedLiveCameraAiIntensity = null
+                            activeSettings.blurIntensity
+                        }
                         BlurRenderer.renderSelectiveOverlayOnly(
                             source = frameBitmap,
                             detection = result,
                             style = activeSettings.blurStyle,
                             target = activeSettings.blurTarget,
-                            intensity = activeSettings.blurIntensity,
+                            intensity = effectiveCameraIntensity,
                             trackedNormalizedRegions = predicted,
                             trackedAnglesDeg = predictedAngles,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = false,
                             referenceGaussianStyle = true,
-                            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT
+                            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
+                            aiAutoBlurStrength = false
                         )
                     }
                 }
@@ -1141,6 +1176,7 @@ class GhaddViewModel(
         liveConsecutiveSkips = 0
         liveConsecutiveEmpty = 0
         lastLiveAnglesDeg = emptyList()
+        smoothedLiveVideoAiIntensity = null
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -1183,12 +1219,13 @@ class GhaddViewModel(
                     liveConsecutiveSkips = 0
                     liveConsecutiveEmpty = 0
                     lastLiveAnglesDeg = emptyList()
+                    smoothedLiveVideoAiIntensity = null
                     _liveVideoRegions.value = emptyList()
                     _liveVideoOverlayBitmap.value = null
                 }
 
                 val liveSettingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
-                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.grayscaleBlur}|" +
+                    "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.aiAutoBlurStrength}|${activeSettings.grayscaleBlur}|" +
                     "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|" +
                     "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}"
                 val liveSettingsChanged = liveSettingsSignature != lastLiveVideoSettingsSignature
@@ -1356,18 +1393,36 @@ class GhaddViewModel(
                     null
                 } else {
                     withContext(Dispatchers.Default) {
+                        val rawVideoIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                            source = frameBitmap,
+                            detection = result,
+                            target = activeSettings.blurTarget,
+                            baseIntensity = activeSettings.blurIntensity,
+                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                            trackedNormalizedRegions = predicted
+                        )
+                        val effectiveVideoIntensity = if (activeSettings.aiAutoBlurStrength) {
+                            val prev = smoothedLiveVideoAiIntensity
+                            val next = if (prev == null) rawVideoIntensity else (prev * 0.72f + rawVideoIntensity * 0.28f)
+                            smoothedLiveVideoAiIntensity = next
+                            next
+                        } else {
+                            smoothedLiveVideoAiIntensity = null
+                            activeSettings.blurIntensity
+                        }
                         BlurRenderer.renderSelectiveOverlayOnly(
                             source = frameBitmap,
                             detection = result,
                             style = activeSettings.blurStyle,
                             target = activeSettings.blurTarget,
-                            intensity = activeSettings.blurIntensity,
+                            intensity = effectiveVideoIntensity,
                             trackedNormalizedRegions = predicted,
                             trackedAnglesDeg = predictedLiveAngles,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = true,
                             referenceGaussianStyle = true,
-                            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+                            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
+                            aiAutoBlurStrength = false
                         )
                     }
                 }
@@ -1554,7 +1609,8 @@ class GhaddViewModel(
                             intensity = activeSettings.blurIntensity,
                             trackedNormalizedRegions = finalPredictedNorm,
                             grayscale = activeSettings.grayscaleBlur,
-                            faceMaskShape = FaceMaskShape.SQUARE_BOX
+                            faceMaskShape = FaceMaskShape.SQUARE_BOX,
+                            aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
                         )
                     }
                 }

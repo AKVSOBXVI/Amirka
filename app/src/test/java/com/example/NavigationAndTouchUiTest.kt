@@ -540,5 +540,100 @@ class NavigationAndTouchUiTest {
         composeRule.waitForIdle()
         assertEquals(1, saveImageCalls)
     }
+
+    @Test
+    fun videoExport_neverAppearsInPhotoMode_andAutoBlurStrengthToggleWorks() {
+        val dummyBmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        val readyImage = com.example.domain.model.ImageStudioState.Ready(
+            sourceUriString = "content://test/photo.jpg",
+            originalBitmap = dummyBmp,
+            blurredBitmap = dummyBmp,
+            detection = com.example.domain.model.DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = emptyList(),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 5L
+            ),
+            savedSuccessfully = false
+        )
+        val selectedVideo = com.example.domain.model.VideoStudioState.Selected(
+            sourceUriString = "content://test/video.mp4",
+            durationMs = 5000L,
+            width = 640,
+            height = 480
+        )
+
+        var studioMode by androidx.compose.runtime.mutableStateOf(com.example.ui.screens.StudioMode.PHOTO)
+        var aiAutoStrength by androidx.compose.runtime.mutableStateOf(true)
+        var blurIntensity by androidx.compose.runtime.mutableStateOf(0.78f)
+        composeRule.setContent {
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                GhaddAlBasarTheme(darkTheme = true) {
+                    com.example.ui.screens.MediaStudioScreen(
+                        selectedMode = studioMode,
+                        onModeChange = { studioMode = it },
+                        settings = com.example.domain.model.AppSettings(
+                            blurIntensity = blurIntensity,
+                            aiAutoBlurStrength = aiAutoStrength
+                        ),
+                        imageState = readyImage,
+                        videoState = selectedVideo,
+                        liveVideoRegions = emptyList(),
+                        liveVideoOverlayBitmap = null,
+                        isExpandedScreen = false,
+                        onImageSelected = {},
+                        onSaveImage = {},
+                        onVideoSelected = {},
+                        onScanLiveVideoFrame = { it.recycle() },
+                        onResetLiveVideoTracking = {},
+                        onStartVideoBlur = {},
+                        onBlurStyleChange = {},
+                        onBlurTargetChange = {},
+                        onPersonFilterChange = {},
+                        onBlurIntensityChange = {
+                            blurIntensity = it
+                            aiAutoStrength = false
+                        },
+                        onAiAutoBlurStrengthChange = { aiAutoStrength = it }
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+
+        // Photo mode: even though selectedVideo is Selected, video export button/dialog must NOT appear
+        composeRule.onNodeWithTag("save_image_button").performScrollTo().assertIsDisplayed()
+        assertTrue(composeRule.onAllNodesWithTag("save_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("record_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("confirm_save_video_dialog").fetchSemanticsNodes().isEmpty())
+
+        // Toggle AI Auto Blur Strength switch off and back on
+        composeRule.onNodeWithTag("photo_studio_list")
+            .performScrollToNode(hasTestTag("ai_auto_blur_strength_switch"))
+        composeRule.onNodeWithTag("ai_auto_blur_strength_switch")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.waitForIdle()
+        assertTrue(!aiAutoStrength)
+        composeRule.onNodeWithTag("ai_auto_blur_strength_switch").performClick()
+        composeRule.waitForIdle()
+        assertTrue(aiAutoStrength)
+
+        // Switch to Video mode -> pick_video, record_video, and save_video_button (تصدير الفيديو) appear
+        composeRule.onNodeWithTag("video_mode_tab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("pick_video_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("record_video_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("save_video_button").performScrollTo().assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("confirm_save_video_dialog").assertIsDisplayed()
+
+        // Switching back to Photo mode immediately hides video export dialog and CTA
+        composeRule.onNodeWithTag("photo_mode_tab").performClick()
+        composeRule.waitForIdle()
+        assertTrue(composeRule.onAllNodesWithTag("save_video_button").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("confirm_save_video_dialog").fetchSemanticsNodes().isEmpty())
+    }
 }
 

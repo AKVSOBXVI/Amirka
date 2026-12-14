@@ -421,6 +421,8 @@ class ScreenShieldService : Service() {
             var lastRenderedStyle = initSettings.blurStyle
             var lastRenderedIntensity = initSettings.blurIntensity
             var lastRenderedGrayscale = initSettings.grayscaleBlur
+            var lastRenderedAutoStrength = initSettings.aiAutoBlurStrength
+            var smoothedShieldAiIntensity: Float? = null
             var lastNonEmptyDetectionMs = 0L
             var lastDetectorConfirmedMs = 0L
             var lastDetectorRunMs = 0L
@@ -501,11 +503,14 @@ class ScreenShieldService : Service() {
                         lastDetectorRunMs = 0L
                         consecutiveEmptyDetectorScans = 0
                         consecutiveHeavySkips = 0
+                        smoothedShieldAiIntensity = null
                         mainHandler.post { overlayView?.clearOverlay() }
                     }
 
                     val styleChangedOnStatic = activeSettings.blurStyle != lastRenderedStyle ||
-                        abs(activeSettings.blurIntensity - lastRenderedIntensity) > 0.04f ||
+                        activeSettings.aiAutoBlurStrength != lastRenderedAutoStrength ||
+                        (!activeSettings.aiAutoBlurStrength &&
+                            abs(activeSettings.blurIntensity - lastRenderedIntensity) > 0.04f) ||
                         activeSettings.grayscaleBlur != lastRenderedGrayscale
 
                     val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) {
@@ -561,11 +566,29 @@ class ScreenShieldService : Service() {
                         val heldVel = held.map { it.velocityX to it.velocityY }
                         activeNormalizedRegions = heldNorm
                         val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
+                        val staticEffectiveIntensity = if (styleChangedOnStatic && !isSolidStyle) {
+                            val resolved = BlurRenderer.resolveEffectiveBlurIntensity(
+                                source = frameBitmap,
+                                detection = null,
+                                target = activeSettings.blurTarget,
+                                baseIntensity = activeSettings.blurIntensity,
+                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                                trackedNormalizedRegions = heldNorm
+                            )
+                            if (activeSettings.aiAutoBlurStrength) {
+                                smoothedShieldAiIntensity = resolved
+                            } else {
+                                smoothedShieldAiIntensity = null
+                            }
+                            resolved
+                        } else {
+                            lastRenderedIntensity
+                        }
                         val refreshedStyled = if (styleChangedOnStatic && !isSolidStyle) {
                             BlurRenderer.createStyledBackgroundLayer(
                                 source = frameBitmap,
                                 style = activeSettings.blurStyle,
-                                intensity = activeSettings.blurIntensity,
+                                intensity = staticEffectiveIntensity,
                                 grayscale = activeSettings.grayscaleBlur,
                                 referenceGaussianStyle = true
                             )
@@ -574,8 +597,9 @@ class ScreenShieldService : Service() {
                         }
                         if (styleChangedOnStatic || shouldSmartSkipForLoad) {
                             lastRenderedStyle = activeSettings.blurStyle
-                            lastRenderedIntensity = activeSettings.blurIntensity
+                            lastRenderedIntensity = staticEffectiveIntensity
                             lastRenderedGrayscale = activeSettings.grayscaleBlur
+                            lastRenderedAutoStrength = activeSettings.aiAutoBlurStrength
                             val angles = List(heldNorm.size) { 0f }
                             mainHandler.post {
                                 val view = overlayView
@@ -782,11 +806,33 @@ class ScreenShieldService : Service() {
                     hasActiveDetections = predictedNorm.isNotEmpty()
                     activeNormalizedRegions = predictedNorm
 
+                    val rawShieldIntensity = if (shouldRenderBlurLayer) {
+                        BlurRenderer.resolveEffectiveBlurIntensity(
+                            source = frameBitmap,
+                            detection = result,
+                            target = activeSettings.blurTarget,
+                            baseIntensity = activeSettings.blurIntensity,
+                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                            trackedNormalizedRegions = predictedNorm
+                        )
+                    } else {
+                        activeSettings.blurIntensity
+                    }
+                    val effectiveShieldIntensity = if (activeSettings.aiAutoBlurStrength && shouldRenderBlurLayer) {
+                        val prev = smoothedShieldAiIntensity
+                        val next = if (prev == null) rawShieldIntensity else (prev * 0.72f + rawShieldIntensity * 0.28f)
+                        smoothedShieldAiIntensity = next
+                        next
+                    } else {
+                        if (!activeSettings.aiAutoBlurStrength) smoothedShieldAiIntensity = null
+                        activeSettings.blurIntensity
+                    }
+
                     val styledLayer = if (shouldRenderBlurLayer && !isSolidOverlayStyle(activeSettings.blurStyle)) {
                         BlurRenderer.createStyledBackgroundLayer(
                             source = frameBitmap,
                             style = activeSettings.blurStyle,
-                            intensity = activeSettings.blurIntensity,
+                            intensity = effectiveShieldIntensity,
                             grayscale = activeSettings.grayscaleBlur,
                             referenceGaussianStyle = true
                         )
@@ -803,8 +849,9 @@ class ScreenShieldService : Service() {
                     val normalizedContours: List<List<PointF>> = emptyList()
 
                     lastRenderedStyle = activeSettings.blurStyle
-                    lastRenderedIntensity = activeSettings.blurIntensity
+                    lastRenderedIntensity = effectiveShieldIntensity
                     lastRenderedGrayscale = activeSettings.grayscaleBlur
+                    lastRenderedAutoStrength = activeSettings.aiAutoBlurStrength
                     mainHandler.post {
                         val view = overlayView
                         if (view == null) {

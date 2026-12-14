@@ -44,6 +44,7 @@ class SettingsRepository(private val context: Context) {
         val IMMEDIATE_CLEAR_ON_ABSENCE = booleanPreferencesKey("immediate_clear_on_absence")
         val BLUR_IMAGE_HANDS = booleanPreferencesKey("blur_image_hands")
         val BLUR_IMAGE_LEGS = booleanPreferencesKey("blur_image_legs")
+        val AI_AUTO_BLUR_STRENGTH = booleanPreferencesKey("ai_auto_blur_strength")
 
         val PHOTOS_PROTECTED = intPreferencesKey("photos_protected")
         val VIDEOS_PROTECTED = intPreferencesKey("videos_protected")
@@ -83,7 +84,8 @@ class SettingsRepository(private val context: Context) {
             ) ?: AppSettings.DEFAULT_CONFIDENCE_THRESHOLD,
             immediateClearOnAbsence = prefs[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] ?: true,
             blurImageHands = prefs[Keys.BLUR_IMAGE_HANDS] ?: true,
-            blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true
+            blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true,
+            aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true
         )
     }
 
@@ -108,8 +110,17 @@ class SettingsRepository(private val context: Context) {
         context.privacyDataStore.edit { it[Keys.PERSON_FILTER] = filter.name }
     }
 
-    suspend fun updateBlurIntensity(intensity: Float) {
-        context.privacyDataStore.edit { it[Keys.BLUR_INTENSITY] = intensity.coerceIn(0.25f, 1.0f) }
+    suspend fun updateBlurIntensity(intensity: Float, manualOverride: Boolean = true) {
+        context.privacyDataStore.edit {
+            it[Keys.BLUR_INTENSITY] = intensity.coerceIn(0.25f, 1.0f)
+            if (manualOverride) {
+                it[Keys.AI_AUTO_BLUR_STRENGTH] = false
+            }
+        }
+    }
+
+    suspend fun updateAiAutoBlurStrength(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.AI_AUTO_BLUR_STRENGTH] = enabled }
     }
 
     suspend fun updateGrayscaleBlur(enabled: Boolean) {

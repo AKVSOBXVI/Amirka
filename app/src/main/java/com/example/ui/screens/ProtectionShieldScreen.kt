@@ -166,6 +166,7 @@ fun ProtectionShieldScreen(
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     onBlurImageHandsChange: (Boolean) -> Unit = {},
     onBlurImageLegsChange: (Boolean) -> Unit = {},
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
@@ -266,6 +267,7 @@ fun ProtectionShieldScreen(
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onBlurImageHandsChange = onBlurImageHandsChange,
                         onBlurImageLegsChange = onBlurImageLegsChange,
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame
                     )
 

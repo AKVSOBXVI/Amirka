@@ -67,6 +67,187 @@ object BlurRenderer {
         return 28f + norm * 92f
     }
 
+    /**
+     * Pure-math solver computing optimal Gaussian obscurity strength from target size ratios,
+     * local detail/contrast score, and blur target mode so both close-up high-detail portraits
+     * and distant smaller faces match the reference smooth Gaussian look cleanly.
+     */
+    fun computeAiTargetStrengthFromMetrics(
+        widthRatio: Float,
+        heightRatio: Float,
+        areaRatio: Float,
+        detailScore: Float,
+        target: BlurTarget,
+        isFullBodyFallback: Boolean = false
+    ): Float {
+        val clampedW = widthRatio.coerceIn(0f, 1f)
+        val clampedH = heightRatio.coerceIn(0f, 1f)
+        val clampedArea = areaRatio.coerceIn(0f, 1f)
+        val clampedDetail = detailScore.coerceIn(0f, 1f)
+
+        val scaleMetric = (max(clampedW, clampedH * 0.82f) * 0.65f + sqrt(clampedArea) * 0.35f)
+            .coerceIn(0f, 1f)
+
+        // Larger / closer faces contain finer eye/skin structure and need deeper Gaussian smoothing.
+        val sizeContribution = when {
+            scaleMetric >= 0.38f -> 0.84f + ((scaleMetric - 0.38f) / 0.62f).coerceIn(0f, 1f) * 0.06f
+            scaleMetric >= 0.14f -> 0.76f + ((scaleMetric - 0.14f) / 0.24f).coerceIn(0f, 1f) * 0.08f
+            else -> 0.68f + (scaleMetric / 0.14f).coerceIn(0f, 1f) * 0.08f
+        }
+
+        val detailBoost = (clampedDetail - 0.35f) * 0.11f
+        val targetBias = when {
+            isFullBodyFallback -> -0.02f
+            target == BlurTarget.EYES_ONLY -> 0.04f
+            target == BlurTarget.FULL_PERSON -> -0.02f
+            else -> 0.015f
+        }
+
+        return (sizeContribution + detailBoost + targetBias).coerceIn(0.64f, 0.96f)
+    }
+
+    /**
+     * Fast 10x10 local luminance edge/contrast estimator inside a target face or body region.
+     * Returns normalized [0..1] detail score (0 = soft/flat, 1 = crisp high-contrast features).
+     */
+    fun computeRegionDetailScore(source: Bitmap, regionRect: RectF): Float {
+        if (source.isRecycled || source.width < 8 || source.height < 8) return 0.5f
+        val w = source.width
+        val h = source.height
+        val x0 = regionRect.left.roundToInt().coerceIn(0, w - 2)
+        val y0 = regionRect.top.roundToInt().coerceIn(0, h - 2)
+        val x1 = regionRect.right.roundToInt().coerceIn(x0 + 2, w)
+        val y1 = regionRect.bottom.roundToInt().coerceIn(y0 + 2, h)
+        val rw = (x1 - x0).coerceAtLeast(2)
+        val rh = (y1 - y0).coerceAtLeast(2)
+
+        val steps = 10
+        val stepX = max(1f, rw / steps.toFloat())
+        val stepY = max(1f, rh / steps.toFloat())
+        var gradSum = 0f
+        var lumSum = 0f
+        var lumSqSum = 0f
+        var count = 0
+
+        for (gy in 0 until steps) {
+            val py = (y0 + (gy + 0.5f) * stepY).roundToInt().coerceIn(0, h - 2)
+            for (gx in 0 until steps) {
+                val px = (x0 + (gx + 0.5f) * stepX).roundToInt().coerceIn(0, w - 2)
+                val c = source.getPixel(px, py)
+                val cx = source.getPixel(px + 1, py)
+                val cy = source.getPixel(px, py + 1)
+
+                val l = (((c ushr 16) and 0xFF) * 30 + ((c ushr 8) and 0xFF) * 59 + (c and 0xFF) * 11) / 100f
+                val lx = (((cx ushr 16) and 0xFF) * 30 + ((cx ushr 8) and 0xFF) * 59 + (cx and 0xFF) * 11) / 100f
+                val ly = (((cy ushr 16) and 0xFF) * 30 + ((cy ushr 8) and 0xFF) * 59 + (cy and 0xFF) * 11) / 100f
+
+                gradSum += (abs(lx - l) + abs(ly - l)) * 0.5f
+                lumSum += l
+                lumSqSum += l * l
+                count++
+            }
+        }
+        if (count == 0) return 0.5f
+        val meanGrad = gradSum / count
+        val meanLum = lumSum / count
+        val variance = (lumSqSum / count - meanLum * meanLum).coerceAtLeast(0f)
+        val stdDev = sqrt(variance)
+
+        val edgeNorm = (meanGrad / 28f).coerceIn(0f, 1f)
+        val contrastNorm = (stdDev / 72f).coerceIn(0f, 1f)
+        return (edgeNorm * 0.62f + contrastNorm * 0.38f).coerceIn(0f, 1f)
+    }
+
+    /**
+     * Computes the effective blur intensity for the current frame/image:
+     * - When [aiAutoStrengthEnabled] is false, preserves [baseIntensity] (manual user override).
+     * - When [aiAutoStrengthEnabled] is true, adapts strength dynamically to target size and detail.
+     */
+    fun resolveEffectiveBlurIntensity(
+        source: Bitmap,
+        detection: DetectionMaskResult?,
+        target: BlurTarget,
+        baseIntensity: Float,
+        aiAutoStrengthEnabled: Boolean,
+        trackedNormalizedRegions: List<RectF> = emptyList()
+    ): Float {
+        val clampedBase = baseIntensity.coerceIn(0.25f, 1.0f)
+        if (!aiAutoStrengthEnabled) return clampedBase
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+            return clampedBase.coerceIn(0.68f, 0.92f)
+        }
+
+        val fw = source.width.toFloat()
+        val fh = source.height.toFloat()
+        val frameArea = (fw * fh).coerceAtLeast(1f)
+
+        data class CandidateRect(val rect: RectF, val isFullBodyFallback: Boolean)
+
+        val candidates = ArrayList<CandidateRect>()
+        if (detection != null) {
+            if (detection.faceRegions.isNotEmpty()) {
+                detection.faceRegions.forEach { r ->
+                    candidates.add(CandidateRect(r.bounds, r.isFullBodyFallback))
+                }
+            } else if (detection.faceBounds.isNotEmpty()) {
+                detection.faceBounds.forEach { b ->
+                    candidates.add(CandidateRect(b, false))
+                }
+            }
+        }
+        if (candidates.isEmpty() && trackedNormalizedRegions.isNotEmpty()) {
+            trackedNormalizedRegions.forEach { nr ->
+                candidates.add(
+                    CandidateRect(
+                        rect = RectF(nr.left * fw, nr.top * fh, nr.right * fw, nr.bottom * fh),
+                        isFullBodyFallback = nr.height() >= nr.width() * 1.85f
+                    )
+                )
+            }
+        }
+        if (candidates.isEmpty() && detection != null && detection.limbRegions.isNotEmpty()) {
+            detection.limbRegions.forEach { limb ->
+                candidates.add(CandidateRect(limb.boundingRect(), true))
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            val cov = (detection?.personCoveragePercent ?: 0).coerceIn(0, 100)
+            if (cov >= 2) {
+                val frac = (cov / 100f).coerceIn(0f, 1f)
+                return computeAiTargetStrengthFromMetrics(
+                    widthRatio = sqrt(frac),
+                    heightRatio = sqrt(frac),
+                    areaRatio = frac,
+                    detailScore = 0.5f,
+                    target = target,
+                    isFullBodyFallback = true
+                )
+            }
+            return clampedBase.coerceIn(0.68f, 0.90f)
+        }
+
+        var strongestRequired = 0.68f
+        for (cand in candidates) {
+            val r = cand.rect
+            val rw = r.width().coerceAtLeast(1f)
+            val rh = r.height().coerceAtLeast(1f)
+            val detail = computeRegionDetailScore(source, r)
+            val candidateStrength = computeAiTargetStrengthFromMetrics(
+                widthRatio = rw / fw,
+                heightRatio = rh / fh,
+                areaRatio = (rw * rh) / frameArea,
+                detailScore = detail,
+                target = target,
+                isFullBodyFallback = cand.isFullBodyFallback
+            )
+            if (candidateStrength > strongestRequired) {
+                strongestRequired = candidateStrength
+            }
+        }
+        return strongestRequired.coerceIn(0.64f, 0.96f)
+    }
+
     fun createStyledBackgroundLayer(
         source: Bitmap,
         style: BlurStyle,
@@ -120,7 +301,8 @@ object BlurRenderer {
         } else {
             FaceMaskShape.STANDARD_CONTOUR
         },
-        trackedAnglesDeg: List<Float> = emptyList()
+        trackedAnglesDeg: List<Float> = emptyList(),
+        aiAutoBlurStrength: Boolean = false
     ): Bitmap {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -152,7 +334,8 @@ object BlurRenderer {
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             referenceGaussianStyle = referenceGaussianStyle,
             faceMaskShape = faceMaskShape,
-            trackedAnglesDeg = trackedAnglesDeg
+            trackedAnglesDeg = trackedAnglesDeg,
+            aiAutoBlurStrength = aiAutoBlurStrength
         )
     }
 
@@ -173,7 +356,8 @@ object BlurRenderer {
         } else {
             FaceMaskShape.STANDARD_CONTOUR
         },
-        trackedAnglesDeg: List<Float> = emptyList()
+        trackedAnglesDeg: List<Float> = emptyList(),
+        aiAutoBlurStrength: Boolean = false
     ): Bitmap? {
         val selection = StrictPersonFilterEngine.filterRegions(
             regions = detection.faceRegions,
@@ -206,7 +390,8 @@ object BlurRenderer {
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             referenceGaussianStyle = referenceGaussianStyle,
             faceMaskShape = faceMaskShape,
-            trackedAnglesDeg = trackedAnglesDeg
+            trackedAnglesDeg = trackedAnglesDeg,
+            aiAutoBlurStrength = aiAutoBlurStrength
         )
     }
 
@@ -225,7 +410,8 @@ object BlurRenderer {
         } else {
             FaceMaskShape.STANDARD_CONTOUR
         },
-        trackedAnglesDeg: List<Float> = emptyList()
+        trackedAnglesDeg: List<Float> = emptyList(),
+        aiAutoBlurStrength: Boolean = false
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -242,8 +428,16 @@ object BlurRenderer {
 
         val width = safeSource.width
         val height = safeSource.height
+        val effectiveIntensity = resolveEffectiveBlurIntensity(
+            source = safeSource,
+            detection = detection,
+            target = target,
+            baseIntensity = intensity,
+            aiAutoStrengthEnabled = aiAutoBlurStrength,
+            trackedNormalizedRegions = trackedNormalizedRegions
+        )
 
-        val styledLayer = createStyledBackgroundLayer(safeSource, style, intensity, grayscale, referenceGaussianStyle)
+        val styledLayer = createStyledBackgroundLayer(safeSource, style, effectiveIntensity, grayscale, referenceGaussianStyle)
         val combinedMask = buildSoftAlphaMask(
             width = width,
             height = height,
@@ -312,7 +506,8 @@ object BlurRenderer {
         } else {
             FaceMaskShape.STANDARD_CONTOUR
         },
-        trackedAnglesDeg: List<Float> = emptyList()
+        trackedAnglesDeg: List<Float> = emptyList(),
+        aiAutoBlurStrength: Boolean = false
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
@@ -320,12 +515,20 @@ object BlurRenderer {
 
         val width = source.width
         val height = source.height
+        val effectiveIntensity = resolveEffectiveBlurIntensity(
+            source = source,
+            detection = detection,
+            target = target,
+            baseIntensity = intensity,
+            aiAutoStrengthEnabled = aiAutoBlurStrength,
+            trackedNormalizedRegions = trackedNormalizedRegions
+        )
 
         val ownStyledLayer = precomputedStyledLayer == null
         val styledLayer = precomputedStyledLayer ?: createStyledBackgroundLayer(
             source = source,
             style = style,
-            intensity = intensity,
+            intensity = effectiveIntensity,
             grayscale = grayscale,
             referenceGaussianStyle = referenceGaussianStyle
         )
@@ -865,7 +1068,7 @@ object BlurRenderer {
         val effW = (contourW * outerScale).coerceAtLeast(6f)
         val effH = (contourH * outerScale).coerceAtLeast(6f)
         val minorRadius = (min(effW, effH) * 0.5f).coerceAtLeast(3f)
-        val featherPx = (minorRadius * featherRatio).coerceIn(3f, 34f)
+        val featherPx = (minorRadius * featherRatio).coerceIn(3f, 50f)
         val innerScaleFactor = ((minorRadius - featherPx * 1.05f) / minorRadius).coerceIn(0.72f, 0.85f)
         val deepScaleFactor = ((minorRadius - featherPx * 1.45f) / minorRadius).coerceIn(0.64f, innerScaleFactor * 0.92f)
 
@@ -1134,7 +1337,12 @@ object BlurRenderer {
             (0.34f - norm * 0.16f).coerceIn(0.18f, 0.34f)
         }
         val minWorkingDim = min(min(srcW, srcH), 56).toFloat()
-        val targetMinor = (baseMinor * downscaleFactor).coerceIn(minWorkingDim, 180f)
+        val maxWorkingCap = if (referenceGaussianStyle) {
+            (180f - norm * 46f).coerceIn(minWorkingDim, 180f)
+        } else {
+            180f
+        }
+        val targetMinor = (baseMinor * downscaleFactor).coerceIn(minWorkingDim, maxWorkingCap)
         val workRatio = (targetMinor / baseMinor).coerceIn(0.05f, 1.0f)
 
         val smallW = max(min(srcW, 56), (srcW * workRatio).roundToInt()).coerceAtMost(srcW)
@@ -1159,7 +1367,7 @@ object BlurRenderer {
         } else {
             0.048f + norm * 0.072f
         }
-        val passRadius = (smallMinor * radiusFraction).roundToInt().coerceIn(2, 16)
+        val passRadius = (smallMinor * radiusFraction).roundToInt().coerceIn(2, 20)
 
         val pass1 = stackBlur(small, passRadius)
         if (pass1 !== small) small.recycle()

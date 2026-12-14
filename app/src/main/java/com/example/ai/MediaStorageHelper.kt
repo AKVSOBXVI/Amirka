@@ -167,6 +167,12 @@ object MediaStorageHelper {
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 
+    fun createVideoCaptureUri(context: Context): Uri {
+        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+        val file = File(dir, "capture_video_${System.currentTimeMillis()}.mp4")
+        return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    }
+
     fun scaleBitmapIfNeeded(bitmap: Bitmap, maxDimension: Int): Bitmap {
         val maxSide = max(bitmap.width, bitmap.height)
         if (maxSide <= maxDimension || maxDimension <= 0) return bitmap

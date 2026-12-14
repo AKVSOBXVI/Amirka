@@ -676,10 +676,10 @@ class PersonDetectorEngine(
                         }
                     }
                 }
-            } else if (shouldInspectUnmatchedBodyBlobs) {
+            } else if (shouldInspectUnmatchedBodyBlobs && subjectSpeciesFilter != null) {
                 ensureBodyMaskComputed()
                 val mask = rawMaskBitmap
-                if (mask != null && subjectSpeciesFilter != null) {
+                if (mask != null) {
                     val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(mask, padRatio = 0.04f)
                     for (normBlob in blobs) {
                         if (allFaceNormsSnapshot.any { RectF.intersects(it, normBlob) }) {

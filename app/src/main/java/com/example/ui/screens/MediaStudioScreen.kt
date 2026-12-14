@@ -160,6 +160,7 @@ fun MediaStudioScreen(
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     onBlurImageHandsChange: (Boolean) -> Unit = {},
     onBlurImageLegsChange: (Boolean) -> Unit = {},
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     modifier: Modifier = Modifier
 ) {
@@ -201,7 +202,44 @@ fun MediaStudioScreen(
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) onVideoSelected(uri)
+        if (uri != null) {
+            onResetLiveVideoTracking()
+            onVideoSelected(uri)
+        }
+    }
+
+    var pendingCaptureVideoUri by remember { mutableStateOf<Uri?>(null) }
+    val videoCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CaptureVideo()
+    ) { success ->
+        val capturedUri = pendingCaptureVideoUri
+        pendingCaptureVideoUri = null
+        if (success && capturedUri != null) {
+            onResetLiveVideoTracking()
+            onVideoSelected(capturedUri)
+        }
+    }
+
+    fun launchVideoCaptureFlow() {
+        runCatching {
+            val uri = com.example.ai.MediaStorageHelper.createVideoCaptureUri(context)
+            pendingCaptureVideoUri = uri
+            videoCaptureLauncher.launch(uri)
+        }.onFailure {
+            pendingCaptureVideoUri = null
+        }
+    }
+
+    val videoCameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasCameraPermission = granted
+        if (granted) {
+            cameraPermissionDenied = false
+            launchVideoCaptureFlow()
+        } else {
+            cameraPermissionDenied = true
+        }
     }
 
     Column(
@@ -338,10 +376,12 @@ fun MediaStudioScreen(
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onBlurImageHandsChange = onBlurImageHandsChange,
-                        onBlurImageLegsChange = onBlurImageLegsChange
+                        onBlurImageLegsChange = onBlurImageLegsChange,
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
+                        isVideoModeActive = selectedMode == StudioMode.VIDEO,
                         videoState = videoState,
                         settings = settings,
                         liveVideoRegions = liveVideoRegions,
@@ -355,11 +395,33 @@ fun MediaStudioScreen(
                                 )
                             }
                         },
+                        onRecordVideo = {
+                            val grantedNow = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            hasCameraPermission = grantedNow
+                            if (grantedNow) {
+                                launchVideoCaptureFlow()
+                            } else {
+                                runCatching {
+                                    videoCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                }
+                            }
+                        },
                         onScanLiveVideoFrame = onScanLiveVideoFrame,
                         onResetLiveVideoTracking = onResetLiveVideoTracking,
-                        onStartVideoBlur = onStartVideoBlur,
+                        onStartVideoBlur = {
+                            if (selectedMode == StudioMode.VIDEO) {
+                                onStartVideoBlur()
+                            }
+                        },
                         onCancelVideoBlur = onCancelVideoBlur,
-                        onSaveVideo = onSaveVideo,
+                        onSaveVideo = {
+                            if (selectedMode == StudioMode.VIDEO) {
+                                onSaveVideo()
+                            }
+                        },
                         onBlurStyleChange = onBlurStyleChange,
                         onBlurTargetChange = onBlurTargetChange,
                         onPersonFilterChange = onPersonFilterChange,
@@ -368,6 +430,7 @@ fun MediaStudioScreen(
                         onAiObservationLevelChange = onAiObservationLevelChange,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame
                     )
                 }
@@ -437,7 +500,8 @@ private fun PhotoStudioContent(
     onConfidenceThresholdChange: (Float) -> Unit,
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
     onBlurImageHandsChange: (Boolean) -> Unit,
-    onBlurImageLegsChange: (Boolean) -> Unit
+    onBlurImageLegsChange: (Boolean) -> Unit,
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit
 ) {
     if (isExpandedScreen) {
         Row(
@@ -500,7 +564,9 @@ private fun PhotoStudioContent(
                         blurImageHands = settings.blurImageHands,
                         onBlurImageHandsChange = onBlurImageHandsChange,
                         blurImageLegs = settings.blurImageLegs,
-                        onBlurImageLegsChange = onBlurImageLegsChange
+                        onBlurImageLegsChange = onBlurImageLegsChange,
+                        aiAutoBlurStrength = settings.aiAutoBlurStrength,
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
                     )
                 }
                 item {
@@ -563,7 +629,9 @@ private fun PhotoStudioContent(
                     blurImageHands = settings.blurImageHands,
                     onBlurImageHandsChange = onBlurImageHandsChange,
                     blurImageLegs = settings.blurImageLegs,
-                    onBlurImageLegsChange = onBlurImageLegsChange
+                    onBlurImageLegsChange = onBlurImageLegsChange,
+                    aiAutoBlurStrength = settings.aiAutoBlurStrength,
+                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
                 )
             }
         }
@@ -1361,12 +1429,14 @@ private fun LiveCameraBlurPreviewBox(
 
 @Composable
 private fun VideoStudioContent(
+    isVideoModeActive: Boolean,
     videoState: VideoStudioState,
     settings: AppSettings,
     liveVideoRegions: List<RectF>,
     liveVideoOverlayBitmap: Bitmap?,
     isExpandedScreen: Boolean,
     onPickVideo: () -> Unit,
+    onRecordVideo: () -> Unit,
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
     onStartVideoBlur: () -> Unit,
@@ -1380,21 +1450,39 @@ private fun VideoStudioContent(
     onAiObservationLevelChange: (AiObservationLevel) -> Unit,
     onConfidenceThresholdChange: (Float) -> Unit,
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit,
     canScanLiveVideoFrame: () -> Boolean = { true }
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(
-                onClick = onPickVideo,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .minimumInteractiveComponentSize()
-                    .testTag("pick_video_button")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.pick_video_btn))
+                Button(
+                    onClick = onPickVideo,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("pick_video_button")
+                ) {
+                    Icon(Icons.Rounded.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.pick_video_btn))
+                }
+                FilledTonalButton(
+                    onClick = onRecordVideo,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .testTag("record_video_button")
+                ) {
+                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("تصوير فيديو")
+                }
             }
 
             when (videoState) {
@@ -1513,6 +1601,11 @@ private fun VideoStudioContent(
                             )
 
                             var showSaveVideoConfirmDialog by remember(sourceUriString) { mutableStateOf(false) }
+                            LaunchedEffect(isVideoModeActive) {
+                                if (!isVideoModeActive) {
+                                    showSaveVideoConfirmDialog = false
+                                }
+                            }
 
                             Text(
                                 text = "المدة: ${(durationMs / 1000f).roundToInt()} ثانية$dimensionsLabel • المناطق المتتبعة: ${liveVideoRegions.size}",
@@ -1520,83 +1613,85 @@ private fun VideoStudioContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
 
-                            when (videoState) {
-                                is VideoStudioState.Processing -> {
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("video_save_progress_card")
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            if (isVideoModeActive) {
+                                when (videoState) {
+                                    is VideoStudioState.Processing -> {
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("video_save_progress_card")
                                         ) {
-                                            Text(
-                                                text = "جارٍ تجهيز وحفظ الفيديو المموّه... ${(videoState.progress * 100f).roundToInt()}%",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            LinearProgressIndicator(
-                                                progress = { videoState.progress.coerceIn(0f, 1f) },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                            Text(
-                                                text = "الإطار ${videoState.currentFrame} من ${videoState.totalFrames}",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            OutlinedButton(
-                                                onClick = onCancelVideoBlur,
-                                                shape = RoundedCornerShape(12.dp),
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .minimumInteractiveComponentSize()
-                                                    .testTag("cancel_video_save_button")
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Text("إلغاء المعالجة")
+                                                Text(
+                                                    text = "جارٍ تجهيز وتصدير الفيديو المموّه... ${(videoState.progress * 100f).roundToInt()}%",
+                                                    style = MaterialTheme.typography.labelLarge,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                LinearProgressIndicator(
+                                                    progress = { videoState.progress.coerceIn(0f, 1f) },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                                Text(
+                                                    text = "الإطار ${videoState.currentFrame} من ${videoState.totalFrames}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                                OutlinedButton(
+                                                    onClick = onCancelVideoBlur,
+                                                    shape = RoundedCornerShape(12.dp),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("cancel_video_save_button")
+                                                ) {
+                                                    Text("إلغاء المعالجة")
+                                                }
                                             }
                                         }
                                     }
-                                }
 
-                                is VideoStudioState.Selected,
-                                is VideoStudioState.Completed -> {
-                                    val savedToGallery = (videoState as? VideoStudioState.Completed)?.savedToGallery == true
-                                    Button(
-                                        onClick = { showSaveVideoConfirmDialog = true },
-                                        shape = RoundedCornerShape(14.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .minimumInteractiveComponentSize()
-                                            .testTag("save_video_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (savedToGallery) {
-                                                Icons.Rounded.CheckCircle
-                                            } else {
-                                                Icons.Rounded.Save
-                                            },
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            if (savedToGallery) {
-                                                "تم الحفظ في المعرض ✓"
-                                            } else {
-                                                "حفظ الفيديو"
-                                            }
-                                        )
+                                    is VideoStudioState.Selected,
+                                    is VideoStudioState.Completed -> {
+                                        val savedToGallery = (videoState as? VideoStudioState.Completed)?.savedToGallery == true
+                                        Button(
+                                            onClick = { showSaveVideoConfirmDialog = true },
+                                            shape = RoundedCornerShape(14.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("save_video_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (savedToGallery) {
+                                                    Icons.Rounded.CheckCircle
+                                                } else {
+                                                    Icons.Rounded.Save
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                if (savedToGallery) {
+                                                    "تم تصدير الفيديو ✓"
+                                                } else {
+                                                    "تصدير الفيديو"
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                             }
 
                             val badgeText = if (videoState is VideoStudioState.Completed && videoState.savedToGallery) {
-                                "تم حفظ الفيديو المموّه في Movies/GhaddAlBasar"
+                                "تم تصدير الفيديو المموّه وحفظه في Movies/GhaddAlBasar"
                             } else {
-                                "معالجة فورية بالذاكرة فقط • بدون حفظ ما لم تختر الحفظ"
+                                "معالجة فورية بالذاكرة فقط • بدون تصدير أو حفظ ما لم تختر التصدير"
                             }
                             PrivacyBadgePill(
                                 text = badgeText,
@@ -1611,11 +1706,11 @@ private fun VideoStudioContent(
                                     )
                             )
 
-                            if (showSaveVideoConfirmDialog) {
+                            if (isVideoModeActive && showSaveVideoConfirmDialog) {
                                 AlertDialog(
                                     onDismissRequest = { showSaveVideoConfirmDialog = false },
                                     modifier = Modifier.testTag("confirm_save_video_dialog"),
-                                    title = { Text("حفظ الفيديو المموّه") },
+                                    title = { Text("تصدير الفيديو المموّه") },
                                     text = {
                                         Text(
                                             "سيتم تصدير الفيديو مع التمويه الضبابي المتتبع لملامح وميلان الوجه وحفظه في مجلد الأفلام (Movies/GhaddAlBasar). لن تُحفظ أي ملفات تلقائياً بدون طلبك."
@@ -1634,7 +1729,7 @@ private fun VideoStudioContent(
                                             },
                                             modifier = Modifier.testTag("confirm_save_video_button")
                                         ) {
-                                            Text("تأكيد الحفظ")
+                                            Text("تأكيد التصدير")
                                         }
                                     },
                                     dismissButton = {
@@ -1696,7 +1791,9 @@ private fun VideoStudioContent(
                         confidenceThreshold = settings.confidenceThreshold,
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         immediateClearOnAbsence = settings.immediateClearOnAbsence,
-                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                        onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                        aiAutoBlurStrength = settings.aiAutoBlurStrength,
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
                     )
                 }
             }
@@ -1725,7 +1822,9 @@ private fun VideoStudioContent(
                     confidenceThreshold = settings.confidenceThreshold,
                     onConfidenceThresholdChange = onConfidenceThresholdChange,
                     immediateClearOnAbsence = settings.immediateClearOnAbsence,
-                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange
+                    onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
+                    aiAutoBlurStrength = settings.aiAutoBlurStrength,
+                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
                 )
             }
         }

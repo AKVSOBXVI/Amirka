@@ -2950,5 +2950,82 @@ class PersonTrackingAndBlurTest {
         GhaddAlBasarApplication.cleanCorruptedWebViewSeedFiles(context)
         assertTrue("Valid signed seed must be preserved", emptySeed.exists())
     }
+
+    @Test
+    fun aiDynamicBlurStrength_adaptsToTargetSizeAndDetail_andRespectsManualOverride() {
+        assertTrue("AI auto blur strength must be enabled by default", AppSettings().aiAutoBlurStrength)
+
+        val closeUpHighDetail = BlurRenderer.computeAiTargetStrengthFromMetrics(
+            widthRatio = 0.45f,
+            heightRatio = 0.52f,
+            areaRatio = 0.23f,
+            detailScore = 0.90f,
+            target = BlurTarget.FULL_FACE
+        )
+        val distantLowDetail = BlurRenderer.computeAiTargetStrengthFromMetrics(
+            widthRatio = 0.08f,
+            heightRatio = 0.10f,
+            areaRatio = 0.008f,
+            detailScore = 0.15f,
+            target = BlurTarget.FULL_FACE
+        )
+        assertTrue(
+            "Close-up sharp portrait ($closeUpHighDetail) should receive stronger Gaussian blur than distant low-detail face ($distantLowDetail)",
+            closeUpHighDetail > distantLowDetail + 0.10f
+        )
+        assertTrue(closeUpHighDetail in 0.85f..0.96f)
+        assertTrue(distantLowDetail in 0.64f..0.78f)
+
+        val src = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(src)
+        canvas.drawColor(Color.rgb(210, 195, 185))
+        // Draw high-contrast sharp facial details inside a close-up region
+        val p = android.graphics.Paint().apply { color = Color.rgb(25, 22, 20) }
+        for (y in 40 until 200 step 4) {
+            canvas.drawRect(40f, y.toFloat(), 200f, (y + 2).toFloat(), p)
+        }
+        val closeUpRect = RectF(35f, 35f, 205f, 205f)
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(closeUpRect),
+            personCoveragePercent = 50,
+            detectedFacesCount = 1,
+            processingTimeMs = 1L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 1,
+                    bounds = closeUpRect,
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.95f
+                )
+            )
+        )
+
+        val autoResolved = BlurRenderer.resolveEffectiveBlurIntensity(
+            source = src,
+            detection = detection,
+            target = BlurTarget.FULL_FACE,
+            baseIntensity = 0.30f,
+            aiAutoStrengthEnabled = true
+        )
+        assertTrue(
+            "AI auto strength ($autoResolved) must dynamically scale up for large high-detail face even when base slider is low",
+            autoResolved >= 0.84f
+        )
+
+        val manualResolved = BlurRenderer.resolveEffectiveBlurIntensity(
+            source = src,
+            detection = detection,
+            target = BlurTarget.FULL_FACE,
+            baseIntensity = 0.35f,
+            aiAutoStrengthEnabled = false
+        )
+        assertEquals(
+            "Manual user override must be preserved verbatim",
+            0.35f,
+            manualResolved,
+            0.001f
+        )
+    }
 }
 

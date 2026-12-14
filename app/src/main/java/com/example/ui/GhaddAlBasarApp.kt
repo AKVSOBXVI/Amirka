@@ -538,9 +538,17 @@ fun GhaddAlBasarApp(
                                     onVideoSelected = viewModel::selectVideo,
                                     onScanLiveVideoFrame = viewModel::scanLiveVideoFrame,
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
-                                    onStartVideoBlur = { viewModel.startVideoBlurring(autoSaveToGallery = true) },
+                                    onStartVideoBlur = {
+                                        if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
+                                            viewModel.startVideoBlurring(autoSaveToGallery = true)
+                                        }
+                                    },
                                     onCancelVideoBlur = viewModel::cancelVideoProcessing,
-                                    onSaveVideo = viewModel::saveProcessedVideo,
+                                    onSaveVideo = {
+                                        if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
+                                            viewModel.saveProcessedVideo()
+                                        }
+                                    },
                                     onGetShareVideoUri = viewModel::getShareVideoUri,
                                     onBlurStyleChange = viewModel::setBlurStyle,
                                     onBlurTargetChange = viewModel::setBlurTarget,
@@ -558,6 +566,7 @@ fun GhaddAlBasarApp(
                                     onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
                                     onBlurImageHandsChange = viewModel::setBlurImageHands,
                                     onBlurImageLegsChange = viewModel::setBlurImageLegs,
+                                    onAiAutoBlurStrengthChange = viewModel::setAiAutoBlurStrength,
                                     canScanLiveVideoFrame = viewModel::canScanLiveVideoFrame
                                 )
 
@@ -605,6 +614,7 @@ fun GhaddAlBasarApp(
                                     onAiObservationLevelChange = viewModel::setAiObservationLevel,
                                     onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
                                     onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
+                                    onAiAutoBlurStrengthChange = viewModel::setAiAutoBlurStrength,
                                     onSignOut = onSignOut
                                 )
                             }

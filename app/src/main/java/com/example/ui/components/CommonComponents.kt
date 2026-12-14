@@ -475,6 +475,8 @@ fun BlurControlsCard(
     onBlurImageHandsChange: (Boolean) -> Unit = {},
     blurImageLegs: Boolean = true,
     onBlurImageLegsChange: (Boolean) -> Unit = {},
+    aiAutoBlurStrength: Boolean = true,
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     EmeraldCardSurface(modifier = modifier.fillMaxWidth()) {
@@ -784,6 +786,49 @@ fun BlurControlsCard(
                         inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     )
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "تحديد قوة الضباب تلقائياً (AI)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (aiAutoBlurStrength) {
+                                    "يضبط القوة تلقائياً حسب حجم الوجه وتفاصيل المشهد"
+                                } else {
+                                    "مُخصّص يدوياً ($strengthLevel / 10) • فعّله للعودة للتلقائي"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = aiAutoBlurStrength,
+                        onCheckedChange = onAiAutoBlurStrengthChange,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("ai_auto_blur_strength_switch")
+                    )
+                }
 
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),

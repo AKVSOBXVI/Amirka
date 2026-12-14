@@ -180,6 +180,7 @@ object VideoProcessor {
             var consecutiveHeavySkips = 0
             var lastInferLatencyMs = 0L
             var lastDetectorRunMs = -1000L
+            var smoothedAiIntensity: Float? = null
             for (frameIdx in 0 until totalFrames) {
                 coroutineContext.ensureActive()
                 val timeUs = frameIdx * frameStepMs * 1000L
@@ -212,6 +213,7 @@ object VideoProcessor {
                         lastDetectorRunMs = -1000L
                         consecutiveEmptyDetectorFrames = 0
                         consecutiveHeavySkips = 0
+                        smoothedAiIntensity = null
                     }
                     val hadTrackedBefore = lastPredictedRects.isNotEmpty()
                     val regionOrEntryChanged = diff.newEntryDetected ||
@@ -431,18 +433,37 @@ object VideoProcessor {
                         detectedPeopleFrames++
                     }
 
+                    val rawFrameIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                        source = scaledFrame,
+                        detection = detection,
+                        target = settings.blurTarget,
+                        baseIntensity = settings.blurIntensity,
+                        aiAutoStrengthEnabled = settings.aiAutoBlurStrength,
+                        trackedNormalizedRegions = predictedRects
+                    )
+                    val effectiveFrameIntensity = if (settings.aiAutoBlurStrength) {
+                        val prev = smoothedAiIntensity
+                        val next = if (prev == null) rawFrameIntensity else (prev * 0.72f + rawFrameIntensity * 0.28f)
+                        smoothedAiIntensity = next
+                        next
+                    } else {
+                        smoothedAiIntensity = null
+                        settings.blurIntensity
+                    }
+
                     val processedFrame = BlurRenderer.renderBlurredBitmap(
                         source = scaledFrame,
                         detection = detection,
                         style = settings.blurStyle,
                         target = settings.blurTarget,
-                        intensity = settings.blurIntensity,
+                        intensity = effectiveFrameIntensity,
                         trackedNormalizedRegions = predictedRects,
                         trackedAnglesDeg = predictedAngles,
                         grayscale = settings.grayscaleBlur,
                         tightFacialFeaturesOnly = true,
                         referenceGaussianStyle = true,
-                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+                        faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
+                        aiAutoBlurStrength = false
                     )
                     if (scaledFrame !== processedFrame) scaledFrame.recycle()
 
