@@ -720,11 +720,8 @@ object BlurRenderer {
             }
         }
 
-        if (trackedNormalizedRegions.isNotEmpty() &&
-            regionsToRender.isEmpty() &&
-            detection.limbRegions.isEmpty() &&
-            (!includePersonMask || maskBmp == null || detection.personCoveragePercent < 2)
-        ) {
+        val fullPersonMaskRendered = includePersonMask && maskBmp != null && detection.personCoveragePercent >= 2
+        if (trackedNormalizedRegions.isNotEmpty() && !fullPersonMaskRendered) {
             for ((idx, normRect) in trackedNormalizedRegions.withIndex()) {
                 val angleDeg = trackedAnglesDeg.getOrElse(idx) { 0f }.coerceIn(-55f, 55f)
                 val pixelRect = RectF(
@@ -733,6 +730,28 @@ object BlurRenderer {
                     (normRect.right * width).coerceIn(0f, width.toFloat()),
                     (normRect.bottom * height).coerceIn(0f, height.toFloat())
                 )
+                val pixelArea = (pixelRect.width() * pixelRect.height()).coerceAtLeast(1f)
+                val coveredByFaceRegion = regionsToRender.any { region ->
+                    val interL = max(region.bounds.left, pixelRect.left)
+                    val interT = max(region.bounds.top, pixelRect.top)
+                    val interR = min(region.bounds.right, pixelRect.right)
+                    val interB = min(region.bounds.bottom, pixelRect.bottom)
+                    val interW = max(0f, interR - interL)
+                    val interH = max(0f, interB - interT)
+                    val interArea = interW * interH
+                    val regionArea = (region.bounds.width() * region.bounds.height()).coerceAtLeast(1f)
+                    interArea / min(regionArea, pixelArea) >= 0.25f
+                }
+                val coveredByLimb = detection.limbRegions.any { limb ->
+                    val lb = limb.boundingRect()
+                    val interL = max(lb.left, pixelRect.left)
+                    val interT = max(lb.top, pixelRect.top)
+                    val interR = min(lb.right, pixelRect.right)
+                    val interB = min(lb.bottom, pixelRect.bottom)
+                    val interArea = max(0f, interR - interL) * max(0f, interB - interT)
+                    interArea / pixelArea >= 0.25f
+                }
+                if (coveredByFaceRegion || coveredByLimb) continue
                 if (target == BlurTarget.EYES_ONLY) {
                     if (pixelRect.height() >= pixelRect.width() * 1.85f) {
                         drawFeatheredRoundedRect(

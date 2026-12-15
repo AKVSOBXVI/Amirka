@@ -535,13 +535,22 @@ class PersonDetectorEngine(
                                         else -> rawPrediction
                                     }
 
-                                    nextGenderState = resolveGenderWithHysteresis(
-                                        prevState = prevGenderState,
-                                        prediction = calibratedPrediction,
-                                        nowMs = nowMs,
-                                        headYawDeg = baseRegion.headEulerAngleY
-                                    )
-                                    if (streamMode && trackingId != null) {
+                                    nextGenderState = if (hasVerifiedLockUnderOverlay &&
+                                        suppressLowQualitySingleLock &&
+                                        prevGenderState != null
+                                    ) {
+                                        // Motion blur or transient tilt in stream mode: preserve locked state
+                                        // rather than injecting an UNKNOWN vote that would drop the active blur.
+                                        prevGenderState.copy(lastClassifiedAtMs = nowMs)
+                                    } else {
+                                        resolveGenderWithHysteresis(
+                                            prevState = prevGenderState,
+                                            prediction = calibratedPrediction,
+                                            nowMs = nowMs,
+                                            headYawDeg = baseRegion.headEulerAngleY
+                                        )
+                                    }
+                                    if (streamMode && trackingId != null && nextGenderState != null) {
                                         synchronized(genderTrackStates) {
                                             genderTrackStates[trackingId] = nextGenderState
                                         }
@@ -621,7 +630,30 @@ class PersonDetectorEngine(
                             hasAmbiguousFemaleFallback = true
                         }
                     } else {
-                        rejectedBounds.add(RectF(resolvedRegion.bounds))
+                        val expectedTargetGender = if (personFilter == PersonFilter.WOMEN_ONLY) {
+                            DetectedGender.FEMALE
+                        } else {
+                            DetectedGender.MALE
+                        }
+                        val oppositeGender = if (personFilter == PersonFilter.WOMEN_ONLY) {
+                            DetectedGender.MALE
+                        } else {
+                            DetectedGender.FEMALE
+                        }
+                        val confirmedOppositeGender = resolvedRegion.gender == oppositeGender &&
+                            (nextGenderState?.confirmedFrames ?: 0) >= 2
+                        val overlapsActiveTrack = streamMode && occludedNormalizedRegions.any { occ ->
+                            RectF.intersects(occ, normRect)
+                        }
+                        val spatialMatchesTarget = streamMode &&
+                            spatialSeed?.genderState?.latchedGender == expectedTargetGender
+                        val preservePendingTargetTrack = streamMode &&
+                            !confirmedOppositeGender &&
+                            resolvedRegion.gender == DetectedGender.UNKNOWN &&
+                            (overlapsActiveTrack || spatialMatchesTarget)
+                        if (!preservePendingTargetTrack) {
+                            rejectedBounds.add(RectF(resolvedRegion.bounds))
+                        }
                     }
                 }
             }
@@ -638,7 +670,11 @@ class PersonDetectorEngine(
             }
             val shouldInspectUnmatchedBodyBlobs = personFilter != PersonFilter.WOMEN_AND_MEN &&
                 subjectSpeciesFilter != null &&
-                (candidates.isEmpty() || !streamMode || needSegmentation || occludedNormalizedRegions.isNotEmpty()) &&
+                (candidates.isEmpty() ||
+                    !streamMode ||
+                    needSegmentation ||
+                    occludedNormalizedRegions.isNotEmpty() ||
+                    (personFilter == PersonFilter.WOMEN_ONLY && silhouetteFallbackWhenNoFaces)) &&
                 (silhouetteFallbackWhenNoFaces || occludedNormalizedRegions.isNotEmpty() ||
                     personFilter == PersonFilter.WOMEN_ONLY ||
                     target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
@@ -1528,7 +1564,7 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) {
             val iter = recentSpatialStates.iterator()
             var best: SpatialTrackSnapshot? = null
-            var bestDist = 0.16f
+            var bestDist = 0.26f
             while (iter.hasNext()) {
                 val snap = iter.next()
                 if (nowMs - snap.timestampMs > SPATIAL_SNAPSHOT_TTL_MS) {
@@ -1540,7 +1576,7 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                if (dist < bestDist && ratioW > 0.50f) {
+                if (dist < bestDist && ratioW > 0.45f) {
                     bestDist = dist
                     best = snap
                 }
@@ -1855,7 +1891,7 @@ class PersonDetectorEngine(
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
-        private const val SPATIAL_SNAPSHOT_TTL_MS = 700L
+        private const val SPATIAL_SNAPSHOT_TTL_MS = 950L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2."

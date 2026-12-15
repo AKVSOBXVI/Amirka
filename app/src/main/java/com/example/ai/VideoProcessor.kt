@@ -86,11 +86,12 @@ object VideoProcessor {
 
         val retriever = MediaMetadataRetriever()
         val motionTracker = PersonMotionTracker(
-            maxMissedFrames = maxOf(settings.effectiveAbsenceConfirmFrames, 18),
-            holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+            maxMissedFrames = maxOf(settings.effectiveAbsenceConfirmFrames, 24),
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
             strictExpirationTtlMs = null
         )
-        val haloTracker = HaloMotionTracker(maxBlindFollowMs = 600L)
+        val trackFaceCache = VideoTrackFaceCache()
+        val haloTracker = HaloMotionTracker(maxBlindFollowMs = 620L)
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
         detector.resetTrackingState()
@@ -202,6 +203,7 @@ object VideoProcessor {
                     val sceneChange = diff.changeType
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
                         motionTracker.reset()
+                        trackFaceCache.reset()
                         haloTracker.reset()
                         genderStabilizer.clear()
                         detector.resetTrackingState()
@@ -246,10 +248,11 @@ object VideoProcessor {
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
                     val predictedAngles: List<Float>
+                    val renderTrackedNorms: List<RectF>
+                    val renderTrackedAngles: List<Float>
 
                     if ((canStaticHold || shouldSmartSkipForLoad) && lastDetection != null) {
                         if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
-                        detection = lastDetection
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         val held = if (sceneChange == SceneChangeType.STATIC) {
@@ -265,6 +268,19 @@ object VideoProcessor {
                             previousPredictedBounds = lastPredictedRects,
                             previousAnglesDeg = lastPredictedAngles
                         )
+                        val stabilizedHold = trackFaceCache.stabilizeDetectionForTracks(
+                            rawDetection = lastDetection,
+                            rawExtractedBounds = emptyList(),
+                            tracked = held,
+                            predictedBounds = predictedRects,
+                            predictedAngles = predictedAngles,
+                            frameWidth = encWidth,
+                            frameHeight = encHeight,
+                            leadScale = leadScale
+                        )
+                        detection = stabilizedHold.detection
+                        renderTrackedNorms = stabilizedHold.fallbackTrackedNorms
+                        renderTrackedAngles = stabilizedHold.fallbackTrackedAngles
                         lastPredictedRects = predictedRects
                         lastPredictedAngles = predictedAngles
                     } else {
@@ -324,7 +340,7 @@ object VideoProcessor {
                             (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
                         }
 
-                        detection = rawDetection.copy(
+                        val strictDetection = rawDetection.copy(
                             faceRegions = strictFaces,
                             faceBounds = strictFaces.map { it.bounds },
                             detectedFacesCount = strictFaces.size,
@@ -332,7 +348,7 @@ object VideoProcessor {
                         )
 
                         val extracted = PersonMotionTracker.extractTargetBounds(
-                            result = detection,
+                            result = strictDetection,
                             target = settings.blurTarget,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
@@ -340,9 +356,9 @@ object VideoProcessor {
                         )
                         val normalizedDetections = extracted.normalizedBounds
                         val rejectedNorm = if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
-                            detection.rejectedFaceBounds.isNotEmpty()
+                            strictDetection.rejectedFaceBounds.isNotEmpty()
                         ) {
-                            detection.rejectedFaceBounds.map { rb ->
+                            strictDetection.rejectedFaceBounds.map { rb ->
                                 RectF(
                                     (rb.left / encWidth.toFloat()).coerceIn(0f, 1f),
                                     (rb.top / encHeight.toFloat()).coerceIn(0f, 1f),
@@ -370,7 +386,7 @@ object VideoProcessor {
                             lastPredictedRects.isNotEmpty() &&
                             sceneChange != SceneChangeType.SCENE_CUT &&
                             rejectedNorm.isEmpty() &&
-                            diff.backgroundScrollDelta < 12f
+                            diff.backgroundScrollDelta < 22f
                         ) {
                             haloTracker.trackViaHalo(
                                 bitmap = scaledFrame,
@@ -382,10 +398,10 @@ object VideoProcessor {
                             emptyList()
                         }
 
-                        val foregroundOcclusionConfirmed = detection.hasForegroundPersonPresence || haloBounds.isNotEmpty()
+                        val foregroundOcclusionConfirmed = strictDetection.hasForegroundPersonPresence || haloBounds.isNotEmpty()
                         val backgroundDepartureConfirmed = normalizedDetections.isEmpty() &&
                             !foregroundOcclusionConfirmed &&
-                            (diff.backgroundScrollDelta >= 12f || rejectedNorm.isNotEmpty())
+                            (rejectedNorm.isNotEmpty() || (diff.backgroundScrollDelta >= 22f && consecutiveEmptyDetectorFrames >= 2))
 
                         val persistence = motionTracker.updateWithPersistence(
                             detectedNormalizedBounds = if (normalizedDetections.isNotEmpty()) normalizedDetections else haloBounds,
@@ -393,12 +409,13 @@ object VideoProcessor {
                             foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                             sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
                             backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                            antiFlickerGraceMs = if (settings.immediateClearOnAbsence) 280L else PersonMotionTracker.ANTI_FLICKER_GRACE_MS,
-                            occlusionGraceMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS
+                            antiFlickerGraceMs = if (settings.immediateClearOnAbsence) 280L else PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
                         )
                         val trackedRegions = persistence.tracks
                         if (persistence.clearedBySceneCutOrDeparture || trackedRegions.isEmpty()) {
                             haloTracker.reset()
+                            trackFaceCache.reset()
                             if (trackedRegions.isEmpty()) lastDetectorConfirmedMs = 0L
                         }
                         if (trackedRegions.isNotEmpty() && normalizedDetections.isNotEmpty()) {
@@ -424,7 +441,20 @@ object VideoProcessor {
                                 previousAnglesDeg = lastPredictedAngles
                             )
                         }
-                        lastDetection = detection
+                        val stabilized = trackFaceCache.stabilizeDetectionForTracks(
+                            rawDetection = strictDetection,
+                            rawExtractedBounds = normalizedDetections,
+                            tracked = trackedRegions,
+                            predictedBounds = predictedRects,
+                            predictedAngles = predictedAngles,
+                            frameWidth = encWidth,
+                            frameHeight = encHeight,
+                            leadScale = leadScale
+                        )
+                        detection = stabilized.detection
+                        renderTrackedNorms = stabilized.fallbackTrackedNorms
+                        renderTrackedAngles = stabilized.fallbackTrackedAngles
+                        lastDetection = strictDetection
                         lastPredictedRects = predictedRects
                         lastPredictedAngles = predictedAngles
                     }
@@ -439,7 +469,7 @@ object VideoProcessor {
                         target = settings.blurTarget,
                         baseIntensity = settings.blurIntensity,
                         aiAutoStrengthEnabled = settings.aiAutoBlurStrength,
-                        trackedNormalizedRegions = predictedRects
+                        trackedNormalizedRegions = renderTrackedNorms
                     )
                     val effectiveFrameIntensity = if (settings.aiAutoBlurStrength) {
                         val prev = smoothedAiIntensity
@@ -457,8 +487,8 @@ object VideoProcessor {
                         style = settings.blurStyle,
                         target = settings.blurTarget,
                         intensity = effectiveFrameIntensity,
-                        trackedNormalizedRegions = predictedRects,
-                        trackedAnglesDeg = predictedAngles,
+                        trackedNormalizedRegions = renderTrackedNorms,
+                        trackedAnglesDeg = renderTrackedAngles,
                         grayscale = settings.grayscaleBlur,
                         tightFacialFeaturesOnly = true,
                         referenceGaussianStyle = true,

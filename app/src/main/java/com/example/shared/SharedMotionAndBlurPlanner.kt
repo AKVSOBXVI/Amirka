@@ -61,7 +61,11 @@ class SharedMotionTracker(
         if (rejectedNormalizedBounds.isEmpty() || activeTracks.isEmpty()) return
         activeTracks.removeAll { track ->
             val protectedByActiveMatch = protectedNormalizedBounds.any { matched ->
-                computeMatchScore(track, matched) > 0.20f || track.bounds.intersects(matched)
+                track.bounds.intersects(matched) ||
+                    hypot(
+                        (track.bounds.centerX - matched.centerX).toDouble(),
+                        (track.bounds.centerY - matched.centerY).toDouble()
+                    ) < max(0.18, max(track.bounds.width, matched.width) * 1.1)
             }
             if (protectedByActiveMatch) return@removeAll false
             rejectedNormalizedBounds.any { rej ->
@@ -294,27 +298,45 @@ class SharedMotionTracker(
 
             if (bestIdx >= 0) {
                 val matched = unmatchedDetections.removeAt(bestIdx)
+                // Kalman-style predict-then-correct step: project prior bounds along active velocity
+                // so steady motion has zero smoothing lag while detector jitter is filtered cleanly.
+                val predictFactor = if (existing.framesMissed > 0) 0.55f else 0.72f
+                val priorShiftX = existing.velocityX * predictFactor
+                val priorShiftY = existing.velocityY * predictFactor
+                val priorW = existing.bounds.width
+                val priorH = existing.bounds.height
+                val priorLeft = (existing.bounds.left + priorShiftX).coerceIn(0f, (1f - priorW).coerceAtLeast(0f))
+                val priorTop = (existing.bounds.top + priorShiftY).coerceIn(0f, (1f - priorH).coerceAtLeast(0f))
+                val priorBounds = NormRect(
+                    left = priorLeft,
+                    top = priorTop,
+                    right = (priorLeft + priorW).coerceIn(priorLeft, 1f),
+                    bottom = (priorTop + priorH).coerceIn(priorTop, 1f)
+                )
+
                 val dx = matched.centerX - existing.bounds.centerX
                 val dy = matched.centerY - existing.bounds.centerY
-                val dw = abs(matched.width - existing.bounds.width)
-                val dh = abs(matched.height - existing.bounds.height)
-                val displacement = max(abs(dx), abs(dy)) + max(dw, dh) * 0.5f
+                val innovX = matched.centerX - priorBounds.centerX
+                val innovY = matched.centerY - priorBounds.centerY
+                val dw = abs(matched.width - priorBounds.width)
+                val dh = abs(matched.height - priorBounds.height)
+                val innovation = max(abs(innovX), abs(innovY)) + max(dw, dh) * 0.5f
 
                 val reversedDir = dx * existing.velocityX < 0f || dy * existing.velocityY < 0f
-                val alpha = when {
-                    existing.framesMissed > 0 || displacement >= 0.055f || reversedDir -> 1.0f
-                    displacement < 0.025f -> 0.42f
-                    else -> 0.62f
+                val gain = when {
+                    existing.framesMissed > 0 || innovation >= 0.050f || reversedDir -> 0.92f
+                    innovation < 0.015f -> 0.52f
+                    else -> 0.74f
                 }
 
-                val smoothedBounds = if (alpha >= 0.99f) {
+                val smoothedBounds = if (gain >= 0.99f) {
                     matched
                 } else {
                     NormRect(
-                        left = existing.bounds.left + (matched.left - existing.bounds.left) * alpha,
-                        top = existing.bounds.top + (matched.top - existing.bounds.top) * alpha,
-                        right = existing.bounds.right + (matched.right - existing.bounds.right) * alpha,
-                        bottom = existing.bounds.bottom + (matched.bottom - existing.bounds.bottom) * alpha
+                        left = (priorBounds.left + (matched.left - priorBounds.left) * gain).coerceIn(0f, 1f),
+                        top = (priorBounds.top + (matched.top - priorBounds.top) * gain).coerceIn(0f, 1f),
+                        right = (priorBounds.right + (matched.right - priorBounds.right) * gain).coerceIn(0f, 1f),
+                        bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gain).coerceIn(0f, 1f)
                     )
                 }
                 val smoothVx = if (dx * existing.velocityX < 0f) {
@@ -332,8 +354,8 @@ class SharedMotionTracker(
                     SharedTrackedRegion(
                         trackId = existing.trackId,
                         bounds = smoothedBounds,
-                        velocityX = smoothVx.coerceIn(-0.24f, 0.24f),
-                        velocityY = smoothVy.coerceIn(-0.20f, 0.20f),
+                        velocityX = smoothVx.coerceIn(-0.28f, 0.28f),
+                        velocityY = smoothVy.coerceIn(-0.24f, 0.24f),
                         framesMissed = 0,
                         lastSeenElapsedMs = nowElapsedMs
                     )
@@ -347,14 +369,26 @@ class SharedMotionTracker(
                     } else {
                         heldByAntiFlicker = true
                     }
-                    val dampedVx = existing.velocityX * 0.40f
-                    val dampedVy = existing.velocityY * 0.40f
-                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, 1f)
-                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, 1f)
-                    val heldRight = (existing.bounds.right + dampedVx).coerceIn(0f, 1f)
-                    val heldBottom = (existing.bounds.bottom + dampedVy).coerceIn(0f, 1f)
-                    val coasted = if (heldRight - heldLeft > 0.02f && heldBottom - heldTop > 0.02f) {
-                        NormRect(heldLeft, heldTop, heldRight, heldBottom)
+                    // Preserve target momentum gently during brief motion blur / occlusion so the blur
+                    // glides with the moving person instead of freezing behind them.
+                    val momentumDecay = when {
+                        existing.framesMissed <= 1 -> 0.86f
+                        existing.framesMissed <= 3 -> 0.76f
+                        else -> 0.64f
+                    }
+                    val dampedVx = existing.velocityX * momentumDecay
+                    val dampedVy = existing.velocityY * momentumDecay
+                    val w = existing.bounds.width
+                    val h = existing.bounds.height
+                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                    val coasted = if (w > 0.02f && h > 0.02f) {
+                        NormRect(
+                            left = heldLeft,
+                            top = heldTop,
+                            right = (heldLeft + w).coerceIn(heldLeft, 1f),
+                            bottom = (heldTop + h).coerceIn(heldTop, 1f)
+                        )
                     } else {
                         existing.bounds
                     }
@@ -395,8 +429,9 @@ class SharedMotionTracker(
 
     private fun computeMatchScore(existing: SharedTrackedRegion, b: NormRect): Float {
         val a = existing.bounds
-        val predCx = (a.centerX + existing.velocityX).coerceIn(0f, 1f)
-        val predCy = (a.centerY + existing.velocityY).coerceIn(0f, 1f)
+        val leadMult = 1f + min(existing.framesMissed, 4) * 0.55f
+        val predCx = (a.centerX + existing.velocityX * leadMult).coerceIn(0f, 1f)
+        val predCy = (a.centerY + existing.velocityY * leadMult).coerceIn(0f, 1f)
 
         val interLeft = max(a.left, b.left)
         val interTop = max(a.top, b.top)
@@ -414,11 +449,13 @@ class SharedMotionTracker(
         val dxCurr = a.centerX - b.centerX
         val dyCurr = a.centerY - b.centerY
         val distCurr = sqrt(dxCurr * dxCurr + dyCurr * dyCurr)
-        val dist = min(distPred, distCurr)
-        val maxDist = if (existing.framesMissed <= 3) 0.40f else 0.32f
-        if (iou <= 0f && dist > maxDist) return 0f
+        val predGate = if (existing.framesMissed in 1..4) 0.42f else 0.32f
+        val currGate = 0.32f
+        if (iou <= 0f && distCurr > currGate && distPred > predGate) return 0f
 
-        val proximity = (1f - (dist / (maxDist + 0.08f))).coerceIn(0f, 1f)
+        val dist = min(distPred, distCurr)
+        val scaleDist = max(currGate, predGate)
+        val proximity = (1f - (dist / (scaleDist + 0.06f))).coerceIn(0f, 1f)
         val areaA = max(1e-5f, a.width * a.height)
         val areaB = max(1e-5f, b.width * b.height)
         val sizeRatio = min(areaA, areaB) / max(areaA, areaB)
@@ -578,76 +615,104 @@ class SharedSceneChangeDetector(
         val totalCells = g * g
         val cellPad = 0.035f
         var bgTotalLuma = 0f
+        var bgSignedLumaShift = 0f
         var bgTotalChroma = 0f
         var bgCells = 0
         var bgMaxCellDelta = 0f
-        var bgChangedCells = 0
         var bgHighEntryCells = 0
 
         val cellCombinedDiff = FloatArray(totalCells)
+        val cellSignedLuma = FloatArray(totalCells)
+        val cellChromaDiff = FloatArray(totalCells)
+        val cellInBg = BooleanArray(totalCells)
 
         for (row in 0 until g) {
             val cy = (row + 0.5f) / g.toFloat()
             for (col in 0 until g) {
                 val cx = (col + 0.5f) / g.toFloat()
                 val idx = row * g + col
-                val dLuma = abs(current.luma[idx] - prev.luma[idx]).toFloat()
+                val signedLuma = (current.luma[idx] - prev.luma[idx]).toFloat()
+                val dLuma = abs(signedLuma)
                 val dChroma = (abs(current.chromaRG[idx] - prev.chromaRG[idx]) +
                     abs(current.chromaBY[idx] - prev.chromaBY[idx])) * 0.5f
                 val combined = max(dLuma, dChroma * 0.85f)
                 cellCombinedDiff[idx] = combined
+                cellSignedLuma[idx] = signedLuma
+                cellChromaDiff[idx] = dChroma
 
                 val insideOverlayMask = maskedOverlayRegions.any { r ->
                     cx >= (r.left - cellPad) && cx <= (r.right + cellPad) &&
                         cy >= (r.top - cellPad) && cy <= (r.bottom + cellPad)
                 }
                 if (!insideOverlayMask) {
+                    cellInBg[idx] = true
                     bgTotalLuma += dLuma
+                    bgSignedLumaShift += signedLuma
                     bgTotalChroma += dChroma
                     bgCells++
-                    if (combined > bgMaxCellDelta) bgMaxCellDelta = combined
-                    if (dLuma >= 16f || dChroma >= 18f) bgChangedCells++
-                    val insideTracked = trackedRegions.any { r ->
-                        cx >= (r.left - cellPad) && cx <= (r.right + cellPad) &&
-                            cy >= (r.top - cellPad) && cy <= (r.bottom + cellPad)
-                    }
-                    if (!insideTracked && combined >= 18f) {
-                        bgHighEntryCells++
-                    }
                 }
             }
         }
 
         if (bgCells == 0) {
             for (idx in 0 until totalCells) {
-                val dLuma = abs(current.luma[idx] - prev.luma[idx]).toFloat()
-                val dChroma = (abs(current.chromaRG[idx] - prev.chromaRG[idx]) +
-                    abs(current.chromaBY[idx] - prev.chromaBY[idx])) * 0.5f
-                val combined = cellCombinedDiff[idx]
-                bgTotalLuma += dLuma
-                bgTotalChroma += dChroma
+                cellInBg[idx] = true
+                bgTotalLuma += abs(cellSignedLuma[idx])
+                bgSignedLumaShift += cellSignedLuma[idx]
+                bgTotalChroma += cellChromaDiff[idx]
                 bgCells++
-                if (combined > bgMaxCellDelta) bgMaxCellDelta = combined
-                if (dLuma >= 16f || dChroma >= 18f) bgChangedCells++
+            }
+        }
+
+        // Remove global illumination shift (auto-exposure / room lighting change) before checking
+        // structural cuts so lighting fluctuations never break continuous video tracking.
+        val globalLumaOffset = bgSignedLumaShift / bgCells.coerceAtLeast(1)
+        var centeredTotalLuma = 0f
+        var centeredChangedCells = 0
+
+        for (row in 0 until g) {
+            val cy = (row + 0.5f) / g.toFloat()
+            for (col in 0 until g) {
+                val cx = (col + 0.5f) / g.toFloat()
+                val idx = row * g + col
+                if (!cellInBg[idx]) continue
+
+                val centeredDLuma = abs(cellSignedLuma[idx] - globalLumaOffset)
+                val dChroma = cellChromaDiff[idx]
+                val centeredCombined = max(centeredDLuma, dChroma * 0.85f)
+                centeredTotalLuma += centeredDLuma
+                if (centeredCombined > bgMaxCellDelta) bgMaxCellDelta = centeredCombined
+                if (centeredDLuma >= 16f || dChroma >= 18f) centeredChangedCells++
+
+                val insideTracked = trackedRegions.any { r ->
+                    cx >= (r.left - cellPad) && cx <= (r.right + cellPad) &&
+                        cy >= (r.top - cellPad) && cy <= (r.bottom + cellPad)
+                }
+                if (!insideTracked && centeredCombined >= 18f) {
+                    bgHighEntryCells++
+                }
             }
         }
 
         val meanLumaDiff = bgTotalLuma / bgCells.coerceAtLeast(1)
+        val centeredMeanLumaDiff = centeredTotalLuma / bgCells.coerceAtLeast(1)
         val meanChromaDiff = bgTotalChroma / bgCells.coerceAtLeast(1)
-        val meanCombinedDiff = max(meanLumaDiff, meanChromaDiff * 0.85f)
+        val meanCombinedDiff = max(centeredMeanLumaDiff, meanChromaDiff * 0.85f)
 
         val isStructuralCut = bgCells >= 16 &&
-            bgChangedCells >= (bgCells * 0.64f) &&
+            centeredChangedCells >= (bgCells * 0.64f) &&
             meanCombinedDiff >= 15.0f
 
         val newEntryDetected = bgHighEntryCells >= 3 || (bgHighEntryCells >= 2 && bgMaxCellDelta >= 26f)
 
         val changeType = when {
-            meanLumaDiff >= sceneCutThreshold ||
+            centeredMeanLumaDiff >= sceneCutThreshold ||
+                meanLumaDiff >= (sceneCutThreshold * 1.65f) ||
                 meanChromaDiff >= (sceneCutThreshold * 0.80f) ||
                 isStructuralCut -> SharedSceneChange.SCENE_CUT
             !newEntryDetected &&
-                meanLumaDiff < staticThreshold &&
+                centeredMeanLumaDiff < staticThreshold &&
+                meanLumaDiff < (staticThreshold * 2.5f) &&
                 meanChromaDiff < (staticThreshold * 1.4f) &&
                 bgMaxCellDelta < 7.5f -> SharedSceneChange.STATIC
             else -> SharedSceneChange.MOTION

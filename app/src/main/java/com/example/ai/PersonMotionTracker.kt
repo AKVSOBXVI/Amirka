@@ -1,9 +1,11 @@
 package com.example.ai
 
 import android.graphics.Bitmap
+import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
 import com.example.domain.model.BlurTarget
+import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.toNormRect
 import com.example.domain.model.toRectF
@@ -157,6 +159,8 @@ class PersonMotionTracker(
         const val MIN_ANTI_FLICKER_HOLD_MS = 200L
         const val ANTI_FLICKER_GRACE_MS = 320L
         const val OCCLUSION_PERSISTENCE_GRACE_MS = 550L
+        const val VIDEO_ANTI_FLICKER_GRACE_MS = 500L
+        const val VIDEO_OCCLUSION_GRACE_MS = 620L
         const val DEFAULT_STALE_BOX_TTL_MS = 320L
         const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
 
@@ -541,5 +545,212 @@ class PersonMotionTracker(
                 (matchedDetected ?: matchedPrev ?: 0f).coerceIn(-55f, 55f)
             }
         }
+    }
+}
+
+/**
+ * Maintains per-Track-ID facial contours and tilt angles across video frames so that:
+ * 1) Detected frames snap smoothly onto the Kalman/EMA-smoothed, velocity-led track center.
+ * 2) Missed/motion-blurred/partially-occluded frames carry forward the exact facial contour
+ *    gliding along the track's momentum without shape popping or flicker.
+ */
+class VideoTrackFaceCache {
+    private data class CachedTrackedFace(
+        val region: DetectedFaceRegion,
+        val rawNormBounds: RectF,
+        val anchorNormCenterX: Float,
+        val anchorNormCenterY: Float,
+        val frameWidth: Int,
+        val frameHeight: Int
+    )
+
+    data class StabilizedVideoFrame(
+        val detection: DetectionMaskResult,
+        val fallbackTrackedNorms: List<RectF>,
+        val fallbackTrackedAngles: List<Float>
+    )
+
+    private val cachedByTrackId = mutableMapOf<Int, CachedTrackedFace>()
+
+    fun reset() {
+        cachedByTrackId.clear()
+    }
+
+    fun stabilizeDetectionForTracks(
+        rawDetection: DetectionMaskResult,
+        rawExtractedBounds: List<RectF>,
+        tracked: List<TrackedPersonRegion>,
+        predictedBounds: List<RectF>,
+        predictedAngles: List<Float>,
+        frameWidth: Int,
+        frameHeight: Int,
+        leadScale: Float
+    ): StabilizedVideoFrame {
+        if (tracked.isEmpty()) {
+            cachedByTrackId.clear()
+            return StabilizedVideoFrame(
+                detection = rawDetection,
+                fallbackTrackedNorms = predictedBounds,
+                fallbackTrackedAngles = predictedAngles
+            )
+        }
+
+        val activeIds = tracked.map { it.trackId }.toSet()
+        cachedByTrackId.keys.retainAll(activeIds)
+
+        val fw = frameWidth.coerceAtLeast(1).toFloat()
+        val fh = frameHeight.coerceAtLeast(1).toFloat()
+        val rawRegions = rawDetection.faceRegions
+        val rawRegionNorms = rawRegions.mapIndexed { idx, r ->
+            if (rawRegions.size == rawExtractedBounds.size) {
+                rawExtractedBounds[idx]
+            } else {
+                RectF(
+                    (r.bounds.left / fw).coerceIn(0f, 1f),
+                    (r.bounds.top / fh).coerceIn(0f, 1f),
+                    (r.bounds.right / fw).coerceIn(0f, 1f),
+                    (r.bounds.bottom / fh).coerceIn(0f, 1f)
+                )
+            }
+        }
+        val usedRawIndices = BooleanArray(rawRegions.size)
+        val resolvedRegions = ArrayList<DetectedFaceRegion>(tracked.size)
+        val fallbackNorms = ArrayList<RectF>()
+        val fallbackAngles = ArrayList<Float>()
+
+        for (i in tracked.indices) {
+            val track = tracked[i]
+            val predRect = predictedBounds.getOrNull(i) ?: track.bounds
+            val predAngle = predictedAngles.getOrElse(i) { 0f }
+
+            val targetCenterX = (track.bounds.centerX() + track.velocityX * leadScale * 0.55f).coerceIn(0f, 1f)
+            val targetCenterY = (track.bounds.centerY() + track.velocityY * leadScale * 0.55f).coerceIn(0f, 1f)
+
+            // Match fresh detected face region only if track wasn't missed on this frame
+            var bestRawIdx = -1
+            if (track.framesMissed == 0 && rawRegions.isNotEmpty()) {
+                var bestScore = 0.08f
+                for (rIdx in rawRegions.indices) {
+                    if (usedRawIndices[rIdx]) continue
+                    val rn = rawRegionNorms[rIdx]
+                    val score = normalizedMatchScore(track.bounds, rn)
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestRawIdx = rIdx
+                    }
+                }
+            }
+
+            if (bestRawIdx >= 0) {
+                usedRawIndices[bestRawIdx] = true
+                val rawRegion = rawRegions[bestRawIdx]
+                val rawNorm = rawRegionNorms[bestRawIdx]
+                val dxPx = (targetCenterX - rawNorm.centerX()) * fw
+                val dyPx = (targetCenterY - rawNorm.centerY()) * fh
+                val aligned = translateFaceRegion(
+                    region = rawRegion,
+                    dxPx = dxPx,
+                    dyPx = dyPx,
+                    frameW = fw,
+                    frameH = fh,
+                    overrideAngleDeg = if (rawRegion.headEulerAngleZ == 0f && predAngle != 0f) predAngle else null
+                )
+                resolvedRegions.add(aligned)
+                cachedByTrackId[track.trackId] = CachedTrackedFace(
+                    region = aligned,
+                    rawNormBounds = RectF(rawNorm),
+                    anchorNormCenterX = targetCenterX,
+                    anchorNormCenterY = targetCenterY,
+                    frameWidth = frameWidth,
+                    frameHeight = frameHeight
+                )
+            } else {
+                val cached = cachedByTrackId[track.trackId]
+                if (cached != null && cached.frameWidth == frameWidth && cached.frameHeight == frameHeight) {
+                    val dxPx = (targetCenterX - cached.anchorNormCenterX) * fw
+                    val dyPx = (targetCenterY - cached.anchorNormCenterY) * fh
+                    val coasted = translateFaceRegion(
+                        region = cached.region,
+                        dxPx = dxPx,
+                        dyPx = dyPx,
+                        frameW = fw,
+                        frameH = fh,
+                        overrideAngleDeg = predAngle
+                    )
+                    resolvedRegions.add(coasted)
+                } else {
+                    fallbackNorms.add(predRect)
+                    fallbackAngles.add(predAngle)
+                }
+            }
+        }
+
+        // Preserve any remaining freshly detected face regions not yet matched
+        for (rIdx in rawRegions.indices) {
+            if (!usedRawIndices[rIdx]) {
+                resolvedRegions.add(rawRegions[rIdx])
+            }
+        }
+
+        val stabilizedDetection = rawDetection.copy(
+            faceRegions = resolvedRegions,
+            faceBounds = resolvedRegions.map { it.bounds },
+            detectedFacesCount = max(rawDetection.detectedFacesCount, resolvedRegions.size)
+        )
+        return StabilizedVideoFrame(
+            detection = stabilizedDetection,
+            fallbackTrackedNorms = fallbackNorms,
+            fallbackTrackedAngles = fallbackAngles
+        )
+    }
+
+    private fun normalizedMatchScore(a: RectF, b: RectF): Float {
+        val interL = max(a.left, b.left)
+        val interT = max(a.top, b.top)
+        val interR = min(a.right, b.right)
+        val interB = min(a.bottom, b.bottom)
+        val interW = max(0f, interR - interL)
+        val interH = max(0f, interB - interT)
+        val interArea = interW * interH
+        val unionArea = (a.width() * a.height()) + (b.width() * b.height()) - interArea
+        val iou = if (unionArea > 0f) interArea / unionArea else 0f
+        val dx = a.centerX() - b.centerX()
+        val dy = a.centerY() - b.centerY()
+        val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+        if (iou <= 0f && dist > 0.36f) return 0f
+        val proximity = (1f - (dist / 0.42f)).coerceIn(0f, 1f)
+        return iou * 0.55f + proximity * 0.45f
+    }
+
+    private fun translateFaceRegion(
+        region: DetectedFaceRegion,
+        dxPx: Float,
+        dyPx: Float,
+        frameW: Float,
+        frameH: Float,
+        overrideAngleDeg: Float? = null
+    ): DetectedFaceRegion {
+        if (abs(dxPx) < 0.25f && abs(dyPx) < 0.25f && overrideAngleDeg == null) {
+            return region
+        }
+        fun shiftRect(r: RectF): RectF = RectF(
+            (r.left + dxPx).coerceIn(0f, frameW),
+            (r.top + dyPx).coerceIn(0f, frameH),
+            (r.right + dxPx).coerceIn(0f, frameW),
+            (r.bottom + dyPx).coerceIn(0f, frameH)
+        )
+        fun shiftPt(p: PointF): PointF = PointF(
+            (p.x + dxPx).coerceIn(0f, frameW),
+            (p.y + dyPx).coerceIn(0f, frameH)
+        )
+        return region.copy(
+            bounds = shiftRect(region.bounds),
+            faceContour = region.faceContour.map(::shiftPt),
+            leftEyeCenter = region.leftEyeCenter?.let(::shiftPt),
+            rightEyeCenter = region.rightEyeCenter?.let(::shiftPt),
+            headEulerAngleZ = overrideAngleDeg ?: region.headEulerAngleZ,
+            facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
+            facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)
+        )
     }
 }

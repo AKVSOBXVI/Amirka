@@ -3252,5 +3252,230 @@ class PersonTrackingAndBlurTest {
         assertTrue(Color.alpha(overlay.getPixel(rotatedChin.x.toInt(), rotatedChin.y.toInt())) >= 220)
         assertEquals(0, Color.alpha(overlay.getPixel(rotatedHairTop.x.toInt(), rotatedHairTop.y.toInt())))
     }
+
+    @Test
+    fun frameSceneAnalyzer_lightingChangeDoesNotTriggerFalseSceneCut_whileHardCutStillResets() {
+        val analyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
+        val width = 160
+        val height = 120
+
+        fun buildTexturedFrame(brightnessOffset: Int, invertPattern: Boolean = false): Bitmap {
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val paint = Paint()
+            for (row in 0 until 6) {
+                for (col in 0 until 8) {
+                    val base = if (((row + col) % 2 == 0) xor invertPattern) 55 else 155
+                    val v = (base + brightnessOffset).coerceIn(0, 255)
+                    paint.color = Color.rgb(v, (v + 10).coerceAtMost(255), (v - 8).coerceAtLeast(0))
+                    canvas.drawRect(
+                        col * 20f,
+                        row * 20f,
+                        (col + 1) * 20f,
+                        (row + 1) * 20f,
+                        paint
+                    )
+                }
+            }
+            return bmp
+        }
+
+        val baseFrame = buildTexturedFrame(brightnessOffset = 0)
+        val initialDiff = analyzer.analyzeContextualDiff(baseFrame, emptyList())
+        assertEquals(SceneChangeType.SCENE_CUT, initialDiff.changeType)
+
+        // Significant exposure/lighting shift (+34 luma) with same underlying scene structure
+        val brightenedFrame = buildTexturedFrame(brightnessOffset = 34)
+        val lightingDiff = analyzer.analyzeContextualDiff(brightenedFrame, emptyList())
+        assertNotEquals(
+            "Global brightness shift should not trigger false SCENE_CUT",
+            SceneChangeType.SCENE_CUT,
+            lightingDiff.changeType
+        )
+
+        // True hard cut (completely inverted structure + high diff) must trigger SCENE_CUT immediately
+        val hardCutFrame = buildTexturedFrame(brightnessOffset = 10, invertPattern = true)
+        val cutDiff = analyzer.analyzeContextualDiff(hardCutFrame, emptyList())
+        assertEquals(SceneChangeType.SCENE_CUT, cutDiff.changeType)
+    }
+
+    @Test
+    fun videoTrackFaceCache_glidesContourAcrossFastMotionAndMissedFrames_withPersistentTrackId() {
+        val width = 320
+        val height = 240
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = 24,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        val cache = com.example.ai.VideoTrackFaceCache()
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(215, 175, 145))
+        }
+
+        fun makeFace(cxNorm: Float): Pair<DetectionMaskResult, RectF> {
+            val wPx = 64f
+            val hPx = 80f
+            val left = cxNorm * width - wPx * 0.5f
+            val top = 120f - hPx * 0.5f
+            val bounds = RectF(left, top, left + wPx, top + hPx)
+            val contour = BlurRenderer.buildAnatomicalFaceContourPoints(bounds)
+            val region = DetectedFaceRegion(
+                trackingId = 77,
+                bounds = bounds,
+                faceContour = contour,
+                facialFeaturesBounds = bounds,
+                facialFeaturesContour = contour,
+                headEulerAngleZ = 8f,
+                gender = DetectedGender.FEMALE,
+                femaleConfidence = 0.95f
+            )
+            val det = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(bounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 4L,
+                faceRegions = listOf(region)
+            )
+            val norm = RectF(
+                bounds.left / width,
+                bounds.top / height,
+                bounds.right / width,
+                bounds.bottom / height
+            )
+            return det to norm
+        }
+
+        var trackId = -1
+        var lastCx = 0.25f
+        for (step in 0..4) {
+            val cx = 0.25f + step * 0.07f
+            lastCx = cx
+            val (det, norm) = makeFace(cx)
+            val persistence = tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(norm),
+                nowElapsedMs = 1000L + step * 50L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+            )
+            assertEquals(1, persistence.tracks.size)
+            if (trackId == -1) {
+                trackId = persistence.tracks[0].trackId
+            } else {
+                assertEquals("Track ID should stay locked during fast lateral movement", trackId, persistence.tracks[0].trackId)
+            }
+            val predicted = persistence.tracks.map { it.predictedBounds(leadScale = 0.82f, padRatio = 0.16f) }
+            val stabilized = cache.stabilizeDetectionForTracks(
+                rawDetection = det,
+                rawExtractedBounds = listOf(norm),
+                tracked = persistence.tracks,
+                predictedBounds = predicted,
+                predictedAngles = listOf(8f),
+                frameWidth = width,
+                frameHeight = height,
+                leadScale = 0.82f
+            )
+            assertEquals(1, stabilized.detection.faceRegions.size)
+        }
+
+        // Simulate 2 missed motion-blurred / hand-occluded frames (+180ms & +380ms)
+        val emptyDet = DetectionMaskResult(null, emptyList(), 0, 0, 2L)
+        val missed1 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1380L,
+            foregroundOcclusionConfirmed = false,
+            antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+        )
+        assertEquals(1, missed1.tracks.size)
+        assertTrue(missed1.heldByAntiFlicker)
+        assertTrue("Track should coast forward along velocity", missed1.tracks[0].bounds.centerX() > lastCx)
+
+        val predMissed = missed1.tracks.map { it.predictedBounds(leadScale = 0.82f, padRatio = 0.16f) }
+        val stabilizedMissed = cache.stabilizeDetectionForTracks(
+            rawDetection = emptyDet,
+            rawExtractedBounds = emptyList(),
+            tracked = missed1.tracks,
+            predictedBounds = predMissed,
+            predictedAngles = listOf(8f),
+            frameWidth = width,
+            frameHeight = height,
+            leadScale = 0.82f
+        )
+        assertEquals("Cached facial contour must glide forward instead of dropping", 1, stabilizedMissed.detection.faceRegions.size)
+        assertTrue(stabilizedMissed.detection.faceRegions[0].facialFeaturesContour.isNotEmpty())
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = stabilizedMissed.detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            trackedNormalizedRegions = stabilizedMissed.fallbackTrackedNorms,
+            trackedAnglesDeg = stabilizedMissed.fallbackTrackedAngles,
+            tightFacialFeaturesOnly = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+        val coastedPxX = stabilizedMissed.detection.faceRegions[0].bounds.centerX().toInt().coerceIn(0, width - 1)
+        val coastedPxY = stabilizedMissed.detection.faceRegions[0].bounds.centerY().toInt().coerceIn(0, height - 1)
+        assertTrue(Color.alpha(overlay.getPixel(coastedPxX, coastedPxY)) >= 220)
+
+        // Genuine departure/scene cut clears immediately
+        val cleared = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1450L,
+            sceneCut = true
+        )
+        assertTrue(cleared.clearedBySceneCutOrDeparture)
+        assertTrue(cleared.tracks.isEmpty())
+    }
+
+    @Test
+    fun blurRenderer_rendersCoastingTrackedTargetAlongsideDetectedPerson() {
+        val width = 340
+        val height = 220
+        val source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(200, 170, 150))
+        }
+        val leftFace = RectF(30f, 50f, 110f, 150f)
+        val leftContour = BlurRenderer.buildAnatomicalFaceContourPoints(leftFace)
+        val leftRegion = DetectedFaceRegion(
+            trackingId = 1,
+            bounds = leftFace,
+            faceContour = leftContour,
+            facialFeaturesBounds = leftFace,
+            facialFeaturesContour = leftContour,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(leftFace),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 3L,
+            faceRegions = listOf(leftRegion)
+        )
+        val leftTrackedNorm = RectF(30f / width, 50f / height, 110f / width, 150f / height)
+        val rightCoastingNorm = RectF(220f / width, 50f / height, 300f / width, 150f / height)
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f,
+            trackedNormalizedRegions = listOf(leftTrackedNorm, rightCoastingNorm),
+            tightFacialFeaturesOnly = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        // Both the freshly detected person (left) and coasting tracked person (right) must be blurred
+        assertTrue(Color.alpha(overlay.getPixel(70, 100)) >= 210)
+        assertTrue(Color.alpha(overlay.getPixel(260, 100)) >= 210)
+        // Background gap between them remains unblurred
+        assertEquals(0, Color.alpha(overlay.getPixel(165, 100)))
+    }
 }
 

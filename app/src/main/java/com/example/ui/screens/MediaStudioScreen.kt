@@ -1866,7 +1866,12 @@ private fun LiveTrackedVideoPreviewBox(
                 newPosition: androidx.media3.common.Player.PositionInfo,
                 reason: Int
             ) {
-                onResetTracking()
+                if (reason == androidx.media3.common.Player.DISCONTINUITY_REASON_SEEK ||
+                    reason == androidx.media3.common.Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
+                    reason == androidx.media3.common.Player.DISCONTINUITY_REASON_REMOVE
+                ) {
+                    onResetTracking()
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
