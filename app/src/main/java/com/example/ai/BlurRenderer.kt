@@ -782,10 +782,10 @@ object BlurRenderer {
                         FaceMaskShape.SQUARE_BOX -> drawSquareBoxMask(maskCanvas, pixelRect, scratch)
                         FaceMaskShape.FACIAL_FEATURES_TIGHT -> {
                             val insetRect = RectF(
-                                pixelRect.left + pixelRect.width() * 0.05f,
-                                pixelRect.top + pixelRect.height() * 0.09f,
-                                pixelRect.right - pixelRect.width() * 0.05f,
-                                pixelRect.bottom - pixelRect.height() * 0.03f
+                                pixelRect.left + pixelRect.width() * 0.02f,
+                                pixelRect.top + pixelRect.height() * 0.04f,
+                                pixelRect.right - pixelRect.width() * 0.02f,
+                                pixelRect.bottom - pixelRect.height() * 0.01f
                             )
                             val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else pixelRect
                             val anatomical = buildAnatomicalFaceContourPoints(targetRect, headEulerAngleZ = angleDeg)
@@ -796,7 +796,7 @@ object BlurRenderer {
                                 cy = targetRect.centerY(),
                                 contourW = targetRect.width(),
                                 contourH = targetRect.height(),
-                                outerScale = 0.98f,
+                                outerScale = 1.04f,
                                 featherRatio = 0.14f,
                                 solidCoreFloor = 0.87f,
                                 scratch = scratch

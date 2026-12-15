@@ -3477,5 +3477,158 @@ class PersonTrackingAndBlurTest {
         // Background gap between them remains unblurred
         assertEquals(0, Color.alpha(overlay.getPixel(165, 100)))
     }
-}
 
+    @Test
+    fun videoTrackingGrace_exceeds1000ms_glidesSmoothlyWithTiltAndClearsAfterTimeoutOrEdgeExit() {
+        assertTrue(PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS >= 1500L)
+        assertTrue(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS > 1000L)
+        assertTrue(PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS > 1000L)
+        assertTrue(PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES >= 60)
+
+        val width = 360
+        val height = 240
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        val cache = com.example.ai.VideoTrackFaceCache()
+
+        fun buildFrame(cxNorm: Float, angleDeg: Float): Pair<DetectionMaskResult, RectF> {
+            val wPx = 68f
+            val hPx = 86f
+            val left = cxNorm * width - wPx * 0.5f
+            val top = 120f - hPx * 0.5f
+            val bounds = RectF(left, top, left + wPx, top + hPx)
+            val contour = BlurRenderer.buildAnatomicalFaceContourPoints(bounds, headEulerAngleZ = angleDeg)
+            val region = DetectedFaceRegion(
+                trackingId = 91,
+                bounds = bounds,
+                faceContour = contour,
+                facialFeaturesBounds = bounds,
+                facialFeaturesContour = contour,
+                headEulerAngleZ = angleDeg,
+                gender = DetectedGender.FEMALE,
+                femaleConfidence = 0.94f
+            )
+            val det = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(bounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 4L,
+                faceRegions = listOf(region)
+            )
+            val norm = RectF(
+                bounds.left / width,
+                bounds.top / height,
+                bounds.right / width,
+                bounds.bottom / height
+            )
+            return det to norm
+        }
+
+        var lockedId = -1
+        for (i in 0..4) {
+            val (det, norm) = buildFrame(0.22f + i * 0.025f, angleDeg = 14f)
+            val stepRes = tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(norm),
+                nowElapsedMs = 1000L + i * 33L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+            assertEquals(1, stepRes.tracks.size)
+            if (lockedId == -1) lockedId = stepRes.tracks[0].trackId
+            val predicted = stepRes.tracks.map { it.predictedBounds(leadScale = 0.82f, padRatio = 0.16f) }
+            cache.stabilizeDetectionForTracks(
+                rawDetection = det,
+                rawExtractedBounds = listOf(norm),
+                tracked = stepRes.tracks,
+                predictedBounds = predicted,
+                predictedAngles = listOf(14f),
+                frameWidth = width,
+                frameHeight = height,
+                leadScale = 0.82f
+            )
+        }
+
+        // Simulate 42 consecutive missed frames (~1400ms > 1000ms) at ~33ms/frame
+        val emptyDet = DetectionMaskResult(null, emptyList(), 0, 0, 2L)
+        val lastSeenMs = 1000L + 4 * 33L
+        var lastCoastedX = 0f
+        for (missedIdx in 1..42) {
+            val tMs = lastSeenMs + missedIdx * 33L
+            val missedRes = tracker.updateWithPersistence(
+                detectedNormalizedBounds = emptyList(),
+                nowElapsedMs = tMs,
+                foregroundOcclusionConfirmed = false,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+            assertEquals("Track must remain alive past 1000ms (t=${tMs - lastSeenMs}ms)", 1, missedRes.tracks.size)
+            assertEquals(lockedId, missedRes.tracks[0].trackId)
+            assertTrue(missedRes.heldByAntiFlicker)
+            lastCoastedX = missedRes.tracks[0].bounds.centerX()
+
+            val pred = missedRes.tracks.map { it.predictedBounds(leadScale = 0.82f, padRatio = 0.16f) }
+            val stabilized = cache.stabilizeDetectionForTracks(
+                rawDetection = emptyDet,
+                rawExtractedBounds = emptyList(),
+                tracked = missedRes.tracks,
+                predictedBounds = pred,
+                predictedAngles = listOf(18f),
+                frameWidth = width,
+                frameHeight = height,
+                leadScale = 0.82f
+            )
+            assertEquals(1, stabilized.detection.faceRegions.size)
+            assertTrue(stabilized.detection.faceRegions[0].facialFeaturesContour.isNotEmpty())
+        }
+        assertTrue("Coasting must carry target noticeably right over >1s miss", lastCoastedX > 0.34f)
+
+        // Once absence exceeds VIDEO_MIN_HOLD_GRACE_MS (1500ms+), track clears cleanly
+        val expiredRes = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = lastSeenMs + PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS + 40L,
+            foregroundOcclusionConfirmed = false,
+            antiFlickerGraceMs = PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+        )
+        assertTrue("Track must expire cleanly after exceeding >1500ms grace", expiredRes.tracks.isEmpty())
+
+        // Verify walking off the right frame edge clears without sticking at edge
+        val edgeTracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        for (i in 0..3) {
+            val leftN = 0.72f + i * 0.06f
+            edgeTracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(RectF(leftN, 0.30f, (leftN + 0.14f).coerceAtMost(0.99f), 0.65f)),
+                nowElapsedMs = 2000L + i * 50L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+        }
+        var edgeExited = false
+        for (m in 1..15) {
+            val res = edgeTracker.updateWithPersistence(
+                detectedNormalizedBounds = emptyList(),
+                nowElapsedMs = 2150L + m * 50L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+            if (res.tracks.isEmpty()) {
+                edgeExited = true
+                break
+            }
+        }
+        assertTrue("Target moving off the frame edge should drop without phantom edge sticking", edgeExited)
+    }
+}

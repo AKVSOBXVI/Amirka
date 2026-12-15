@@ -273,10 +273,10 @@ class SharedMotionTracker(
         } else {
             antiFlickerGraceMs
         }
-        val effectiveFrameBudget = if (foregroundOcclusionConfirmed) {
-            max(maxHoldMissedFrames, 18)
-        } else {
-            max(maxMissedFrames, 10)
+        val effectiveFrameBudget = when {
+            activeGraceMs >= 1000L -> max(max(maxMissedFrames, maxHoldMissedFrames), 60)
+            foregroundOcclusionConfirmed -> max(maxHoldMissedFrames, 18)
+            else -> max(maxMissedFrames, 10)
         }
 
         val unmatchedDetections = detectedNormalizedBounds.toMutableList()
@@ -324,7 +324,7 @@ class SharedMotionTracker(
 
                 val reversedDir = dx * existing.velocityX < 0f || dy * existing.velocityY < 0f
                 val gain = when {
-                    existing.framesMissed > 0 || innovation >= 0.050f || reversedDir -> 0.92f
+                    existing.framesMissed > 0 || innovation >= 0.050f || reversedDir -> 0.90f
                     innovation < 0.015f -> 0.52f
                     else -> 0.74f
                 }
@@ -362,44 +362,61 @@ class SharedMotionTracker(
                 )
             } else {
                 val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
-                val shouldKeepTrack = elapsedSinceSeen < activeGraceMs && existing.framesMissed < effectiveFrameBudget
-                if (shouldKeepTrack) {
-                    if (foregroundOcclusionConfirmed) {
-                        heldByOcclusion = true
+                val withinBudget = elapsedSinceSeen < activeGraceMs && existing.framesMissed < effectiveFrameBudget
+                if (withinBudget) {
+                    val momentumDecay = if (activeGraceMs >= 1000L) {
+                        when {
+                            existing.framesMissed <= 4 -> 0.95f
+                            existing.framesMissed <= 12 -> 0.90f
+                            existing.framesMissed <= 24 -> 0.84f
+                            else -> 0.74f
+                        }
                     } else {
-                        heldByAntiFlicker = true
-                    }
-                    // Preserve target momentum gently during brief motion blur / occlusion so the blur
-                    // glides with the moving person instead of freezing behind them.
-                    val momentumDecay = when {
-                        existing.framesMissed <= 1 -> 0.86f
-                        existing.framesMissed <= 3 -> 0.76f
-                        else -> 0.64f
+                        when {
+                            existing.framesMissed <= 1 -> 0.86f
+                            existing.framesMissed <= 3 -> 0.76f
+                            else -> 0.64f
+                        }
                     }
                     val dampedVx = existing.velocityX * momentumDecay
                     val dampedVy = existing.velocityY * momentumDecay
-                    val w = existing.bounds.width
-                    val h = existing.bounds.height
-                    val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
-                    val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
-                    val coasted = if (w > 0.02f && h > 0.02f) {
-                        NormRect(
-                            left = heldLeft,
-                            top = heldTop,
-                            right = (heldLeft + w).coerceIn(heldLeft, 1f),
-                            bottom = (heldTop + h).coerceIn(heldTop, 1f)
+                    val rawCenterX = existing.bounds.centerX + dampedVx
+                    val rawCenterY = existing.bounds.centerY + dampedVy
+                    val exitingFrameEdge = existing.framesMissed >= 5 && elapsedSinceSeen >= 250L && (
+                        ((rawCenterX < 0.015f || existing.bounds.left <= 0.015f) && dampedVx < -0.003f) ||
+                            ((rawCenterX > 0.985f || existing.bounds.right >= 0.985f) && dampedVx > 0.003f) ||
+                            ((rawCenterY < 0.015f || existing.bounds.top <= 0.015f) && dampedVy < -0.003f) ||
+                            ((rawCenterY > 0.985f || existing.bounds.bottom >= 0.985f) && dampedVy > 0.003f)
                         )
-                    } else {
-                        existing.bounds
+                    if (!exitingFrameEdge) {
+                        if (foregroundOcclusionConfirmed) {
+                            heldByOcclusion = true
+                        } else {
+                            heldByAntiFlicker = true
+                        }
+                        val w = existing.bounds.width
+                        val h = existing.bounds.height
+                        val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                        val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                        val coasted = if (w > 0.02f && h > 0.02f) {
+                            NormRect(
+                                left = heldLeft,
+                                top = heldTop,
+                                right = (heldLeft + w).coerceIn(heldLeft, 1f),
+                                bottom = (heldTop + h).coerceIn(heldTop, 1f)
+                            )
+                        } else {
+                            existing.bounds
+                        }
+                        updatedTracks.add(
+                            existing.copy(
+                                bounds = coasted,
+                                velocityX = dampedVx,
+                                velocityY = dampedVy,
+                                framesMissed = existing.framesMissed + 1
+                            )
+                        )
                     }
-                    updatedTracks.add(
-                        existing.copy(
-                            bounds = coasted,
-                            velocityX = dampedVx,
-                            velocityY = dampedVy,
-                            framesMissed = existing.framesMissed + 1
-                        )
-                    )
                 }
             }
         }
@@ -429,7 +446,7 @@ class SharedMotionTracker(
 
     private fun computeMatchScore(existing: SharedTrackedRegion, b: NormRect): Float {
         val a = existing.bounds
-        val leadMult = 1f + min(existing.framesMissed, 4) * 0.55f
+        val leadMult = 1f + min(existing.framesMissed, 8) * 0.45f
         val predCx = (a.centerX + existing.velocityX * leadMult).coerceIn(0f, 1f)
         val predCy = (a.centerY + existing.velocityY * leadMult).coerceIn(0f, 1f)
 
@@ -449,8 +466,8 @@ class SharedMotionTracker(
         val dxCurr = a.centerX - b.centerX
         val dyCurr = a.centerY - b.centerY
         val distCurr = sqrt(dxCurr * dxCurr + dyCurr * dyCurr)
-        val predGate = if (existing.framesMissed in 1..4) 0.42f else 0.32f
-        val currGate = 0.32f
+        val predGate = if (existing.framesMissed in 1..18) 0.48f else 0.34f
+        val currGate = 0.34f
         if (iou <= 0f && distCurr > currGate && distPred > predGate) return 0f
 
         val dist = min(distPred, distCurr)

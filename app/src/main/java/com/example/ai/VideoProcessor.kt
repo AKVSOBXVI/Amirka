@@ -86,13 +86,13 @@ object VideoProcessor {
 
         val retriever = MediaMetadataRetriever()
         val motionTracker = PersonMotionTracker(
-            maxMissedFrames = maxOf(settings.effectiveAbsenceConfirmFrames, 24),
+            maxMissedFrames = maxOf(settings.effectiveAbsenceConfirmFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES),
             holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
             strictExpirationTtlMs = null
         )
         val trackFaceCache = VideoTrackFaceCache()
-        val haloTracker = HaloMotionTracker(maxBlindFollowMs = 620L)
-        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
+        val haloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
+        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
         detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
@@ -198,7 +198,8 @@ object VideoProcessor {
                     val frameTimeMs = frameIdx * frameStepMs
                     val diff = sceneAnalyzer.analyzeContextualDiff(
                         bitmap = scaledFrame,
-                        trackedNormalizedRegions = lastPredictedRects
+                        trackedNormalizedRegions = lastPredictedRects,
+                        maskedOverlayRegions = lastPredictedRects
                     )
                     val sceneChange = diff.changeType
                     if (sceneChange == SceneChangeType.SCENE_CUT) {
@@ -386,7 +387,7 @@ object VideoProcessor {
                             lastPredictedRects.isNotEmpty() &&
                             sceneChange != SceneChangeType.SCENE_CUT &&
                             rejectedNorm.isEmpty() &&
-                            diff.backgroundScrollDelta < 22f
+                            diff.backgroundScrollDelta < 30f
                         ) {
                             haloTracker.trackViaHalo(
                                 bitmap = scaledFrame,
@@ -401,7 +402,8 @@ object VideoProcessor {
                         val foregroundOcclusionConfirmed = strictDetection.hasForegroundPersonPresence || haloBounds.isNotEmpty()
                         val backgroundDepartureConfirmed = normalizedDetections.isEmpty() &&
                             !foregroundOcclusionConfirmed &&
-                            (rejectedNorm.isNotEmpty() || (diff.backgroundScrollDelta >= 22f && consecutiveEmptyDetectorFrames >= 2))
+                            rejectedNorm.isNotEmpty() &&
+                            motionTracker.currentTracks().isEmpty()
 
                         val persistence = motionTracker.updateWithPersistence(
                             detectedNormalizedBounds = if (normalizedDetections.isNotEmpty()) normalizedDetections else haloBounds,
@@ -409,8 +411,17 @@ object VideoProcessor {
                             foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                             sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
                             backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                            antiFlickerGraceMs = if (settings.immediateClearOnAbsence) 280L else PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
-                            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+                            antiFlickerGraceMs = if (settings.immediateClearOnAbsence) {
+                                PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS
+                            } else {
+                                PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
+                            },
+                            occlusionGraceMs = if (settings.immediateClearOnAbsence) {
+                                PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
+                            } else {
+                                PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+                            },
+                            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                         )
                         val trackedRegions = persistence.tracks
                         if (persistence.clearedBySceneCutOrDeparture || trackedRegions.isEmpty()) {

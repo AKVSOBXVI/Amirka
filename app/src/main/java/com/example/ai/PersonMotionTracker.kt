@@ -159,8 +159,19 @@ class PersonMotionTracker(
         const val MIN_ANTI_FLICKER_HOLD_MS = 200L
         const val ANTI_FLICKER_GRACE_MS = 320L
         const val OCCLUSION_PERSISTENCE_GRACE_MS = 550L
-        const val VIDEO_ANTI_FLICKER_GRACE_MS = 500L
-        const val VIDEO_OCCLUSION_GRACE_MS = 620L
+
+        /**
+         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو فوق 1000ms (قابلة للتعديل بوضوح):
+         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1500ms: الحد الأدنى في الفيديو حتى مع تفعيل المسح السريع.
+         * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1650ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
+         * - [VIDEO_OCCLUSION_GRACE_MS] = 1850ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
+         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 75: سقف الإطارات المفقودة (~2.5 ثانية عند 30 إطاراً/ثانية).
+         */
+        const val VIDEO_MIN_HOLD_GRACE_MS = 1500L
+        const val VIDEO_ANTI_FLICKER_GRACE_MS = 1650L
+        const val VIDEO_OCCLUSION_GRACE_MS = 1850L
+        const val VIDEO_MAX_HOLD_MISSED_FRAMES = 75
+
         const val DEFAULT_STALE_BOX_TTL_MS = 320L
         const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
 
@@ -571,9 +582,11 @@ class VideoTrackFaceCache {
     )
 
     private val cachedByTrackId = mutableMapOf<Int, CachedTrackedFace>()
+    private val smoothedAnglesByTrackId = mutableMapOf<Int, Float>()
 
     fun reset() {
         cachedByTrackId.clear()
+        smoothedAnglesByTrackId.clear()
     }
 
     fun stabilizeDetectionForTracks(
@@ -588,6 +601,7 @@ class VideoTrackFaceCache {
     ): StabilizedVideoFrame {
         if (tracked.isEmpty()) {
             cachedByTrackId.clear()
+            smoothedAnglesByTrackId.clear()
             return StabilizedVideoFrame(
                 detection = rawDetection,
                 fallbackTrackedNorms = predictedBounds,
@@ -597,6 +611,7 @@ class VideoTrackFaceCache {
 
         val activeIds = tracked.map { it.trackId }.toSet()
         cachedByTrackId.keys.retainAll(activeIds)
+        smoothedAnglesByTrackId.keys.retainAll(activeIds)
 
         val fw = frameWidth.coerceAtLeast(1).toFloat()
         val fh = frameHeight.coerceAtLeast(1).toFloat()
@@ -645,6 +660,15 @@ class VideoTrackFaceCache {
                 usedRawIndices[bestRawIdx] = true
                 val rawRegion = rawRegions[bestRawIdx]
                 val rawNorm = rawRegionNorms[bestRawIdx]
+                val targetAngle = if (rawRegion.headEulerAngleZ != 0f) rawRegion.headEulerAngleZ else predAngle
+                val prevAngle = smoothedAnglesByTrackId[track.trackId]
+                val emaAngle = if (prevAngle == null) {
+                    targetAngle
+                } else {
+                    (prevAngle * 0.35f + targetAngle * 0.65f).coerceIn(-55f, 55f)
+                }
+                smoothedAnglesByTrackId[track.trackId] = emaAngle
+
                 val dxPx = (targetCenterX - rawNorm.centerX()) * fw
                 val dyPx = (targetCenterY - rawNorm.centerY()) * fh
                 val aligned = translateFaceRegion(
@@ -653,7 +677,7 @@ class VideoTrackFaceCache {
                     dyPx = dyPx,
                     frameW = fw,
                     frameH = fh,
-                    overrideAngleDeg = if (rawRegion.headEulerAngleZ == 0f && predAngle != 0f) predAngle else null
+                    overrideAngleDeg = emaAngle
                 )
                 resolvedRegions.add(aligned)
                 cachedByTrackId[track.trackId] = CachedTrackedFace(
@@ -666,6 +690,7 @@ class VideoTrackFaceCache {
                 )
             } else {
                 val cached = cachedByTrackId[track.trackId]
+                val coastAngle = smoothedAnglesByTrackId[track.trackId] ?: predAngle
                 if (cached != null && cached.frameWidth == frameWidth && cached.frameHeight == frameHeight) {
                     val dxPx = (targetCenterX - cached.anchorNormCenterX) * fw
                     val dyPx = (targetCenterY - cached.anchorNormCenterY) * fh
@@ -675,12 +700,12 @@ class VideoTrackFaceCache {
                         dyPx = dyPx,
                         frameW = fw,
                         frameH = fh,
-                        overrideAngleDeg = predAngle
+                        overrideAngleDeg = coastAngle
                     )
                     resolvedRegions.add(coasted)
                 } else {
                     fallbackNorms.add(predRect)
-                    fallbackAngles.add(predAngle)
+                    fallbackAngles.add(coastAngle)
                 }
             }
         }
@@ -730,25 +755,45 @@ class VideoTrackFaceCache {
         frameH: Float,
         overrideAngleDeg: Float? = null
     ): DetectedFaceRegion {
-        if (abs(dxPx) < 0.25f && abs(dyPx) < 0.25f && overrideAngleDeg == null) {
+        val targetAngle = overrideAngleDeg ?: region.headEulerAngleZ
+        val deltaAngle = targetAngle - region.headEulerAngleZ
+        val shouldRotate = abs(deltaAngle) > 1.5f
+        if (abs(dxPx) < 0.25f && abs(dyPx) < 0.25f && !shouldRotate && overrideAngleDeg == null) {
             return region
         }
+
+        val cx = (region.bounds.centerX() + dxPx).coerceIn(0f, frameW)
+        val cy = (region.bounds.centerY() + dyPx).coerceIn(0f, frameH)
+        val rad = if (shouldRotate) Math.toRadians(deltaAngle.toDouble()) else 0.0
+        val cosA = if (shouldRotate) kotlin.math.cos(rad).toFloat() else 1f
+        val sinA = if (shouldRotate) kotlin.math.sin(rad).toFloat() else 0f
+
         fun shiftRect(r: RectF): RectF = RectF(
             (r.left + dxPx).coerceIn(0f, frameW),
             (r.top + dyPx).coerceIn(0f, frameH),
             (r.right + dxPx).coerceIn(0f, frameW),
             (r.bottom + dyPx).coerceIn(0f, frameH)
         )
-        fun shiftPt(p: PointF): PointF = PointF(
-            (p.x + dxPx).coerceIn(0f, frameW),
-            (p.y + dyPx).coerceIn(0f, frameH)
-        )
+        fun shiftPt(p: PointF): PointF {
+            val sx = p.x + dxPx
+            val sy = p.y + dyPx
+            return if (!shouldRotate) {
+                PointF(sx.coerceIn(0f, frameW), sy.coerceIn(0f, frameH))
+            } else {
+                val rx = sx - cx
+                val ry = sy - cy
+                PointF(
+                    (cx + rx * cosA - ry * sinA).coerceIn(0f, frameW),
+                    (cy + rx * sinA + ry * cosA).coerceIn(0f, frameH)
+                )
+            }
+        }
         return region.copy(
             bounds = shiftRect(region.bounds),
             faceContour = region.faceContour.map(::shiftPt),
             leftEyeCenter = region.leftEyeCenter?.let(::shiftPt),
             rightEyeCenter = region.rightEyeCenter?.let(::shiftPt),
-            headEulerAngleZ = overrideAngleDeg ?: region.headEulerAngleZ,
+            headEulerAngleZ = targetAngle,
             facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
             facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)
         )
