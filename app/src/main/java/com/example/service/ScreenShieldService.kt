@@ -212,6 +212,7 @@ class ScreenShieldService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(applicationContext)
         detector = PersonDetectorEngine(applicationContext)
         settingsRepo = SettingsRepository(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -1180,8 +1181,16 @@ object ShieldOverlayRenderer {
         val effectiveAngle = if (isHorizontalBand) angleDeg else 0f
 
         val minor = min(safeHw, safeHh)
-        val cr = (minor * 0.44f).coerceAtLeast(2f)
-        val feather = (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
+        val cr = if (isHorizontalBand) {
+            (minor * 0.34f).coerceAtLeast(2f)
+        } else {
+            (minor * 0.44f).coerceAtLeast(2f)
+        }
+        val feather = if (isHorizontalBand) {
+            (minor * 0.22f).coerceAtMost(cr * 0.85f).coerceAtLeast(1f)
+        } else {
+            (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
+        }
         val innerW = (safeHw - cr).coerceAtLeast(0f)
         val innerH = (safeHh - cr).coerceAtLeast(0f)
 

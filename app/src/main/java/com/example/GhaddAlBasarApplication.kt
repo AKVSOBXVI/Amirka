@@ -9,7 +9,9 @@ class GhaddAlBasarApplication : Application() {
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(base)
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(this)
+        cleanCorruptedWebViewSeedFiles(base)
         cleanCorruptedWebViewSeedFiles(this)
     }
 

@@ -1012,7 +1012,7 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val hasMissedCameraTrack = currentCameraTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 100L else 150L
+                val maxStaticHoldMs = 16L
                 val isStaticHold = !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1022,13 +1022,14 @@ class GhaddViewModel(
                     (nowMs - lastLiveCameraDetectorRunMs) < maxStaticHoldMs
                 val shouldSmartSkip = !settingsChanged &&
                     sceneChange == SceneChangeType.MOTION &&
+                    activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
                     !activeSettings.immediateClearOnAbsence &&
                     !hasMovingTrack &&
                     !hasMissedCameraTrack &&
                     !regionOrEntryChanged &&
                     lastLiveCameraNormalizedRegions.isNotEmpty() &&
                     liveCameraConsecutiveEmpty == 0 &&
-                    lastLiveCameraInferMs > 120L &&
+                    lastLiveCameraInferMs > 180L &&
                     liveCameraConsecutiveSkips < 1
 
                 if (isStaticHold || shouldSmartSkip) {
@@ -1173,16 +1174,8 @@ class GhaddViewModel(
                     foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                     sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                    antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) {
-                        PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS
-                    } else {
-                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                    },
-                    occlusionGraceMs = if (activeSettings.immediateClearOnAbsence) {
-                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                    } else {
-                        PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
-                    },
+                    antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                    occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
                     maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                 )
 
@@ -1358,7 +1351,7 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val hasMissedLiveTrack = currentLiveTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 120L else 180L
+                val maxStaticHoldMs = 16L
                 val isStaticHold = !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1368,13 +1361,14 @@ class GhaddViewModel(
                     (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
                 val shouldSmartSkip = !liveSettingsChanged &&
                     sceneChange == SceneChangeType.MOTION &&
+                    activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
                     !activeSettings.immediateClearOnAbsence &&
                     !hasMovingLiveTrack &&
                     !hasMissedLiveTrack &&
                     !regionOrEntryChanged &&
                     _liveVideoRegions.value.isNotEmpty() &&
                     liveConsecutiveEmpty == 0 &&
-                    lastLiveInferMs > 125L &&
+                    lastLiveInferMs > 180L &&
                     liveConsecutiveSkips < 1
 
                 if (isStaticHold || shouldSmartSkip) {
@@ -1513,16 +1507,8 @@ class GhaddViewModel(
                     foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                     sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                    antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) {
-                        PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS
-                    } else {
-                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                    },
-                    occlusionGraceMs = if (activeSettings.immediateClearOnAbsence) {
-                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                    } else {
-                        PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
-                    },
+                    antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                    occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
                     maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                 )
 

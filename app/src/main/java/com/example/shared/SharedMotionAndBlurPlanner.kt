@@ -274,7 +274,7 @@ class SharedMotionTracker(
             antiFlickerGraceMs
         }
         val effectiveFrameBudget = when {
-            activeGraceMs >= 1000L -> max(max(maxMissedFrames, maxHoldMissedFrames), 60)
+            activeGraceMs >= 1000L -> max(max(maxMissedFrames, maxHoldMissedFrames), 120)
             foregroundOcclusionConfirmed -> max(maxHoldMissedFrames, 18)
             else -> max(maxMissedFrames, 10)
         }
@@ -298,11 +298,13 @@ class SharedMotionTracker(
 
             if (bestIdx >= 0) {
                 val matched = unmatchedDetections.removeAt(bestIdx)
-                // Kalman-style predict-then-correct step: project prior bounds along active velocity
-                // so steady motion has zero smoothing lag while detector jitter is filtered cleanly.
-                val predictFactor = if (existing.framesMissed > 0) 0.55f else 0.72f
-                val priorShiftX = existing.velocityX * predictFactor
-                val priorShiftY = existing.velocityY * predictFactor
+                // Kalman Predict-Correct + Exponential Moving Average (EMA, alpha = 0.35f):
+                // Project prior box forward along smoothed velocity scaled to actual frame dt (~16.6ms @ 60fps),
+                // then correct with innovation-adaptive EMA centered at KALMAN_EMA_ALPHA (0.35f).
+                val dtMs = (nowElapsedMs - existing.lastSeenElapsedMs).coerceIn(8L, 120L)
+                val dtSteps = if (existing.framesMissed > 0) 0.60f else (dtMs / 16.67f).coerceIn(0.65f, 1.35f)
+                val priorShiftX = existing.velocityX * dtSteps * 0.72f
+                val priorShiftY = existing.velocityY * dtSteps * 0.72f
                 val priorW = existing.bounds.width
                 val priorH = existing.bounds.height
                 val priorLeft = (existing.bounds.left + priorShiftX).coerceIn(0f, (1f - priorW).coerceAtLeast(0f))
@@ -322,11 +324,11 @@ class SharedMotionTracker(
                 val dh = abs(matched.height - priorBounds.height)
                 val innovation = max(abs(innovX), abs(innovY)) + max(dw, dh) * 0.5f
 
-                val reversedDir = dx * existing.velocityX < 0f || dy * existing.velocityY < 0f
+                val reversedDir = dx * existing.velocityX < -0.0005f || dy * existing.velocityY < -0.0005f
                 val gain = when {
-                    existing.framesMissed > 0 || innovation >= 0.050f || reversedDir -> 0.90f
-                    innovation < 0.015f -> 0.52f
-                    else -> 0.74f
+                    existing.framesMissed > 0 || innovation >= 0.12f -> 0.85f
+                    reversedDir || innovation >= 0.065f -> 0.62f
+                    else -> KALMAN_EMA_ALPHA
                 }
 
                 val smoothedBounds = if (gain >= 0.99f) {
@@ -339,16 +341,9 @@ class SharedMotionTracker(
                         bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gain).coerceIn(0f, 1f)
                     )
                 }
-                val smoothVx = if (dx * existing.velocityX < 0f) {
-                    dx
-                } else {
-                    existing.velocityX * 0.30f + dx * 0.70f
-                }
-                val smoothVy = if (dy * existing.velocityY < 0f) {
-                    dy
-                } else {
-                    existing.velocityY * 0.30f + dy * 0.70f
-                }
+                val velAlpha = if (reversedDir) 0.65f else KALMAN_EMA_ALPHA
+                val smoothVx = existing.velocityX * (1f - velAlpha) + dx * velAlpha
+                val smoothVy = existing.velocityY * (1f - velAlpha) + dy * velAlpha
 
                 updatedTracks.add(
                     SharedTrackedRegion(
@@ -481,6 +476,12 @@ class SharedMotionTracker(
         } else {
             proximity * 0.44f + sizeRatio * 0.06f
         }
+    }
+
+    companion object {
+        const val KALMAN_EMA_ALPHA = 0.35f
+        const val TARGET_HOLD_TIMEOUT_MS = 1800L
+        const val TARGET_FRAME_INTERVAL_MS = 16L
     }
 }
 
@@ -823,10 +824,10 @@ object SharedBlurGeometryPlanner {
                 .coerceAtLeast(face.bounds.width * 0.34f)
             val midX = (left.x + right.x) * 0.5f
             val midY = (left.y + right.y) * 0.5f
-            val halfW = max(dist * 1.05f, face.bounds.width * 0.46f) * yawScale
+            val halfW = max(dist * 1.24f, face.bounds.width * 0.58f) * yawScale
             val halfH = max(
-                dist * 0.38f,
-                max(face.eyeHeight * 1.45f, face.bounds.height * 0.145f)
+                dist * 0.36f,
+                max(face.eyeHeight * 1.48f, face.bounds.height * 0.145f)
             )
             val angle = if (abs(dx) > 4f) {
                 (atan2(dy.toDouble(), dx.toDouble()) * (180.0 / kotlin.math.PI)).toFloat()
@@ -842,8 +843,8 @@ object SharedBlurGeometryPlanner {
             ) to angle
         } else if (left != null || right != null) {
             val visibleEye = left ?: right!!
-            val halfW = face.bounds.width * 0.46f * yawScale
-            val halfH = max(face.eyeHeight * 1.45f, face.bounds.height * 0.145f)
+            val halfW = face.bounds.width * 0.58f * yawScale
+            val halfH = max(face.eyeHeight * 1.48f, face.bounds.height * 0.145f)
             val shift = if (left != null) face.bounds.width * 0.14f else -face.bounds.width * 0.14f
             val midX = (visibleEye.x + shift).coerceIn(face.bounds.left, face.bounds.right)
             NormRect(
@@ -855,7 +856,7 @@ object SharedBlurGeometryPlanner {
         } else {
             val b = face.bounds
             val eyeY = b.top + b.height * 0.39f
-            val halfW = b.width * 0.46f * yawScale
+            val halfW = b.width * 0.58f * yawScale
             val halfH = b.height * 0.145f
             NormRect(
                 left = ((b.centerX - halfW) / w).coerceIn(0f, 1f),

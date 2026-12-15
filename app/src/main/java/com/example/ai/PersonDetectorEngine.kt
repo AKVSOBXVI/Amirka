@@ -103,6 +103,7 @@ class PersonDetectorEngine(
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
 
     private val singleImageSegmenter: Segmenter by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         singleSegInitialized = true
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -112,6 +113,7 @@ class PersonDetectorEngine(
     }
 
     private val streamSegmenter: Segmenter by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         streamSegInitialized = true
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.STREAM_MODE)
@@ -125,6 +127,7 @@ class PersonDetectorEngine(
      * allowing simultaneous rapid detection of multiple faces (both men and women) on the very first frame.
      */
     private val fastBoxFaceDetector: FaceDetector by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         fastBoxFaceInitialized = true
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
@@ -142,6 +145,7 @@ class PersonDetectorEngine(
      * keeping horizontal eye coordinates responsive on fast-moving faces.
      */
     private val fastEyeLandmarkDetector: FaceDetector by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         fastEyeFaceInitialized = true
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
@@ -155,6 +159,7 @@ class PersonDetectorEngine(
     }
 
     private val streamFaceDetector: FaceDetector by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         streamFaceInitialized = true
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
@@ -168,6 +173,7 @@ class PersonDetectorEngine(
     }
 
     private val accurateFaceDetector: FaceDetector by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         accurateFaceInitialized = true
         val options = FaceDetectorOptions.Builder()
             .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
@@ -180,6 +186,7 @@ class PersonDetectorEngine(
     }
 
     private val singleImagePoseDetector: PoseDetector by lazy {
+        ensureMlKitAccelerationStoreReady(appContext)
         singlePoseInitialized = true
         val options = PoseDetectorOptions.Builder()
             .setDetectorMode(PoseDetectorOptions.SINGLE_IMAGE_MODE)
@@ -212,6 +219,8 @@ class PersonDetectorEngine(
                         .process(image).awaitResult()
                 }
                 runCatching { streamSegmenter.process(image).awaitResult() }
+                runCatching { singleImageSegmenter.process(image).awaitResult() }
+                runCatching { singleImagePoseDetector.process(image).awaitResult() }
                 runCatching { subjectSpeciesFilter?.warmUp() }
                 genderJob.await()
             }
@@ -2071,21 +2080,30 @@ class PersonDetectorEngine(
         }
 
         fun ensureMlKitAccelerationStoreReady(context: Context?) {
-            val filesDir = context?.filesDir ?: return
-            runCatching {
-                if (!filesDir.exists()) {
-                    filesDir.mkdirs()
-                }
-                val accelDir = File(filesDir, ACCEL_DIR_NAME)
-                if (accelDir.exists() && !accelDir.isDirectory) {
-                    accelDir.delete()
-                }
-                if (!accelDir.exists()) {
-                    accelDir.mkdirs()
-                }
-                val analyticsFile = File(accelDir, ACCEL_ANALYTICS_FILE_NAME)
-                if (!analyticsFile.exists()) {
-                    analyticsFile.createNewFile()
+            if (context == null) return
+            val rootDirs = listOfNotNull(
+                runCatching { context.filesDir }.getOrNull(),
+                runCatching { context.noBackupFilesDir }.getOrNull()
+            ).distinctBy { it.absolutePath }
+            for (rootDir in rootDirs) {
+                runCatching {
+                    if (!rootDir.exists()) {
+                        rootDir.mkdirs()
+                    }
+                    val accelDir = File(rootDir, ACCEL_DIR_NAME)
+                    if (accelDir.exists() && !accelDir.isDirectory) {
+                        accelDir.delete()
+                    }
+                    if (!accelDir.exists()) {
+                        accelDir.mkdirs()
+                    }
+                    val analyticsFile = File(accelDir, ACCEL_ANALYTICS_FILE_NAME)
+                    if (analyticsFile.exists() && analyticsFile.isDirectory) {
+                        analyticsFile.deleteRecursively()
+                    }
+                    if (!analyticsFile.exists()) {
+                        analyticsFile.createNewFile()
+                    }
                 }
             }
         }

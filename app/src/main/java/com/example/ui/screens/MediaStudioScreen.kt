@@ -1589,7 +1589,7 @@ private fun VideoStudioContent(
                                 uri = Uri.parse(sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
-                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 3L).coerceIn(20L, 48L),
+                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 4L).coerceIn(16L, 28L),
                                 maxCaptureSide = when (settings.powerProfile) {
                                     com.example.domain.model.PowerProfile.HIGH_PRECISION -> 840
                                     com.example.domain.model.PowerProfile.BALANCED -> 680

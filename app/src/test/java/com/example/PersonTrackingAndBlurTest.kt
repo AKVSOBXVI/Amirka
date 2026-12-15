@@ -3768,5 +3768,114 @@ class PersonTrackingAndBlurTest {
         )
         assertTrue(expired.tracks.isEmpty())
     }
+
+    @Test
+    fun kalmanEmaAlpha035DampsJitterAndHoldsFull1800msAt60Fps() {
+        assertEquals(0.35f, PersonMotionTracker.KALMAN_EMA_ALPHA, 0.001f)
+        assertTrue(PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES >= 120)
+
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+
+        // Feed steady motion + small 1-frame detector jitter at 60fps (16ms steps)
+        for (i in 0..5) {
+            val jitter = if (i == 5) 0.012f else 0f
+            tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(RectF(0.20f + i * 0.015f, 0.30f + jitter, 0.40f + i * 0.015f, 0.50f + jitter)),
+                nowElapsedMs = 1000L + i * 16L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+        }
+        val current = tracker.currentTracks().first()
+        // EMA alpha=0.35f absorbs single-frame Y jitter rather than jumping the full +0.012f
+        assertTrue("Expected EMA damping to keep top near 0.30f, got ${current.bounds.top}",
+            current.bounds.top < 0.308f)
+
+        val lastSeen = 1000L + 5 * 16L
+        // 109 consecutive missed frames at 60fps = 1744ms < 1800ms must stay continuously alive
+        for (m in 1..109) {
+            val res = tracker.updateWithPersistence(
+                detectedNormalizedBounds = emptyList(),
+                nowElapsedMs = lastSeen + m * 16L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+            assertEquals("Expected track to survive at 60fps frame #$m (${m * 16}ms)", 1, res.tracks.size)
+        }
+
+        // Clears once past 1800ms timeout
+        val expired = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = lastSeen + PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS + 25L,
+            antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+        )
+        assertTrue(expired.tracks.isEmpty())
+    }
+
+    @Test
+    fun eyeBarHorizontalSmudgeExtendsBeyondTemplesAndLabelsMatchGhaddAlBasar() {
+        assertEquals("تمويه الأعين", BlurTarget.EYES_ONLY.titleAr)
+
+        val w = 220
+        val h = 200
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        canvas.drawColor(Color.rgb(225, 185, 160)) // bright skin tone
+        // Draw sharp bright eye highlights + dark iris stripes to verify horizontal smear blending
+        val darkEyePaint = Paint().apply { color = Color.rgb(30, 30, 30) }
+        val templeEdgeBg = Paint().apply { color = Color.rgb(40, 140, 90) }
+        canvas.drawRect(0f, 0f, 55f, h.toFloat(), templeEdgeBg)
+        canvas.drawRect(165f, 0f, w.toFloat(), h.toFloat(), templeEdgeBg)
+        canvas.drawCircle(88f, 84f, 6f, darkEyePaint)
+        canvas.drawCircle(132f, 84f, 6f, darkEyePaint)
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = RectF(60f, 40f, 160f, 160f),
+            leftEyeCenter = PointF(88f, 84f),
+            rightEyeCenter = PointF(132f, 84f),
+            eyeHeight = 10f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 3L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f
+        )!!
+
+        // Slightly outside left (60 -> 57) and right (160 -> 163) temples must be strongly covered by the horizontal bar
+        assertTrue(Color.alpha(overlay.getPixel(57, 84)) >= 140)
+        assertTrue(Color.alpha(overlay.getPixel(110, 84)) >= 230)
+        assertTrue(Color.alpha(overlay.getPixel(163, 84)) >= 140)
+        // Chin and far background remain clear
+        assertEquals(0, Color.alpha(overlay.getPixel(110, 145)))
+        assertEquals(0, Color.alpha(overlay.getPixel(12, 12)))
+
+        // Also check dual ML Kit directories (filesDir and noBackupFilesDir)
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
+        val accelNoBackup = java.io.File(context.noBackupFilesDir, "com.google.mlkit.acceleration/com.google.perception.acceleration_analytics_storage_v2.")
+        assertTrue(accelNoBackup.exists() && accelNoBackup.isFile)
+    }
 }
 

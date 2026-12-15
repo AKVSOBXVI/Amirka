@@ -160,17 +160,19 @@ class PersonMotionTracker(
         const val ANTI_FLICKER_GRACE_MS = 320L
         const val OCCLUSION_PERSISTENCE_GRACE_MS = 550L
 
+        const val KALMAN_EMA_ALPHA = SharedMotionTracker.KALMAN_EMA_ALPHA
+
         /**
          * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا المباشرة فوق 1000ms (قابلة للتعديل بوضوح):
          * - [VIDEO_MIN_HOLD_GRACE_MS] = 1500ms: الحد الأدنى حتى مع تفعيل المسح السريع.
          * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1800ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
          * - [VIDEO_OCCLUSION_GRACE_MS] = 1950ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
-         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 75: سقف الإطارات المفقودة (~2.5 ثانية عند 30 إطاراً/ثانية).
+         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 120: سقف الإطارات المفقودة (~2.0 ثانية عند 60 إطاراً/ثانية).
          */
         const val VIDEO_MIN_HOLD_GRACE_MS = 1500L
-        const val VIDEO_ANTI_FLICKER_GRACE_MS = 1800L
+        const val VIDEO_ANTI_FLICKER_GRACE_MS = SharedMotionTracker.TARGET_HOLD_TIMEOUT_MS
         const val VIDEO_OCCLUSION_GRACE_MS = 1950L
-        const val VIDEO_MAX_HOLD_MISSED_FRAMES = 75
+        const val VIDEO_MAX_HOLD_MISSED_FRAMES = 120
 
         const val DEFAULT_STALE_BOX_TTL_MS = 320L
         const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
@@ -312,10 +314,10 @@ class PersonMotionTracker(
                                     .coerceAtLeast(region.bounds.width() * 0.34f)
                                 val midX = (screenLeft.x + screenRight.x) * 0.5f
                                 val midY = (screenLeft.y + screenRight.y) * 0.5f
-                                val halfW = max(dist * 1.05f, region.bounds.width() * 0.46f) * yawScale
+                                val halfW = max(dist * 1.24f, region.bounds.width() * 0.58f) * yawScale
                                 val halfH = max(
-                                    dist * 0.38f,
-                                    max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
+                                    dist * 0.36f,
+                                    max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f)
                                 )
                                 val angle = if (abs(dx) > 4f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -334,8 +336,8 @@ class PersonMotionTracker(
                                 detectedAnglesDeg.add(angle)
                             } else if (left != null || right != null) {
                                 val visibleEye = left ?: right!!
-                                val halfW = region.bounds.width() * 0.46f * yawScale
-                                val halfH = max(region.eyeHeight * 1.45f, region.bounds.height() * 0.145f)
+                                val halfW = region.bounds.width() * 0.58f * yawScale
+                                val halfH = max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f)
                                 val shift = if (left != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
                                 val midX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
                                 normalizedDetections.add(
@@ -350,7 +352,7 @@ class PersonMotionTracker(
                             } else {
                                 val b = region.bounds
                                 val eyeY = b.top + b.height() * 0.39f
-                                val halfW = b.width() * 0.46f * yawScale
+                                val halfW = b.width() * 0.58f * yawScale
                                 val halfH = b.height() * 0.145f
                                 normalizedDetections.add(
                                     RectF(
@@ -525,10 +527,7 @@ class PersonMotionTracker(
                     null
                 }
 
-                val matchedPrev = if (matchedDetected == null &&
-                    previousPredictedBounds.isNotEmpty() &&
-                    previousAnglesDeg.isNotEmpty()
-                ) {
+                val matchedPrev = if (previousPredictedBounds.isNotEmpty() && previousAnglesDeg.isNotEmpty()) {
                     var bestIdx = -1
                     var bestDistSq = Float.MAX_VALUE
                     val px = pred.centerX()
@@ -553,7 +552,14 @@ class PersonMotionTracker(
                     null
                 }
 
-                (matchedDetected ?: matchedPrev ?: 0f).coerceIn(-55f, 55f)
+                val resolved = when {
+                    matchedDetected != null && matchedPrev != null ->
+                        matchedPrev * (1f - KALMAN_EMA_ALPHA) + matchedDetected * KALMAN_EMA_ALPHA
+                    matchedDetected != null -> matchedDetected
+                    matchedPrev != null -> matchedPrev
+                    else -> 0f
+                }
+                resolved.coerceIn(-55f, 55f)
             }
         }
     }
@@ -665,7 +671,8 @@ class VideoTrackFaceCache {
                 val emaAngle = if (prevAngle == null) {
                     targetAngle
                 } else {
-                    (prevAngle * 0.35f + targetAngle * 0.65f).coerceIn(-55f, 55f)
+                    (prevAngle * (1f - PersonMotionTracker.KALMAN_EMA_ALPHA) +
+                        targetAngle * PersonMotionTracker.KALMAN_EMA_ALPHA).coerceIn(-55f, 55f)
                 }
                 smoothedAnglesByTrackId[track.trackId] = emaAngle
 
