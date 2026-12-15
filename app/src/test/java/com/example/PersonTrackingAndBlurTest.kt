@@ -3631,4 +3631,142 @@ class PersonTrackingAndBlurTest {
         }
         assertTrue("Target moving off the frame edge should drop without phantom edge sticking", edgeExited)
     }
+
+    @Test
+    fun expandedStillPhotoAttireTokensMatchWomenAndMenWhileNeutralStayZero() {
+        val makeupKaftanBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.90f),
+                SubjectLabelScore("Kaftan", 0.80f),
+                SubjectLabelScore("Jilbab", 0.78f),
+                SubjectLabelScore("Necklace", 0.72f)
+            )
+        )
+        assertTrue("Kaftan + jilbab + necklace must bias positive (female), got $makeupKaftanBias", makeupKaftanBias >= 0.14f)
+
+        val makeupFaceBias = AnimalExclusionFilter.computeAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.92f),
+                SubjectLabelScore("Makeup", 0.82f),
+                SubjectLabelScore("Eyeliner", 0.75f)
+            )
+        )
+        assertTrue("Makeup/eyeliner cue must bias positive (female), got $makeupFaceBias", makeupFaceBias >= 0.12f)
+
+        val masculineBias = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.91f),
+                SubjectLabelScore("Masculine", 0.84f),
+                SubjectLabelScore("Suit", 0.82f)
+            )
+        )
+        assertTrue("Masculine + suit cue must bias negative (male), got $masculineBias", masculineBias <= -0.14f)
+
+        val neutralOnly = AnimalExclusionFilter.computeBodyAuxiliaryGenderBias(
+            listOf(
+                SubjectLabelScore("Person", 0.96f),
+                SubjectLabelScore("Clothing", 0.91f),
+                SubjectLabelScore("Hair", 0.85f),
+                SubjectLabelScore("Outerwear", 0.80f)
+            )
+        )
+        assertEquals(0f, neutralOnly, 0.001f)
+    }
+
+    @Test
+    fun facialFeaturesTightContourFallbackCoversLeftAndRightCheeksWithoutSideGaps() {
+        val w = 220
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 175, 155))
+        }
+        val bounds = RectF(60f, 50f, 160f, 180f)
+        val faceContourOnly = BlurRenderer.buildAnatomicalFaceContourPoints(bounds, headEulerAngleZ = 8f)
+        val region = DetectedFaceRegion(
+            trackingId = 44,
+            bounds = bounds,
+            faceContour = faceContourOnly,
+            facialFeaturesBounds = null,
+            facialFeaturesContour = emptyList(),
+            headEulerAngleZ = 8f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.95f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 3L,
+            faceRegions = listOf(region)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.92f,
+            tightFacialFeaturesOnly = true,
+            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT
+        )!!
+
+        // Left & right cheek points inside bounds [60..160] (at 22% and 78% of face width) must stay strongly blurred
+        val leftCheekX = (bounds.left + bounds.width() * 0.22f).toInt()
+        val rightCheekX = (bounds.left + bounds.width() * 0.78f).toInt()
+        val cheekY = (bounds.top + bounds.height() * 0.56f).toInt()
+        assertTrue("Left cheek should not leave a side gap (alpha=${Color.alpha(overlay.getPixel(leftCheekX, cheekY))})",
+            Color.alpha(overlay.getPixel(leftCheekX, cheekY)) >= 210)
+        assertTrue("Right cheek should not leave a side gap (alpha=${Color.alpha(overlay.getPixel(rightCheekX, cheekY))})",
+            Color.alpha(overlay.getPixel(rightCheekX, cheekY)) >= 210)
+        // Outer corners far outside face stay unblurred
+        assertEquals(0, Color.alpha(overlay.getPixel(12, 12)))
+    }
+
+    @Test
+    fun videoAndLiveCameraAntiFlickerGraceSupports1800msSmoothCoasting() {
+        assertTrue("Expected VIDEO_ANTI_FLICKER_GRACE_MS >= 1800ms", PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS >= 1800L)
+        assertTrue("Expected VIDEO_OCCLUSION_GRACE_MS >= 1950ms", PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS >= 1950L)
+
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        for (i in 0..3) {
+            tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(RectF(0.25f + i * 0.03f, 0.25f, 0.45f + i * 0.03f, 0.65f)),
+                nowElapsedMs = 1000L + i * 33L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+        }
+        val lastSeen = 1099L
+        // Remain active cleanly at +1750ms across 52 consecutive missed frames
+        var lastTrackCount = 0
+        for (m in 1..52) {
+            val res = tracker.updateWithPersistence(
+                detectedNormalizedBounds = emptyList(),
+                nowElapsedMs = lastSeen + m * 33L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+            lastTrackCount = res.tracks.size
+            assertEquals("Should still hold coasting mask at ${(m * 33L)}ms", 1, lastTrackCount)
+        }
+        assertEquals(1, lastTrackCount)
+
+        // Clears once past VIDEO_ANTI_FLICKER_GRACE_MS
+        val expired = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = lastSeen + PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS + 30L,
+            antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+        )
+        assertTrue(expired.tracks.isEmpty())
+    }
 }
+

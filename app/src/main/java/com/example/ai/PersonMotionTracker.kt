@@ -161,15 +161,15 @@ class PersonMotionTracker(
         const val OCCLUSION_PERSISTENCE_GRACE_MS = 550L
 
         /**
-         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو فوق 1000ms (قابلة للتعديل بوضوح):
-         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1500ms: الحد الأدنى في الفيديو حتى مع تفعيل المسح السريع.
-         * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1650ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
-         * - [VIDEO_OCCLUSION_GRACE_MS] = 1850ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
+         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا المباشرة فوق 1000ms (قابلة للتعديل بوضوح):
+         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1500ms: الحد الأدنى حتى مع تفعيل المسح السريع.
+         * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1800ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
+         * - [VIDEO_OCCLUSION_GRACE_MS] = 1950ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
          * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 75: سقف الإطارات المفقودة (~2.5 ثانية عند 30 إطاراً/ثانية).
          */
         const val VIDEO_MIN_HOLD_GRACE_MS = 1500L
-        const val VIDEO_ANTI_FLICKER_GRACE_MS = 1650L
-        const val VIDEO_OCCLUSION_GRACE_MS = 1850L
+        const val VIDEO_ANTI_FLICKER_GRACE_MS = 1800L
+        const val VIDEO_OCCLUSION_GRACE_MS = 1950L
         const val VIDEO_MAX_HOLD_MISSED_FRAMES = 75
 
         const val DEFAULT_STALE_BOX_TTL_MS = 320L

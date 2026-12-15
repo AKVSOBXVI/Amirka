@@ -602,7 +602,13 @@ object BlurRenderer {
                 (detection.personCoveragePercent >= 2 && detection.rejectedFaceBounds.isEmpty()))
 
         if (includePersonMask && maskBmp != null) {
-            val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBmp, padRatio = 0.05f)
+            maskCanvas.drawBitmap(
+                maskBmp,
+                null,
+                RectF(0f, 0f, width.toFloat(), height.toFloat()),
+                maskPaint
+            )
+            val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBmp, padRatio = 0.08f)
             if (blobs.isNotEmpty()) {
                 for (normBlob in blobs) {
                     val pixelBlob = RectF(
@@ -620,17 +626,12 @@ object BlurRenderer {
                             cy = pixelBlob.centerY(),
                             halfW = pixelBlob.width() * 0.50f,
                             halfH = pixelBlob.height() * 0.50f,
-                            scratch = scratch
+                            scratch = scratch,
+                            featherRatio = 0.12f,
+                            cornerRatio = 0.24f
                         )
                     }
                 }
-            } else {
-                maskCanvas.drawBitmap(
-                    maskBmp,
-                    null,
-                    RectF(0f, 0f, width.toFloat(), height.toFloat()),
-                    maskPaint
-                )
             }
         }
 
@@ -924,7 +925,7 @@ object BlurRenderer {
                         contourH = ch,
                         outerScale = 1.07f,
                         featherRatio = 0.14f,
-                        solidCoreFloor = 0.88f,
+                        solidCoreFloor = 0.90f,
                         scratch = scratch
                     )
                     return
@@ -944,7 +945,7 @@ object BlurRenderer {
                         contourH = featuresRect.height(),
                         outerScale = 1.05f,
                         featherRatio = 0.14f,
-                        solidCoreFloor = 0.88f,
+                        solidCoreFloor = 0.90f,
                         scratch = scratch
                     )
                     return
@@ -972,19 +973,19 @@ object BlurRenderer {
                         cy = cy,
                         contourW = cw,
                         contourH = ch,
-                        outerScale = 0.92f,
+                        outerScale = 1.03f,
                         featherRatio = 0.14f,
-                        solidCoreFloor = 0.87f,
+                        solidCoreFloor = 0.90f,
                         scratch = scratch
                     )
                     return
                 }
                 val b = region.bounds
                 val insetRect = RectF(
-                    b.left + b.width() * 0.04f,
-                    b.top + b.height() * 0.08f,
-                    b.right - b.width() * 0.04f,
-                    b.bottom - b.height() * 0.025f
+                    b.left + b.width() * 0.015f,
+                    b.top + b.height() * 0.04f,
+                    b.right - b.width() * 0.015f,
+                    b.bottom - b.height() * 0.01f
                 )
                 val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else b
                 val anatomical = buildAnatomicalFaceContourPoints(
@@ -998,9 +999,9 @@ object BlurRenderer {
                     cy = targetRect.centerY(),
                     contourW = targetRect.width(),
                     contourH = targetRect.height(),
-                    outerScale = 0.98f,
+                    outerScale = 1.04f,
                     featherRatio = 0.14f,
-                    solidCoreFloor = 0.87f,
+                    solidCoreFloor = 0.90f,
                     scratch = scratch
                 )
             }
@@ -1095,9 +1096,11 @@ object BlurRenderer {
         val effH = (contourH * outerScale).coerceAtLeast(6f)
         val minorRadius = (min(effW, effH) * 0.5f).coerceAtLeast(3f)
         val featherPx = (minorRadius * featherRatio).coerceIn(3f, 50f)
-        val minInner = (solidCoreFloor + 0.05f).coerceAtMost(0.95f)
+        val minInner = (solidCoreFloor + 0.04f).coerceAtMost(0.96f)
         val innerScaleFactor = ((minorRadius - featherPx * 0.75f) / minorRadius).coerceIn(minInner, 0.96f)
-        val deepScaleFactor = ((minorRadius - featherPx * 1.15f) / minorRadius).coerceIn(solidCoreFloor, innerScaleFactor * 0.95f)
+        val deepMax = (innerScaleFactor * 0.96f).coerceAtMost(0.94f)
+        val deepMin = (solidCoreFloor * 0.95f).coerceAtMost(deepMax)
+        val deepScaleFactor = ((minorRadius - featherPx * 1.15f) / minorRadius).coerceIn(deepMin, deepMax)
 
         buildSmoothClosedContourPath(
             points = contour,

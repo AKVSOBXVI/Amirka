@@ -470,6 +470,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = false,
                     personFilter = activeSettings.personFilter,
+                    silhouetteFallbackWhenNoFaces = true,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
                     immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
@@ -630,7 +631,7 @@ class GhaddViewModel(
             powerProfile = activeSettings.powerProfile,
             streamMode = false,
             personFilter = personFilter,
-            silhouetteFallbackWhenNoFaces = isCameraCapture,
+            silhouetteFallbackWhenNoFaces = true,
             aiObservationLevel = aiObservationLevel,
             confidenceThreshold = confidenceThreshold,
             immediateClearOnAbsence = immediateClearOnAbsence,
@@ -902,12 +903,14 @@ class GhaddViewModel(
     private var lastLiveCameraAbsenceFrames = AppSettings().effectiveAbsenceConfirmFrames
     private var lastLiveCameraTtlMs = AppSettings().effectiveStaleBoxTtlMs
     private var liveCameraTracker = PersonMotionTracker(
-        maxMissedFrames = 18,
-        holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+        maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+        holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
         strictExpirationTtlMs = null
     )
-    private val liveCameraHaloTracker = HaloMotionTracker(maxBlindFollowMs = 600L)
-    private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
+    private val liveCameraFaceCache = com.example.ai.VideoTrackFaceCache()
+    private val liveCameraHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
+    private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+    private val liveCameraGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
     private var lastLiveCameraSettingsSignature: String? = null
@@ -929,8 +932,10 @@ class GhaddViewModel(
 
     fun resetLiveCameraTracking() {
         liveCameraTracker.reset()
+        liveCameraFaceCache.reset()
         liveCameraHaloTracker.reset()
         liveCameraSceneAnalyzer.reset()
+        liveCameraGenderStabilizer.clear()
         detector.resetTrackingState()
         lastLiveCameraNonEmptyMs = 0L
         lastLiveCameraDetectorRunMs = 0L
@@ -959,8 +964,8 @@ class GhaddViewModel(
                     lastLiveCameraAbsenceFrames = absenceFrames
                     lastLiveCameraTtlMs = ttlMs
                     liveCameraTracker = PersonMotionTracker(
-                        maxMissedFrames = maxOf(absenceFrames, 18),
-                        holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+                        maxMissedFrames = maxOf(absenceFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES),
+                        holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
                         strictExpirationTtlMs = null
                     )
                 }
@@ -968,13 +973,16 @@ class GhaddViewModel(
                 val diff = withContext(Dispatchers.Default) {
                     liveCameraSceneAnalyzer.analyzeContextualDiff(
                         bitmap = frameBitmap,
-                        trackedNormalizedRegions = lastLiveCameraNormalizedRegions
+                        trackedNormalizedRegions = lastLiveCameraNormalizedRegions,
+                        maskedOverlayRegions = lastLiveCameraNormalizedRegions
                     )
                 }
                 val sceneChange = diff.changeType
                 if (sceneChange == SceneChangeType.SCENE_CUT) {
                     liveCameraTracker.reset()
+                    liveCameraFaceCache.reset()
                     liveCameraHaloTracker.reset()
+                    liveCameraGenderStabilizer.clear()
                     detector.resetTrackingState()
                     lastLiveCameraNonEmptyMs = 0L
                     lastLiveCameraDetectorRunMs = 0L
@@ -989,7 +997,8 @@ class GhaddViewModel(
 
                 val settingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
                     "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.aiAutoBlurStrength}|${activeSettings.grayscaleBlur}|" +
-                    "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|${activeSettings.immediateClearOnAbsence}"
+                    "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|" +
+                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}"
                 val settingsChanged = settingsSignature != lastLiveCameraSettingsSignature
                 lastLiveCameraSettingsSignature = settingsSignature
 
@@ -1027,7 +1036,9 @@ class GhaddViewModel(
                         liveCameraConsecutiveSkips++
                         val remaining = liveCameraTracker.pruneExpiredTracks(nowMs)
                         if (remaining.isEmpty()) {
+                            liveCameraFaceCache.reset()
                             lastLiveCameraNormalizedRegions = emptyList()
+                            lastLiveCameraAnglesDeg = emptyList()
                             _liveCameraRegionsCount.value = 0
                             _liveCameraOverlayBitmap.value = null
                         }
@@ -1042,7 +1053,7 @@ class GhaddViewModel(
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveCameraOverlayBitmap.value != null
                 lastLiveCameraDetectorRunMs = nowMs
                 val inferStart = System.nanoTime() / 1_000_000L
-                val result = detector.detect(
+                val rawResult = detector.detect(
                     bitmap = frameBitmap,
                     target = activeSettings.blurTarget,
                     powerProfile = activeSettings.powerProfile,
@@ -1056,6 +1067,48 @@ class GhaddViewModel(
                     facialFeaturesOnly = true
                 )
                 lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+
+                val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
+                    personFilter = activeSettings.personFilter,
+                    observationLevel = activeSettings.aiObservationLevel,
+                    confidenceThreshold = activeSettings.confidenceThreshold
+                )
+                val stabilizedFaces = rawResult.faceRegions.mapIndexed { idx, region ->
+                    val stabilizedRegion = liveCameraGenderStabilizer.stabilize(region, idx)
+                    if (stabilizedRegion.gender != region.gender && stabilizedRegion.gender != DetectedGender.UNKNOWN) {
+                        when (stabilizedRegion.gender) {
+                            DetectedGender.FEMALE ->
+                                stabilizedRegion.copy(femaleConfidence = maxOf(stabilizedRegion.femaleConfidence, minFemConf))
+                            DetectedGender.MALE ->
+                                stabilizedRegion.copy(femaleConfidence = minOf(stabilizedRegion.femaleConfidence, maxFemForMale))
+                            DetectedGender.UNKNOWN -> stabilizedRegion
+                        }
+                    } else {
+                        stabilizedRegion
+                    }
+                }
+                val filterSelection = StrictPersonFilterEngine.filterRegions(
+                    regions = stabilizedFaces,
+                    personFilter = activeSettings.personFilter,
+                    minFemaleConfidence = minFemConf,
+                    maxFemaleConfidenceForMale = maxFemForMale
+                )
+                val strictFaces = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    stabilizedFaces
+                } else {
+                    filterSelection.acceptedRegions
+                }
+                val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    rawResult.rejectedFaceBounds
+                } else {
+                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                }
+                val result = rawResult.copy(
+                    faceRegions = strictFaces,
+                    faceBounds = strictFaces.map { it.bounds },
+                    detectedFacesCount = strictFaces.size,
+                    rejectedFaceBounds = combinedRejectedBounds
+                )
 
                 val extracted = PersonMotionTracker.extractTargetBounds(
                     result = result,
@@ -1096,7 +1149,7 @@ class GhaddViewModel(
                     lastLiveCameraNormalizedRegions.isNotEmpty() &&
                     sceneChange != SceneChangeType.SCENE_CUT &&
                     rejectedNorm.isEmpty() &&
-                    diff.backgroundScrollDelta < 12f
+                    diff.backgroundScrollDelta < 30f
                 ) {
                     liveCameraHaloTracker.trackViaHalo(
                         bitmap = frameBitmap,
@@ -1111,7 +1164,8 @@ class GhaddViewModel(
                 val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
                 val backgroundDepartureConfirmed = normalized.isEmpty() &&
                     !foregroundOcclusionConfirmed &&
-                    (diff.backgroundScrollDelta >= 12f || rejectedNorm.isNotEmpty())
+                    rejectedNorm.isNotEmpty() &&
+                    liveCameraTracker.currentTracks().isEmpty()
 
                 val persistence = liveCameraTracker.updateWithPersistence(
                     detectedNormalizedBounds = if (normalized.isNotEmpty()) normalized else haloBounds,
@@ -1119,13 +1173,23 @@ class GhaddViewModel(
                     foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                     sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                    antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) 280L else PersonMotionTracker.ANTI_FLICKER_GRACE_MS,
-                    occlusionGraceMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS
+                    antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) {
+                        PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS
+                    } else {
+                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
+                    },
+                    occlusionGraceMs = if (activeSettings.immediateClearOnAbsence) {
+                        PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
+                    } else {
+                        PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+                    },
+                    maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                 )
 
                 val tracked = persistence.tracks
                 if (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty()) {
                     liveCameraHaloTracker.reset()
+                    liveCameraFaceCache.reset()
                     if (tracked.isEmpty()) lastLiveCameraNonEmptyMs = 0L
                 }
                 if (tracked.isNotEmpty() && normalized.isNotEmpty()) {
@@ -1138,7 +1202,7 @@ class GhaddViewModel(
                 }
 
                 val padRatio = 0.16f
-                val leadScale = 0.82f
+                val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                 val predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
                 val previousCameraRegions = lastLiveCameraNormalizedRegions
@@ -1154,6 +1218,17 @@ class GhaddViewModel(
                     )
                 }
 
+                val stabilized = liveCameraFaceCache.stabilizeDetectionForTracks(
+                    rawDetection = result,
+                    rawExtractedBounds = normalized,
+                    tracked = tracked,
+                    predictedBounds = predicted,
+                    predictedAngles = predictedAngles,
+                    frameWidth = frameBitmap.width,
+                    frameHeight = frameBitmap.height,
+                    leadScale = leadScale
+                )
+
                 lastLiveCameraNormalizedRegions = predicted
                 lastLiveCameraAnglesDeg = predictedAngles
                 val overlay = if (predicted.isEmpty()) {
@@ -1162,11 +1237,11 @@ class GhaddViewModel(
                     withContext(Dispatchers.Default) {
                         val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
                             source = frameBitmap,
-                            detection = result,
+                            detection = stabilized.detection,
                             target = activeSettings.blurTarget,
                             baseIntensity = activeSettings.blurIntensity,
                             aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                            trackedNormalizedRegions = predicted
+                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms
                         )
                         val effectiveCameraIntensity = if (activeSettings.aiAutoBlurStrength) {
                             val prev = smoothedLiveCameraAiIntensity
@@ -1179,12 +1254,12 @@ class GhaddViewModel(
                         }
                         BlurRenderer.renderSelectiveOverlayOnly(
                             source = frameBitmap,
-                            detection = result,
+                            detection = stabilized.detection,
                             style = activeSettings.blurStyle,
                             target = activeSettings.blurTarget,
                             intensity = effectiveCameraIntensity,
-                            trackedNormalizedRegions = predicted,
-                            trackedAnglesDeg = predictedAngles,
+                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
+                            trackedAnglesDeg = stabilized.fallbackTrackedAngles,
                             grayscale = activeSettings.grayscaleBlur,
                             tightFacialFeaturesOnly = false,
                             referenceGaussianStyle = true,

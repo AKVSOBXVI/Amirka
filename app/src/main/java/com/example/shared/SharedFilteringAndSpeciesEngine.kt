@@ -315,7 +315,8 @@ object SharedSpeciesFilterRules {
         "gown", "blouse", "abaya", "cardigan", "tunic", "blazer",
         "hairstyle", "braid", "ponytail", "heels", "stiletto", "leggings", "tights",
         "purse", "clutch", "shawl", "niqab", "khimar", "chador", "burqa",
-        "swimsuit", "bikini", "camisole", "brassiere", "lingerie"
+        "swimsuit", "bikini", "camisole", "brassiere", "lingerie",
+        "makeup", "eyeliner", "mascara", "earrings", "necklace", "kaftan", "jilbab"
     )
 
     private val STRONG_MALE_CUE_TOKENS = setOf(
@@ -323,7 +324,7 @@ object SharedSpeciesFilterRules {
     )
 
     private val BODY_MALE_CUE_TOKENS = setOf(
-        "beard", "mustache", "goatee", "whiskers", "stubble", "suit", "necktie", "tie", "tuxedo", "blazer", "menswear"
+        "beard", "mustache", "goatee", "whiskers", "stubble", "suit", "necktie", "tie", "tuxedo", "blazer", "menswear", "masculine"
     )
 
     private val MODERATE_MALE_CUE_TOKENS = setOf(
@@ -331,13 +332,14 @@ object SharedSpeciesFilterRules {
     )
 
     private val STRONG_FEMALE_CUE_TOKENS = setOf(
-        "hijab", "headscarf", "veil", "lipstick"
+        "hijab", "headscarf", "veil", "lipstick", "makeup", "eyeliner", "mascara", "earrings"
     )
 
     private val BODY_FEMALE_CUE_TOKENS = setOf(
-        "hijab", "headscarf", "veil", "lipstick", "dress", "gown", "skirt", "miniskirt",
-        "blouse", "abaya", "handbag", "earrings", "female", "cardigan", "tunic", "sundress",
-        "hairstyle", "braid", "ponytail", "heels", "stiletto", "leggings", "tights",
+        "hijab", "headscarf", "veil", "lipstick", "makeup", "eyeliner", "mascara",
+        "dress", "gown", "skirt", "miniskirt", "blouse", "abaya", "jilbab", "kaftan",
+        "handbag", "earrings", "necklace", "female", "feminine", "cardigan", "tunic", "sundress",
+        "hairstyle", "braid", "ponytail", "bangs", "heels", "stiletto", "leggings", "tights",
         "purse", "clutch", "shawl", "niqab", "khimar", "chador", "burqa",
         "swimsuit", "bikini", "camisole"
     )
@@ -353,23 +355,23 @@ object SharedSpeciesFilterRules {
 
         for (label in labels) {
             val conf = label.confidence.coerceIn(0f, 1f)
-            if (conf < 0.50f) continue
+            if (conf < 0.48f) continue
             val normalized = label.text.lowercase()
             val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
 
             if (normalized.contains("facial hair") || tokens.any { it in STRONG_MALE_CUE_TOKENS }) {
                 maleBias = max(maleBias, 0.28f * conf)
-            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.52f) {
+            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.50f) {
                 maleBias = max(maleBias, 0.22f * conf)
             }
 
-            if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS } && conf >= 0.54f) {
+            if (tokens.any { it in STRONG_FEMALE_CUE_TOKENS } && conf >= 0.52f) {
+                femaleBias = max(femaleBias, 0.18f * conf)
+            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.56f) {
                 femaleBias = max(femaleBias, 0.16f * conf)
-            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.64f) {
-                femaleBias = max(femaleBias, 0.14f * conf)
             }
         }
-        return (femaleBias - maleBias).coerceIn(-0.28f, 0.20f)
+        return (femaleBias - maleBias).coerceIn(-0.28f, 0.22f)
     }
 
     fun computeBodyAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {
@@ -379,19 +381,19 @@ object SharedSpeciesFilterRules {
 
         for (label in labels) {
             val conf = label.confidence.coerceIn(0f, 1f)
-            if (conf < 0.54f) continue
+            if (conf < 0.50f) continue
             val normalized = label.text.lowercase()
             val tokens = normalized.split(TOKEN_SPLIT_REGEX).filter { it.isNotEmpty() }
 
             if (normalized.contains("facial hair") || tokens.any { it in BODY_MALE_CUE_TOKENS }) {
                 maleBias = max(maleBias, 0.22f * conf)
-            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.60f) {
+            } else if (tokens.any { it in MODERATE_MALE_CUE_TOKENS } && conf >= 0.54f) {
                 maleBias = max(maleBias, 0.18f * conf)
             }
 
             if (tokens.any { it in BODY_FEMALE_CUE_TOKENS }) {
                 femaleBias = max(femaleBias, 0.20f * conf)
-            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.60f) {
+            } else if (tokens.any { it in MODERATE_FEMALE_CUE_TOKENS } && conf >= 0.54f) {
                 femaleBias = max(femaleBias, 0.18f * conf)
             }
         }
