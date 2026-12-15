@@ -144,6 +144,7 @@ dependencies {
   // implementation(libs.play.billing.ktx)
   implementation(libs.play.services.ads)
   implementation(libs.user.messaging.platform)
+  implementation(libs.unity.ads)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.ui)
   testImplementation(libs.androidx.compose.ui.test.junit4)

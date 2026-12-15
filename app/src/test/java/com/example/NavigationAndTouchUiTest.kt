@@ -635,5 +635,22 @@ class NavigationAndTouchUiTest {
         assertTrue(composeRule.onAllNodesWithTag("save_video_button").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithTag("confirm_save_video_dialog").fetchSemanticsNodes().isEmpty())
     }
+
+    @Test
+    fun unityAds_hasNoBannerBar_andExitOrStopNeverBlocksWhenOffline() {
+        val viewModel = launchAuthenticatedApp()
+
+        assertTrue(composeRule.onAllNodesWithTag("unity_banner_ad_container").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("unity_banner_ad_view").fetchSemanticsNodes().isEmpty())
+
+        var exitedSmoothly = false
+        viewModel.exitAppWithInterstitialIfReady(activity = null) {
+            exitedSmoothly = true
+        }
+        assertTrue(exitedSmoothly)
+
+        viewModel.stopShieldAndShowAdIfReady(activity = null)
+    }
 }
+
 

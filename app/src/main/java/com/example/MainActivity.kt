@@ -30,6 +30,7 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ads.AdMobManager
+import com.example.ads.UnityAdsManager
 import com.example.data.LocalAccountRepository
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
@@ -68,6 +69,7 @@ class MainActivity : ComponentActivity() {
             var showSplash by rememberSaveable { mutableStateOf(true) }
             var mountMainContent by remember { mutableStateOf(!showSplash) }
             val adMobManager = remember { AdMobManager(appContext) }
+            val unityAdsManager = remember { UnityAdsManager(appContext) }
 
             LaunchedEffect(darkTheme) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
@@ -76,16 +78,11 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(Unit) {
+                unityAdsManager.initialize()
                 if (!mountMainContent) {
                     withFrameNanos { }
                     kotlinx.coroutines.delay(80L)
                     mountMainContent = true
-                }
-            }
-
-            LaunchedEffect(showSplash) {
-                if (!showSplash) {
-                    adMobManager.gatherConsentAndInitialize(this@MainActivity)
                 }
             }
 
@@ -102,6 +99,7 @@ class MainActivity : ComponentActivity() {
                                     userId = LocalAccountRepository.LOCAL_USER_ID,
                                     accountRepository = localRepository,
                                     adMobManager = adMobManager,
+                                    unityAdsManager = unityAdsManager,
                                     fallbackAccountProfile = localProfile
                                 )
                             )

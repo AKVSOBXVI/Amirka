@@ -74,4 +74,77 @@ class AdMonetizationPolicyTest {
         assertTrue(npaSettings.nonPersonalizedAdsOnly)
         assertEquals(50, stats.browserScansProtected)
     }
+
+    @Test
+    fun unityAdsConfig_matchesProvidedRealCredentialsAndStartsInTestMode() {
+        assertEquals("800498267", com.example.ads.UnityAdsConfig.ANDROID_GAME_ID)
+        assertEquals("BP_Interstitial_Android", com.example.ads.UnityAdsConfig.INTERSTITIAL_PLACEMENT_ID)
+        assertTrue(com.example.ads.UnityAdsConfig.TEST_MODE)
+    }
+
+    @Test
+    fun unityInterstitialPolicy_blocksWhenUninitializedOfflineOrProtected_andRespectsCooldown() {
+        assertFalse(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = false,
+                isInterstitialReady = true,
+                isProtectionActive = false,
+                hasLiveActivity = true,
+                nowElapsedMs = 50_000L,
+                lastShownElapsedMs = 0L
+            )
+        )
+        assertFalse(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = true,
+                isInterstitialReady = false,
+                isProtectionActive = false,
+                hasLiveActivity = true,
+                nowElapsedMs = 50_000L,
+                lastShownElapsedMs = 0L
+            )
+        )
+        assertFalse(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = true,
+                isInterstitialReady = true,
+                isProtectionActive = true,
+                hasLiveActivity = true,
+                nowElapsedMs = 50_000L,
+                lastShownElapsedMs = 0L
+            )
+        )
+        assertTrue(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = true,
+                isInterstitialReady = true,
+                isProtectionActive = false,
+                hasLiveActivity = true,
+                nowElapsedMs = 50_000L,
+                lastShownElapsedMs = 0L
+            )
+        )
+        assertFalse(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = true,
+                isInterstitialReady = true,
+                isProtectionActive = false,
+                hasLiveActivity = true,
+                nowElapsedMs = 60_000L,
+                lastShownElapsedMs = 50_000L,
+                cooldownMs = 25_000L
+            )
+        )
+        assertTrue(
+            com.example.ads.UnityInterstitialPolicy.canShowInterstitial(
+                isSdkInitialized = true,
+                isInterstitialReady = true,
+                isProtectionActive = false,
+                hasLiveActivity = true,
+                nowElapsedMs = 80_000L,
+                lastShownElapsedMs = 50_000L,
+                cooldownMs = 25_000L
+            )
+        )
+    }
 }

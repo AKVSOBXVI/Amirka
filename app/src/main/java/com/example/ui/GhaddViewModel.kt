@@ -12,6 +12,9 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.ads.AdConsentUiState
 import com.example.ads.AdMobManager
+import com.example.ads.UnityAdsManager
+import com.example.ads.UnityAdsUiState
+import com.example.ads.UnityInterstitialPolicy
 import com.example.ai.BlurRenderer
 import com.example.ai.FaceMaskShape
 import com.example.ai.FrameSceneAnalyzer
@@ -57,6 +60,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
@@ -66,6 +70,7 @@ class GhaddViewModel(
     private val currentUserId: String = LocalAccountRepository.LOCAL_USER_ID,
     private val accountRepository: AccountRepository = LocalAccountRepository(),
     private val adMobManager: AdMobManager = AdMobManager(application.applicationContext),
+    private val unityAdsManager: UnityAdsManager = UnityAdsManager(application.applicationContext),
     private val fallbackAccountProfile: UserAccountProfile? = LocalAccountRepository.defaultProfile()
 ) : AndroidViewModel(application) {
 
@@ -112,6 +117,7 @@ class GhaddViewModel(
         )
 
     val adConsentState: StateFlow<AdConsentUiState> = adMobManager.consentState
+    val unityAdsState: StateFlow<UnityAdsUiState> = unityAdsManager.adsState
 
     val shieldStatus: StateFlow<ScreenShieldStatus> = ScreenShieldService.status
 
@@ -155,12 +161,15 @@ class GhaddViewModel(
                 .distinctUntilChanged()
                 .collectLatest { nonPersonalized ->
                     adMobManager.setNonPersonalizedAdsOnly(nonPersonalized)
+                    unityAdsManager.setNonPersonalizedAdsOnly(nonPersonalized)
                 }
         }
 
         viewModelScope.launch {
             ScreenShieldService.status.collect { status ->
-                adMobManager.onProtectionActiveChanged(status is ScreenShieldStatus.Active)
+                val active = status is ScreenShieldStatus.Active
+                adMobManager.onProtectionActiveChanged(active)
+                unityAdsManager.onProtectionActiveChanged(active)
             }
         }
 
@@ -170,6 +179,10 @@ class GhaddViewModel(
                 detector.warmUp(initial.blurTarget, initial.powerProfile, initial.personFilter)
             }
         }
+    }
+
+    fun initializeUnityAds() {
+        unityAdsManager.initialize()
     }
 
     fun setNonPersonalizedAdsOnly(enabled: Boolean) {
@@ -189,14 +202,30 @@ class GhaddViewModel(
     }
 
     /**
-     * Stops protection immediately with zero delay or ad dependency,
-     * then shows a preloaded interstitial ad strictly AFTER stop if one is ready.
+     * يوقف الدرع فوراً دون أي تأخير، ثم يعرض الإعلان البيني الكامل (BP_Interstitial_Android)
+     * فقط إذا كان جاهزاً في الخلفية ودون تعطيل التوقف أبداً عند انقطاع الإنترنت.
      */
     fun stopShieldAndShowAdIfReady(activity: Activity?) {
         ScreenShieldService.stop(appContext)
-        adMobManager.showInterstitialAfterStopIfReady(
+        unityAdsManager.onProtectionActiveChanged(false)
+        unityAdsManager.showInterstitialIfReady(
             activity = activity,
-            isProtectionStillActive = false
+            cooldownMs = UnityInterstitialPolicy.DEFAULT_COOLDOWN_MS
+        )
+    }
+
+    /**
+     * يُستدعى عند إغلاق التطبيق أو الخروج منه لعرض الإعلان البيني الكامل إن كان جاهزاً،
+     * أو إتمام الخروج فوراً بسلاسة إذا لم يكن جاهزاً أو لا يوجد إنترنت.
+     */
+    fun exitAppWithInterstitialIfReady(
+        activity: Activity?,
+        onExitReady: () -> Unit
+    ) {
+        unityAdsManager.showInterstitialIfReady(
+            activity = activity,
+            cooldownMs = UnityInterstitialPolicy.DEFAULT_COOLDOWN_MS,
+            onFinished = onExitReady
         )
     }
 
@@ -675,7 +704,7 @@ class GhaddViewModel(
         _imageStudioState.value = ImageStudioState.Empty
     }
 
-    fun saveProcessedImage() {
+    fun saveProcessedImage(@Suppress("UNUSED_PARAMETER") activity: Activity? = null) {
         val current = _imageStudioState.value as? ImageStudioState.Ready ?: return
         viewModelScope.launch {
             val savedUri = MediaStorageHelper.saveImageToGallery(appContext, current.blurredBitmap)
@@ -712,7 +741,10 @@ class GhaddViewModel(
         }
     }
 
-    fun startVideoBlurring(autoSaveToGallery: Boolean = false) {
+    fun startVideoBlurring(
+        autoSaveToGallery: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") activity: Activity? = null
+    ) {
         val currentUriString = when (val state = _videoStudioState.value) {
             is VideoStudioState.Selected -> state.sourceUriString
             is VideoStudioState.Completed -> state.sourceUriString
@@ -800,7 +832,7 @@ class GhaddViewModel(
         currentVideoJob?.cancel()
     }
 
-    fun saveProcessedVideo() {
+    fun saveProcessedVideo(@Suppress("UNUSED_PARAMETER") activity: Activity? = null) {
         val completed = _videoStudioState.value as? VideoStudioState.Completed ?: return
         viewModelScope.launch {
             val saved = MediaStorageHelper.saveVideoToGallery(appContext, File(completed.outputFilePath))
@@ -1673,6 +1705,7 @@ class GhaddViewModel(
             userId: String = LocalAccountRepository.LOCAL_USER_ID,
             accountRepository: AccountRepository = LocalAccountRepository(),
             adMobManager: AdMobManager = AdMobManager(application.applicationContext),
+            unityAdsManager: UnityAdsManager = UnityAdsManager(application.applicationContext),
             fallbackAccountProfile: UserAccountProfile? = LocalAccountRepository.defaultProfile()
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
@@ -1682,6 +1715,7 @@ class GhaddViewModel(
                     currentUserId = userId,
                     accountRepository = accountRepository,
                     adMobManager = adMobManager,
+                    unityAdsManager = unityAdsManager,
                     fallbackAccountProfile = fallbackAccountProfile
                 ) as T
             }

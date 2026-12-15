@@ -48,6 +48,7 @@ media3 = "1.5.1"
 playServicesAds = "24.1.0"
 userMessagingPlatform = "3.2.0"
 litert = "2.3.0"
+unityAds = "4.22.0"
 
 
 [libraries]
@@ -114,6 +115,7 @@ play-services-ads = { group = "com.google.android.gms", name = "play-services-ad
 user-messaging-platform = { group = "com.google.android.ump", name = "user-messaging-platform", version.ref = "userMessagingPlatform" }
 litert = { group = "com.google.ai.edge.litert", name = "litert", version.ref = "litert" }
 litert-gpu = { group = "com.google.ai.edge.litert", name = "litert-gpu", version.ref = "litert" }
+unity-ads = { group = "com.unity3d.ads", name = "unity-ads", version.ref = "unityAds" }
 
 
 [plugins]

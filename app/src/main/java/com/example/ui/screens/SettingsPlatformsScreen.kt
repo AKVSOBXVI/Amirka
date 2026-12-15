@@ -50,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ads.AdConsentUiState
+import com.example.ads.UnityAdsUiState
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
@@ -71,6 +72,7 @@ fun SettingsPlatformsScreen(
     settings: AppSettings,
     accountState: AccountUiState,
     adConsentState: AdConsentUiState,
+    unityAdsState: UnityAdsUiState = UnityAdsUiState(),
     isExpandedScreen: Boolean,
     onBlurStyleChange: (BlurStyle) -> Unit,
     onBlurTargetChange: (BlurTarget) -> Unit,
@@ -114,6 +116,7 @@ fun SettingsPlatformsScreen(
             AdSettingsCard(
                 nonPersonalizedAdsOnly = settings.nonPersonalizedAdsOnly,
                 adConsentState = adConsentState,
+                unityAdsState = unityAdsState,
                 onNonPersonalizedAdsChange = onNonPersonalizedAdsChange,
                 onOpenAdPrivacyOptions = onOpenAdPrivacyOptions
             )
@@ -512,6 +515,7 @@ private fun AccountCard(
 private fun AdSettingsCard(
     nonPersonalizedAdsOnly: Boolean,
     adConsentState: AdConsentUiState,
+    unityAdsState: UnityAdsUiState,
     onNonPersonalizedAdsChange: (Boolean) -> Unit,
     onOpenAdPrivacyOptions: () -> Unit
 ) {
@@ -534,15 +538,15 @@ private fun AdSettingsCard(
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "إعدادات إعلانات Google AdMob",
+                    text = "إعدادات الإعلانات والخصوصية (Unity Ads)",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
             }
 
             Text(
-                text = "• لا تظهر أي إعلانات عند بدء التمويه أو أثناء عمله.\n" +
-                    "• عند الضغط على «إيقاف غضّ البصر»، يتوقف التمويه فوراً دون انتظار؛ ويُعرض إعلان واحد فقط بعد الإيقاف إن كان متاحاً.",
+                text = "• لا توجد أي إعلانات بانر صغيرة في أعلى أو أسفل الشاشة، ولا تظهر أي إعلانات أثناء التمويه أو الحفظ أو التصدير.\n" +
+                    "• يُعرض إعلان بيني بواجهة كاملة (BP_Interstitial_Android) حصراً عند الإغلاق أو الخروج أو إيقاف التشغيل عندما يكون جاهزاً، دون تعطيل الإغلاق عند انقطاع الإنترنت.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -571,7 +575,7 @@ private fun AdSettingsCard(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "تقليل تتبع التخصيص عند عرض الإعلان بعد الإيقاف.",
+                            text = "تقليل تتبع التخصيص عند عرض الإعلان عند الإغلاق أو الإيقاف.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -585,7 +589,7 @@ private fun AdSettingsCard(
             }
 
             Text(
-                text = adConsentState.statusMessageAr,
+                text = unityAdsState.statusMessageAr,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

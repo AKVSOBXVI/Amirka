@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -163,6 +165,7 @@ fun GhaddAlBasarApp(
     val stats by viewModel.stats.collectAsStateWithLifecycle()
     val accountState by viewModel.accountState.collectAsStateWithLifecycle()
     val adConsentState by viewModel.adConsentState.collectAsStateWithLifecycle()
+    val unityAdsState by viewModel.unityAdsState.collectAsStateWithLifecycle()
     val protectedApps by viewModel.protectedApps.collectAsStateWithLifecycle()
     val imageState by viewModel.imageStudioState.collectAsStateWithLifecycle()
     val videoState by viewModel.videoStudioState.collectAsStateWithLifecycle()
@@ -181,6 +184,7 @@ fun GhaddAlBasarApp(
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
+        viewModel.initializeUnityAds()
         viewModel.uiMessages.collect { message ->
             snackbarHostState.showSnackbar(message)
         }
@@ -210,6 +214,15 @@ fun GhaddAlBasarApp(
 
     BackHandler(enabled = pagerState.currentPage != PageIndex.HOME) {
         navigateToPage(PageIndex.HOME)
+    }
+
+    BackHandler(enabled = pagerState.currentPage == PageIndex.HOME && !showSplash) {
+        val activity = context as? Activity
+        if (activity != null) {
+            viewModel.exitAppWithInterstitialIfReady(activity) {
+                activity.finish()
+            }
+        }
     }
 
     val tokens = GhaddTheme.tokens
@@ -532,7 +545,7 @@ fun GhaddAlBasarApp(
                                     onScanLiveCameraFrame = viewModel::scanLiveCameraFrame,
                                     onResetLiveCameraTracking = viewModel::resetLiveCameraTracking,
                                     canScanLiveCameraFrame = viewModel::canScanLiveCameraFrame,
-                                    onSaveImage = viewModel::saveProcessedImage,
+                                    onSaveImage = { viewModel.saveProcessedImage(context as? Activity) },
                                     onCaptureCameraPhoto = viewModel::captureAndBlurCameraPhoto,
                                     onCreateShareImageUri = viewModel::createShareImageUri,
                                     onVideoSelected = viewModel::selectVideo,
@@ -540,13 +553,16 @@ fun GhaddAlBasarApp(
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
                                     onStartVideoBlur = {
                                         if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
-                                            viewModel.startVideoBlurring(autoSaveToGallery = true)
+                                            viewModel.startVideoBlurring(
+                                                autoSaveToGallery = true,
+                                                activity = context as? Activity
+                                            )
                                         }
                                     },
                                     onCancelVideoBlur = viewModel::cancelVideoProcessing,
                                     onSaveVideo = {
                                         if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
-                                            viewModel.saveProcessedVideo()
+                                            viewModel.saveProcessedVideo(context as? Activity)
                                         }
                                     },
                                     onGetShareVideoUri = viewModel::getShareVideoUri,
@@ -599,6 +615,7 @@ fun GhaddAlBasarApp(
                                     settings = settings,
                                     accountState = accountState,
                                     adConsentState = adConsentState,
+                                    unityAdsState = unityAdsState,
                                     isExpandedScreen = isExpandedContent,
                                     onBlurStyleChange = viewModel::setBlurStyle,
                                     onBlurTargetChange = viewModel::setBlurTarget,

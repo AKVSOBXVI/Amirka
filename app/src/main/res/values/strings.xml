@@ -78,7 +78,11 @@
     <string name="admob_app_id" translatable="false">ca-app-pub-3940256099942544~3347511713</string>
     <string name="admob_interstitial_unit_id" translatable="false">ca-app-pub-3940256099942544/1033173712</string>
 
+    <!-- Unity Ads Credentials (Interstitial only on close/stop) -->
+    <string name="unity_ads_game_id" translatable="false">800498267</string>
+    <string name="unity_ads_interstitial_placement" translatable="false">BP_Interstitial_Android</string>
+
     <!-- Ad Settings -->
     <string name="ad_settings_title">إعدادات الإعلانات والخصوصية</string>
-    <string name="ad_settings_subtitle">جميع الميزات مجانية بلا حدود، وتُعرض الإعلانات فقط بعد إيقاف الحماية وعند توفرها.</string>
+    <string name="ad_settings_subtitle">بدون أي إعلانات بانر صغيرة؛ يُعرض إعلان بواجهة كاملة عند الإغلاق أو الإيقاف فقط.</string>
 </resources>
