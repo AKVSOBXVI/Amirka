@@ -2,6 +2,7 @@ package com.example.shared
 
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -13,8 +14,54 @@ data class SharedTrackedRegion(
     val velocityX: Float,
     val velocityY: Float,
     val framesMissed: Int = 0,
-    val lastSeenElapsedMs: Long = 0L
+    val lastSeenElapsedMs: Long = 0L,
+    val prevBounds: NormRect = bounds,
+    val lastUpdateElapsedMs: Long = lastSeenElapsedMs,
+    val interpolationDurationMs: Float = SharedMotionTracker.TARGET_INTERP_WINDOW_MS,
+    val velocityPerSecX: Float = 0f,
+    val velocityPerSecY: Float = 0f
 ) {
+    fun interpolateBoundsAt(nowElapsedMs: Long): NormRect {
+        val elapsedMs = (nowElapsedMs - lastUpdateElapsedMs).coerceAtLeast(0L).toFloat()
+        val windowMs = interpolationDurationMs.coerceIn(
+            SharedMotionTracker.TARGET_SUBFRAME_STEP_MS,
+            60f
+        )
+        return if (framesMissed == 0 && elapsedMs <= windowMs) {
+            val t = (elapsedMs / windowMs).coerceIn(0f, 1f)
+            // C1 Hermite Smoothstep interpolation for >200 FPS fluid motion between detector scans
+            val smoothT = t * t * (3f - 2f * t)
+            val l = prevBounds.left + (bounds.left - prevBounds.left) * smoothT
+            val top = prevBounds.top + (bounds.top - prevBounds.top) * smoothT
+            val r = prevBounds.right + (bounds.right - prevBounds.right) * smoothT
+            val b = prevBounds.bottom + (bounds.bottom - prevBounds.bottom) * smoothT
+            val safeL = l.coerceIn(0f, 1f)
+            val safeT = top.coerceIn(0f, 1f)
+            NormRect(
+                left = safeL,
+                top = safeT,
+                right = r.coerceIn(safeL, 1f),
+                bottom = b.coerceIn(safeT, 1f)
+            )
+        } else {
+            val extraSec = ((elapsedMs - if (framesMissed == 0) windowMs else 0f) / 1000f)
+                .coerceIn(0f, 1.85f)
+            val damping = exp((-extraSec * 2.2f).toDouble()).toFloat()
+            val w = bounds.width
+            val h = bounds.height
+            val shiftX = (velocityPerSecX * extraSec * damping).coerceIn(-0.24f, 0.24f)
+            val shiftY = (velocityPerSecY * extraSec * damping).coerceIn(-0.20f, 0.20f)
+            val l = (bounds.left + shiftX).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+            val top = (bounds.top + shiftY).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+            NormRect(
+                left = l,
+                top = top,
+                right = (l + w).coerceIn(l, 1f),
+                bottom = (top + h).coerceIn(top, 1f)
+            )
+        }
+    }
+
     fun predictedBounds(leadScale: Float = 0.76f, padRatio: Float = 0.14f): NormRect {
         val padW = bounds.width * padRatio
         val padH = bounds.height * padRatio
@@ -24,6 +71,28 @@ data class SharedTrackedRegion(
         val top = min(bounds.top, bounds.top + shiftY) - padH
         val right = max(bounds.right, bounds.right + shiftX) + padW
         val bottom = max(bounds.bottom, bounds.bottom + shiftY) + padH
+        return NormRect(
+            left = left.coerceIn(0f, 1f),
+            top = top.coerceIn(0f, 1f),
+            right = right.coerceIn(0f, 1f),
+            bottom = bottom.coerceIn(0f, 1f)
+        )
+    }
+
+    fun predictedBoundsAt(
+        nowElapsedMs: Long,
+        leadScale: Float = 0.76f,
+        padRatio: Float = 0.14f
+    ): NormRect {
+        val interp = interpolateBoundsAt(nowElapsedMs)
+        val padW = interp.width * padRatio
+        val padH = interp.height * padRatio
+        val shiftX = velocityX * leadScale
+        val shiftY = velocityY * leadScale
+        val left = min(interp.left, interp.left + shiftX) - padW
+        val top = min(interp.top, interp.top + shiftY) - padH
+        val right = max(interp.right, interp.right + shiftX) + padW
+        val bottom = max(interp.bottom, interp.bottom + shiftY) + padH
         return NormRect(
             left = left.coerceIn(0f, 1f),
             top = top.coerceIn(0f, 1f),
@@ -53,6 +122,24 @@ class SharedMotionTracker(
     }
 
     fun currentTracks(): List<SharedTrackedRegion> = activeTracks.toList()
+
+    /**
+     * Sub-frame >200 FPS temporal interpolation query: evaluates every active track at
+     * [nowElapsedMs] without triggering a full ML scan so blur masks glide at 240 Hz.
+     */
+    fun interpolateTracksAt(
+        nowElapsedMs: Long = monotonicClockMs()
+    ): List<SharedTrackedRegion> {
+        if (activeTracks.isEmpty()) return emptyList()
+        return activeTracks.mapNotNull { track ->
+            val elapsedSinceSeen = (nowElapsedMs - track.lastSeenElapsedMs).coerceAtLeast(0L)
+            if (holdGracePeriodMs > 0L && elapsedSinceSeen > holdGracePeriodMs) {
+                null
+            } else {
+                track.copy(bounds = track.interpolateBoundsAt(nowElapsedMs))
+            }
+        }
+    }
 
     fun evictTracksOverlapping(
         rejectedNormalizedBounds: List<NormRect>,
@@ -274,7 +361,7 @@ class SharedMotionTracker(
             antiFlickerGraceMs
         }
         val effectiveFrameBudget = when {
-            activeGraceMs >= 1000L -> max(max(maxMissedFrames, maxHoldMissedFrames), 120)
+            activeGraceMs >= 1000L -> max(max(maxMissedFrames, maxHoldMissedFrames), TARGET_MAX_HOLD_MISSED_FRAMES)
             foregroundOcclusionConfirmed -> max(maxHoldMissedFrames, 18)
             else -> max(maxMissedFrames, 10)
         }
@@ -299,10 +386,9 @@ class SharedMotionTracker(
             if (bestIdx >= 0) {
                 val matched = unmatchedDetections.removeAt(bestIdx)
                 // Kalman Predict-Correct + Exponential Moving Average (EMA, alpha = 0.35f):
-                // Project prior box forward along smoothed velocity scaled to actual frame dt (~16.6ms @ 60fps),
-                // then correct with innovation-adaptive EMA centered at KALMAN_EMA_ALPHA (0.35f).
-                val dtMs = (nowElapsedMs - existing.lastSeenElapsedMs).coerceIn(8L, 120L)
-                val dtSteps = if (existing.framesMissed > 0) 0.60f else (dtMs / 16.67f).coerceIn(0.65f, 1.35f)
+                // Supports high-cadence sub-frame loops (>200 FPS, ~4.17ms) as well as 60 FPS steps.
+                val rawDtMs = (nowElapsedMs - existing.lastUpdateElapsedMs).coerceIn(1L, 250L)
+                val dtSteps = if (existing.framesMissed > 0) 0.60f else (rawDtMs / 16.67f).coerceIn(0.24f, 1.50f)
                 val priorShiftX = existing.velocityX * dtSteps * 0.72f
                 val priorShiftY = existing.velocityY * dtSteps * 0.72f
                 val priorW = existing.bounds.width
@@ -345,6 +431,13 @@ class SharedMotionTracker(
                 val smoothVx = existing.velocityX * (1f - velAlpha) + dx * velAlpha
                 val smoothVy = existing.velocityY * (1f - velAlpha) + dy * velAlpha
 
+                val dtSec = (rawDtMs / 1000f).coerceAtLeast(0.001f)
+                val instVxPerSec = (dx / dtSec).coerceIn(-2.4f, 2.4f)
+                val instVyPerSec = (dy / dtSec).coerceIn(-2.0f, 2.0f)
+                val smoothVxPerSec = existing.velocityPerSecX * (1f - velAlpha) + instVxPerSec * velAlpha
+                val smoothVyPerSec = existing.velocityPerSecY * (1f - velAlpha) + instVyPerSec * velAlpha
+                val anchorPrev = existing.interpolateBoundsAt(nowElapsedMs)
+
                 updatedTracks.add(
                     SharedTrackedRegion(
                         trackId = existing.trackId,
@@ -352,31 +445,30 @@ class SharedMotionTracker(
                         velocityX = smoothVx.coerceIn(-0.28f, 0.28f),
                         velocityY = smoothVy.coerceIn(-0.24f, 0.24f),
                         framesMissed = 0,
-                        lastSeenElapsedMs = nowElapsedMs
+                        lastSeenElapsedMs = nowElapsedMs,
+                        prevBounds = anchorPrev,
+                        lastUpdateElapsedMs = nowElapsedMs,
+                        interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 42f),
+                        velocityPerSecX = smoothVxPerSec.coerceIn(-2.4f, 2.4f),
+                        velocityPerSecY = smoothVyPerSec.coerceIn(-2.0f, 2.0f)
                     )
                 )
             } else {
                 val elapsedSinceSeen = (nowElapsedMs - existing.lastSeenElapsedMs).coerceAtLeast(0L)
                 val withinBudget = elapsedSinceSeen < activeGraceMs && existing.framesMissed < effectiveFrameBudget
                 if (withinBudget) {
-                    val momentumDecay = if (activeGraceMs >= 1000L) {
-                        when {
-                            existing.framesMissed <= 4 -> 0.95f
-                            existing.framesMissed <= 12 -> 0.90f
-                            existing.framesMissed <= 24 -> 0.84f
-                            else -> 0.74f
-                        }
-                    } else {
-                        when {
-                            existing.framesMissed <= 1 -> 0.86f
-                            existing.framesMissed <= 3 -> 0.76f
-                            else -> 0.64f
-                        }
-                    }
-                    val dampedVx = existing.velocityX * momentumDecay
-                    val dampedVy = existing.velocityY * momentumDecay
-                    val rawCenterX = existing.bounds.centerX + dampedVx
-                    val rawCenterY = existing.bounds.centerY + dampedVy
+                    val rawMissDtMs = (nowElapsedMs - existing.lastUpdateElapsedMs).coerceIn(1L, 250L)
+                    // True time-constant exponential damping across 30/60/240 FPS so 1800ms hold coasts smoothly without overshooting
+                    val tauMs = if (activeGraceMs >= 1000L) 320.0 else 160.0
+                    val timeDecay = kotlin.math.exp(-rawMissDtMs / tauMs).toFloat().coerceIn(0.32f, 0.992f)
+                    val dampedVxPerSec = existing.velocityPerSecX * timeDecay
+                    val dampedVyPerSec = existing.velocityPerSecY * timeDecay
+                    val dampedVx = (dampedVxPerSec * (16.67f / 1000f)).coerceIn(-0.28f, 0.28f)
+                    val dampedVy = (dampedVyPerSec * (16.67f / 1000f)).coerceIn(-0.24f, 0.24f)
+                    val stepVx = dampedVxPerSec * (rawMissDtMs / 1000f)
+                    val stepVy = dampedVyPerSec * (rawMissDtMs / 1000f)
+                    val rawCenterX = existing.bounds.centerX + stepVx
+                    val rawCenterY = existing.bounds.centerY + stepVy
                     val exitingFrameEdge = existing.framesMissed >= 5 && elapsedSinceSeen >= 250L && (
                         ((rawCenterX < 0.015f || existing.bounds.left <= 0.015f) && dampedVx < -0.003f) ||
                             ((rawCenterX > 0.985f || existing.bounds.right >= 0.985f) && dampedVx > 0.003f) ||
@@ -391,8 +483,8 @@ class SharedMotionTracker(
                         }
                         val w = existing.bounds.width
                         val h = existing.bounds.height
-                        val heldLeft = (existing.bounds.left + dampedVx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
-                        val heldTop = (existing.bounds.top + dampedVy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                        val heldLeft = (existing.bounds.left + stepVx).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                        val heldTop = (existing.bounds.top + stepVy).coerceIn(0f, (1f - h).coerceAtLeast(0f))
                         val coasted = if (w > 0.02f && h > 0.02f) {
                             NormRect(
                                 left = heldLeft,
@@ -408,7 +500,12 @@ class SharedMotionTracker(
                                 bounds = coasted,
                                 velocityX = dampedVx,
                                 velocityY = dampedVy,
-                                framesMissed = existing.framesMissed + 1
+                                framesMissed = existing.framesMissed + 1,
+                                prevBounds = existing.bounds,
+                                lastUpdateElapsedMs = nowElapsedMs,
+                                interpolationDurationMs = rawMissDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 42f),
+                                velocityPerSecX = dampedVxPerSec,
+                                velocityPerSecY = dampedVyPerSec
                             )
                         )
                     }
@@ -424,7 +521,10 @@ class SharedMotionTracker(
                     velocityX = 0f,
                     velocityY = 0f,
                     framesMissed = 0,
-                    lastSeenElapsedMs = nowElapsedMs
+                    lastSeenElapsedMs = nowElapsedMs,
+                    prevBounds = newRect,
+                    lastUpdateElapsedMs = nowElapsedMs,
+                    interpolationDurationMs = TARGET_INTERP_WINDOW_MS
                 )
             )
         }
@@ -479,9 +579,14 @@ class SharedMotionTracker(
     }
 
     companion object {
+        const val TARGET_FPS = 240
+        const val TARGET_FRAME_INTERVAL_MS = 4L
+        const val TARGET_SUBFRAME_STEP_MS = 1000f / TARGET_FPS
+        const val TARGET_FRAME_INTERVAL_NANOS = 1_000_000_000L / TARGET_FPS
+        const val TARGET_INTERP_WINDOW_MS = 18.0f
         const val KALMAN_EMA_ALPHA = 0.35f
         const val TARGET_HOLD_TIMEOUT_MS = 1800L
-        const val TARGET_FRAME_INTERVAL_MS = 16L
+        const val TARGET_MAX_HOLD_MISSED_FRAMES = 480
     }
 }
 

@@ -88,6 +88,9 @@ import kotlin.math.sin
 class ScreenShieldService : Service() {
 
     companion object {
+        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
+        const val TARGET_FRAME_INTERVAL_MS = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+
         const val ACTION_START = "com.example.service.ACTION_START_SHIELD"
         const val ACTION_STOP = "com.example.service.ACTION_STOP_SHIELD"
         const val ACTION_TOGGLE_PAUSE = "com.example.service.ACTION_TOGGLE_PAUSE"
@@ -136,26 +139,26 @@ class ScreenShieldService : Service() {
     private lateinit var detector: PersonDetectorEngine
 
     private var motionTracker = PersonMotionTracker(
-        maxMissedFrames = 18,
-        holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+        maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+        holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
         strictExpirationTtlMs = null
     )
     private var haloTracker = HaloMotionTracker(
-        maxBlindFollowMs = maxOf(600L, currentSettings.effectiveStaleBoxTtlMs)
+        maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 28.0f)
 
     private fun reconfigureTrackersForSettings(s: AppSettings) {
-        val absenceFrames = maxOf(s.effectiveAbsenceConfirmFrames, 18)
+        val absenceFrames = maxOf(s.effectiveAbsenceConfirmFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES)
         motionTracker = PersonMotionTracker(
             maxMissedFrames = absenceFrames,
-            holdGracePeriodMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
             strictExpirationTtlMs = null
         )
         haloTracker = HaloMotionTracker(
-            maxBlindFollowMs = maxOf(600L, s.effectiveStaleBoxTtlMs)
+            maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, s.effectiveStaleBoxTtlMs)
         )
     }
 
@@ -521,7 +524,7 @@ class ScreenShieldService : Service() {
                     }
                     val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                     val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
-                    val uiWatchdogTtlMs = if (activeSettings.immediateClearOnAbsence) 280L else 360L
+                    val uiWatchdogTtlMs = if (activeSettings.immediateClearOnAbsence) 320L else 1950L
 
                     val currentActiveTracks = motionTracker.currentTracks()
                     val hasMovingTrack = currentActiveTracks.any {
@@ -560,7 +563,7 @@ class ScreenShieldService : Service() {
                             hasActiveDetections = false
                             activeNormalizedRegions = emptyList()
                             mainHandler.post { overlayView?.clearOverlay() }
-                            delay(8L)
+                            delay(TARGET_FRAME_INTERVAL_MS)
                             continue
                         }
                         val heldNorm = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
@@ -591,7 +594,8 @@ class ScreenShieldService : Service() {
                                 style = activeSettings.blurStyle,
                                 intensity = staticEffectiveIntensity,
                                 grayscale = activeSettings.grayscaleBlur,
-                                referenceGaussianStyle = true
+                                referenceGaussianStyle = true,
+                                target = activeSettings.blurTarget
                             )
                         } else {
                             null
@@ -632,7 +636,7 @@ class ScreenShieldService : Service() {
                             detectedRegions = heldNorm.size,
                             lastScanMs = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
                         )
-                        delay(if (activeSettings.immediateClearOnAbsence) 10L else 14L)
+                        delay(TARGET_FRAME_INTERVAL_MS)
                         continue
                     }
 
@@ -767,9 +771,10 @@ class ScreenShieldService : Service() {
                         antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) {
                             280L
                         } else {
-                            PersonMotionTracker.ANTI_FLICKER_GRACE_MS
+                            PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
                         },
-                        occlusionGraceMs = PersonMotionTracker.OCCLUSION_PERSISTENCE_GRACE_MS
+                        occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                        maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                     )
 
                     val tracked = persistence.tracks
@@ -797,10 +802,10 @@ class ScreenShieldService : Service() {
                     }
 
                     val activeWatchdogMs = when {
-                        persistence.heldByOcclusion -> 620L
-                        persistence.heldByAntiFlicker -> 380L
+                        persistence.heldByOcclusion -> 1950L
+                        persistence.heldByAntiFlicker -> 1850L
                         activeSettings.immediateClearOnAbsence -> 280L
-                        else -> 340L
+                        else -> 480L
                     }
 
                     val shouldRenderBlurLayer = predictedNorm.isNotEmpty()
@@ -835,7 +840,8 @@ class ScreenShieldService : Service() {
                             style = activeSettings.blurStyle,
                             intensity = effectiveShieldIntensity,
                             grayscale = activeSettings.grayscaleBlur,
-                            referenceGaussianStyle = true
+                            referenceGaussianStyle = true,
+                            target = activeSettings.blurTarget
                         )
                     } else {
                         null
@@ -883,11 +889,11 @@ class ScreenShieldService : Service() {
                     )
 
                     val targetPeriodMs = when (activeSettings.powerProfile) {
-                        PowerProfile.HIGH_PRECISION -> 16L
-                        PowerProfile.BALANCED -> 24L
-                        PowerProfile.BATTERY_SAVER -> 36L
+                        PowerProfile.HIGH_PRECISION -> TARGET_FRAME_INTERVAL_MS
+                        PowerProfile.BALANCED -> 12L
+                        PowerProfile.BATTERY_SAVER -> 20L
                     }
-                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(2L, 16L)
+                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(TARGET_FRAME_INTERVAL_MS, 16L)
                     delay(remainingDelay)
                 }
             } finally {
@@ -1111,6 +1117,32 @@ object ShieldOverlayRenderer {
             Color.TRANSPARENT
         )
         val cornerStops = FloatArray(5)
+        val eyeHorizStops = FloatArray(12)
+        val eyeHorizColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(16, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(196, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(196, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(16, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val eyeVertColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(62, 255, 255, 255),
+            Color.argb(182, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(182, 255, 255, 255),
+            Color.argb(62, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val eyeVertStops = floatArrayOf(0f, 0.08f, 0.16f, 0.27f, 0.73f, 0.84f, 0.92f, 1f)
     }
 
     private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f)
@@ -1180,17 +1212,105 @@ object ShieldOverlayRenderer {
         val safeHh = (rect.height() * 0.485f).coerceAtLeast(2f)
         val effectiveAngle = if (isHorizontalBand) angleDeg else 0f
 
+        if (isHorizontalBand) {
+            val outerHw = safeHw
+            val bandCr = (min(outerHw, safeHh) * 0.65f).coerceAtLeast(2f)
+            val rad = Math.toRadians(effectiveAngle.toDouble())
+            val cosA = abs(cos(rad)).toFloat()
+            val sinA = abs(sin(rad)).toFloat()
+            val rotHalfW = outerHw * cosA + safeHh * sinA + 1f
+            val rotHalfH = outerHw * sinA + safeHh * cosA + 1f
+            val maxW = if (viewW > 0f) viewW else cx + rotHalfW
+            val maxH = if (viewH > 0f) viewH else cy + rotHalfH
+
+            val layerRect = s.layerRect
+            layerRect.set(
+                (cx - rotHalfW).coerceAtLeast(0f),
+                (cy - rotHalfH).coerceAtLeast(0f),
+                (cx + rotHalfW).coerceAtMost(maxW),
+                (cy + rotHalfH).coerceAtMost(maxH)
+            )
+            if (layerRect.width() <= 1f || layerRect.height() <= 1f) return
+
+            val roundRectPath = s.roundRectPath
+            roundRectPath.reset()
+            s.roundRect.set(-outerHw, -safeHh, outerHw, safeHh)
+            roundRectPath.addRoundRect(s.roundRect, bandCr, bandCr, Path.Direction.CW)
+            if (effectiveAngle != 0f || cx != 0f || cy != 0f) {
+                gradMatrix.reset()
+                if (effectiveAngle != 0f) gradMatrix.postRotate(effectiveAngle)
+                gradMatrix.postTranslate(cx, cy)
+                roundRectPath.transform(gradMatrix)
+            }
+
+            // Feather the outer 36% of each side as a smooth horizontal smudge tail while keeping eyes opaque
+            val r = 0.66f
+            val solidFrac = 0.54f
+            val wingSpan = 1f - r
+            val hStops = s.eyeHorizStops
+            hStops[0] = 0f
+            hStops[1] = 0.5f - 0.5f * (r + wingSpan * 0.82f)
+            hStops[2] = 0.5f - 0.5f * (r + wingSpan * 0.55f)
+            hStops[3] = 0.5f - 0.5f * (r + wingSpan * 0.26f)
+            hStops[4] = 0.5f - 0.5f * r
+            hStops[5] = 0.5f - 0.5f * solidFrac
+            hStops[6] = 1f - hStops[5]
+            hStops[7] = 1f - hStops[4]
+            hStops[8] = 1f - hStops[3]
+            hStops[9] = 1f - hStops[2]
+            hStops[10] = 1f - hStops[1]
+            hStops[11] = 1f
+
+            val saveCount = canvas.saveLayer(layerRect, null)
+            try {
+                canvas.save()
+                canvas.clipPath(roundRectPath)
+                if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
+                    srcRect.set(
+                        ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
+                        ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
+                        ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
+                        ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
+                    )
+                    canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
+                } else {
+                    fallbackPaint.color = Color.argb(
+                        centerAlpha.coerceIn(0, 255),
+                        Color.red(baseColor),
+                        Color.green(baseColor),
+                        Color.blue(baseColor)
+                    )
+                    canvas.drawRect(layerRect, fallbackPaint)
+                }
+
+                canvas.save()
+                canvas.translate(cx, cy)
+                if (effectiveAngle != 0f) {
+                    canvas.rotate(effectiveAngle)
+                }
+                maskDstInPaint.shader = LinearGradient(
+                    -outerHw, 0f, outerHw, 0f,
+                    s.eyeHorizColors, hStops, Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(-outerHw - 1f, -safeHh - 1f, outerHw + 1f, safeHh + 1f, maskDstInPaint)
+
+                maskDstInPaint.shader = LinearGradient(
+                    0f, -safeHh, 0f, safeHh,
+                    s.eyeVertColors, s.eyeVertStops, Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(-outerHw - 1f, -safeHh - 1f, outerHw + 1f, safeHh + 1f, maskDstInPaint)
+                canvas.restore()
+                canvas.restore()
+                maskDstInPaint.shader = null
+            } finally {
+                canvas.restoreToCount(saveCount)
+            }
+            return
+        }
+
         val minor = min(safeHw, safeHh)
-        val cr = if (isHorizontalBand) {
-            (minor * 0.34f).coerceAtLeast(2f)
-        } else {
-            (minor * 0.44f).coerceAtLeast(2f)
-        }
-        val feather = if (isHorizontalBand) {
-            (minor * 0.22f).coerceAtMost(cr * 0.85f).coerceAtLeast(1f)
-        } else {
-            (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
-        }
+        val cr = (minor * 0.44f).coerceAtLeast(2f)
+        val feather = (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
         val innerW = (safeHw - cr).coerceAtLeast(0f)
         val innerH = (safeHh - cr).coerceAtLeast(0f)
 
@@ -1515,6 +1635,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private val renderScratch = ShieldOverlayRenderer.OverlayRenderScratch()
 
     private var lastConfirmedUiMs: Long = 0L
+    private var lastStepUptimeMs: Long = 0L
     private var activeWatchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS
 
     private val animTick = Runnable { stepLerpAndInvalidate() }
@@ -1577,7 +1698,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         val countChanged = activeRectCount != newCount
         activeRectCount = newCount
-        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 650L)
+        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 2100L)
         targetAngles = anglesDeg
         if (!keepExistingContours) {
             targetNormalizedContours = normalizedContours
@@ -1590,6 +1711,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         if (activeRectCount == 0) {
             lastConfirmedUiMs = 0L
+            lastStepUptimeMs = 0L
             targetNormalizedContours = emptyList()
             removeCallbacks(animTick)
             removeCallbacks(staleWatchdogRunnable)
@@ -1601,6 +1723,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
 
         lastConfirmedUiMs = SystemClock.uptimeMillis()
+        lastStepUptimeMs = lastConfirmedUiMs
         removeCallbacks(staleWatchdogRunnable)
         postDelayed(staleWatchdogRunnable, OVERLAY_WATCHDOG_CHECK_MS)
 
@@ -1614,12 +1737,13 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         invalidate()
         removeCallbacks(animTick)
-        postOnAnimation(animTick)
+        postDelayed(animTick, ScreenShieldService.TARGET_FRAME_INTERVAL_MS)
     }
 
     fun clearOverlay() {
         activeRectCount = 0
         lastConfirmedUiMs = 0L
+        lastStepUptimeMs = 0L
         targetNormalizedContours = emptyList()
         val old = styledBitmap
         styledBitmap = null
@@ -1645,19 +1769,28 @@ private class ShieldOverlayView(context: Context) : View(context) {
         val keepAnimating = stepLerpTowardTargets(now)
         invalidate()
         if (keepAnimating) {
-            postOnAnimation(animTick)
+            postDelayed(animTick, ScreenShieldService.TARGET_FRAME_INTERVAL_MS)
         }
     }
 
     private fun stepLerpTowardTargets(nowUptimeMs: Long): Boolean {
         var anySignificantDelta = false
         val sinceConfirmMs = (nowUptimeMs - lastConfirmedUiMs).coerceAtLeast(0L)
-        val extrapScale = if (sinceConfirmMs <= 42L) {
-            (sinceConfirmMs.toFloat() / 32f).coerceIn(0f, 1f) * 0.45f
+        val dtMs = if (lastStepUptimeMs > 0L) {
+            (nowUptimeMs - lastStepUptimeMs).coerceIn(1L, 32L)
         } else {
-            0.45f
+            ScreenShieldService.TARGET_FRAME_INTERVAL_MS
         }
-        val canExtrapolateMore = sinceConfirmMs <= 36L
+        lastStepUptimeMs = nowUptimeMs
+
+        val extrapScale = if (sinceConfirmMs <= 120L) {
+            (sinceConfirmMs.toFloat() / 24f).coerceIn(0f, 1.35f) * 0.55f
+        } else {
+            0.55f
+        }
+        val canExtrapolateMore = sinceConfirmMs <= 110L
+        // Frame-rate independent exponential smoothing tuned for 240 FPS sub-frame cadence
+        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.24f, 0.96f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]
@@ -1675,14 +1808,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 max(abs(dstL - cur.left), abs(dstR - cur.right)),
                 max(abs(dstT - cur.top), abs(dstB - cur.bottom))
             )
-            if (delta > 0.002f || (canExtrapolateMore && (abs(vx) > 0.005f || abs(vy) > 0.005f))) {
+            if (delta > 0.0012f || (canExtrapolateMore && (abs(vx) > 0.003f || abs(vy) > 0.003f))) {
                 anySignificantDelta = true
             }
-            val factor = when {
-                delta >= 0.05f -> 1.0f
-                delta >= 0.015f -> 0.88f
-                else -> 0.74f
-            }
+            val factor = if (delta >= 0.06f) 1.0f else subAlpha
             cur.set(
                 cur.left + (dstL - cur.left) * factor,
                 cur.top + (dstT - cur.top) * factor,

@@ -849,7 +849,7 @@ class PersonTrackingAndBlurTest {
     fun mlKitAccelerationStoreInitializationCreatesMissingFileWithoutOverwritingExistingData() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val accelDir = java.io.File(context.filesDir, "com.google.mlkit.acceleration")
-        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2.")
+        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2")
         accelDir.deleteRecursively()
         assertFalse(analyticsFile.exists())
 
@@ -2716,7 +2716,7 @@ class PersonTrackingAndBlurTest {
 
         assertTrue(accelDir.exists())
         assertTrue(accelDir.isDirectory)
-        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2.")
+        val analyticsFile = java.io.File(accelDir, "com.google.perception.acceleration_analytics_storage_v2")
         assertTrue(analyticsFile.exists())
         assertTrue(analyticsFile.isFile)
     }
@@ -3874,8 +3874,107 @@ class PersonTrackingAndBlurTest {
         // Also check dual ML Kit directories (filesDir and noBackupFilesDir)
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(context)
-        val accelNoBackup = java.io.File(context.noBackupFilesDir, "com.google.mlkit.acceleration/com.google.perception.acceleration_analytics_storage_v2.")
+        val accelNoBackup = java.io.File(context.noBackupFilesDir, "com.google.mlkit.acceleration/com.google.perception.acceleration_analytics_storage_v2")
         assertTrue(accelNoBackup.exists() && accelNoBackup.isFile)
     }
-}
 
+    @Test
+    fun subFrame240FpsInterpolation_smoothlyBridgesBetweenScansAndHolds1800ms() {
+        assertTrue("TARGET_FPS must exceed 200 FPS", PersonMotionTracker.TARGET_FPS > 200)
+        assertEquals(240, PersonMotionTracker.TARGET_FPS)
+        assertTrue(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS <= 4L)
+        assertTrue(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS >= 1800L)
+        assertTrue(PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS >= 1800L)
+        assertEquals(PersonMotionTracker.TARGET_FPS, com.example.service.ScreenShieldService.TARGET_FPS)
+
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+
+        // Feed scans every 20ms (50 Hz detector rate) moving rightward smoothly
+        for (i in 0..4) {
+            val left = 0.15f + i * 0.04f
+            tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(RectF(left, 0.30f, left + 0.18f, 0.55f)),
+                nowElapsedMs = 1000L + i * 20L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+        }
+        val anchorMs = 1080L
+        // Sample 240Hz sub-frame positions (4ms intervals) between anchorMs and anchorMs+16ms
+        val subCenters = (0..4).map { step ->
+            val t = anchorMs + step * PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+            tracker.interpolateAt(nowElapsedMs = t, leadScale = 0.72f, padRatio = 0.14f).first().centerX()
+        }
+        for (idx in 1 until subCenters.size) {
+            assertTrue(
+                "240Hz sub-frame center at step $idx (${subCenters[idx]}) should advance smoothly past ${subCenters[idx - 1]}",
+                subCenters[idx] > subCenters[idx - 1]
+            )
+        }
+        val delta = tracker.subframeDeltaSince(anchorElapsedMs = anchorMs, nowElapsedMs = anchorMs + 16L)
+        assertTrue("Expected positive rightward subframe delta, got ${delta.first}", delta.first > 0.004f)
+    }
+
+    @Test
+    fun eyeBarHorizontalFeatherWings_taperSmoothlyPastTemplesWithCalmNeutralTone() {
+        val w = 260
+        val h = 200
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        canvas.drawColor(Color.rgb(224, 184, 158))
+        val eyePaint = Paint().apply { color = Color.rgb(25, 25, 25) }
+        canvas.drawCircle(108f, 84f, 6f, eyePaint)
+        canvas.drawCircle(152f, 84f, 6f, eyePaint)
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 88,
+            bounds = RectF(80f, 40f, 180f, 160f),
+            leftEyeCenter = PointF(108f, 84f),
+            rightEyeCenter = PointF(152f, 84f),
+            eyeHeight = 10f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f
+        )!!
+
+        val centerAlpha = Color.alpha(overlay.getPixel(130, 84))
+        val templeAlpha = Color.alpha(overlay.getPixel(182, 84))
+        val wingMidAlpha = Color.alpha(overlay.getPixel(196, 84))
+        val wingTipAlpha = Color.alpha(overlay.getPixel(212, 84))
+        val farAlpha = Color.alpha(overlay.getPixel(250, 84))
+
+        assertTrue("Center eye bridge must be opaque (alpha=$centerAlpha)", centerAlpha >= 235)
+        assertTrue("Temple shoulder must be covered (alpha=$templeAlpha)", templeAlpha >= 140)
+        assertTrue("Outer wing must taper smoothly beyond temple ($templeAlpha -> $wingMidAlpha -> $wingTipAlpha)",
+            wingMidAlpha in 20 until templeAlpha && wingTipAlpha < wingMidAlpha)
+        assertEquals(0, farAlpha)
+        // Chin stays completely untouched
+        assertEquals(0, Color.alpha(overlay.getPixel(130, 145)))
+
+        // Center bar pixel should be harmonized toward a calm neutral gray (low chroma spread)
+        val centerPixel = overlay.getPixel(130, 84)
+        val maxCh = maxOf(Color.red(centerPixel), Color.green(centerPixel), Color.blue(centerPixel))
+        val minCh = minOf(Color.red(centerPixel), Color.green(centerPixel), Color.blue(centerPixel))
+        assertTrue("Expected calm neutral misty-gray tone (chroma spread=${maxCh - minCh})", (maxCh - minCh) <= 32)
+    }
+}

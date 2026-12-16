@@ -73,6 +73,44 @@ class PersonMotionTracker(
         sharedTracker.currentTracks().map { it.toAndroid() }
 
     /**
+     * Sub-frame >200 FPS interpolation query returning smoothly interpolated/extrapolated
+     * target bounds at [nowElapsedMs] without stalling between ML detector scans.
+     */
+    fun interpolateAt(
+        nowElapsedMs: Long = safeElapsedRealtime(),
+        leadScale: Float = 0.76f,
+        padRatio: Float = 0.14f
+    ): List<RectF> =
+        sharedTracker.interpolateTracksAt(nowElapsedMs)
+            .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio).toRectF() }
+
+    /**
+     * Computes average sub-frame normalized translation offset between [anchorElapsedMs]
+     * (when the last blur bitmap was generated) and [nowElapsedMs] at >200 FPS cadence.
+     */
+    fun subframeDeltaSince(
+        anchorElapsedMs: Long,
+        nowElapsedMs: Long = safeElapsedRealtime()
+    ): Pair<Float, Float> {
+        val raw = sharedTracker.currentTracks()
+        if (raw.isEmpty() || anchorElapsedMs <= 0L) return 0f to 0f
+        var sumDx = 0f
+        var sumDy = 0f
+        var count = 0
+        for (t in raw) {
+            val elapsedSinceSeen = (nowElapsedMs - t.lastSeenElapsedMs).coerceAtLeast(0L)
+            if (elapsedSinceSeen > VIDEO_OCCLUSION_GRACE_MS) continue
+            val atAnchor = t.interpolateBoundsAt(anchorElapsedMs)
+            val atNow = t.interpolateBoundsAt(nowElapsedMs)
+            sumDx += (atNow.centerX - atAnchor.centerX)
+            sumDy += (atNow.centerY - atAnchor.centerY)
+            count++
+        }
+        if (count == 0) return 0f to 0f
+        return (sumDx / count).coerceIn(-0.22f, 0.22f) to (sumDy / count).coerceIn(-0.18f, 0.18f)
+    }
+
+    /**
      * Immediately removes any held/missed track that overlaps a face explicitly rejected
      * by gender filtering so an opposite-gender person never inherits stale Hold blur.
      */
@@ -155,6 +193,14 @@ class PersonMotionTracker(
     )
 
     companion object {
+        /**
+         * معدل تحديث حلقة التتبع والاستيفاء الزمني فوق 200 إطار/ثانية (قابل للتعديل بوضوح):
+         * - [TARGET_FPS] = 240: تحديث التتبع والاستيفاء بمعدل 240 إطاراً في الثانية (~4.17ms).
+         */
+        const val TARGET_FPS = SharedMotionTracker.TARGET_FPS
+        const val TARGET_FRAME_INTERVAL_MS = SharedMotionTracker.TARGET_FRAME_INTERVAL_MS
+        const val TARGET_FRAME_INTERVAL_NANOS = SharedMotionTracker.TARGET_FRAME_INTERVAL_NANOS
+
         const val DEFAULT_SAFETY_PADDING_RATIO = 0.15f
         const val MIN_ANTI_FLICKER_HOLD_MS = 200L
         const val ANTI_FLICKER_GRACE_MS = 320L
@@ -163,21 +209,21 @@ class PersonMotionTracker(
         const val KALMAN_EMA_ALPHA = SharedMotionTracker.KALMAN_EMA_ALPHA
 
         /**
-         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا المباشرة فوق 1000ms (قابلة للتعديل بوضوح):
-         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1500ms: الحد الأدنى حتى مع تفعيل المسح السريع.
+         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا المباشرة (لا تقل عن 1800ms):
+         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1800ms: الحد الأدنى للاحتفاظ بالهدف حتى مع المسح السريع.
          * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1800ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
          * - [VIDEO_OCCLUSION_GRACE_MS] = 1950ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
-         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 120: سقف الإطارات المفقودة (~2.0 ثانية عند 60 إطاراً/ثانية).
+         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 480: سقف الإطارات المفقودة (~2.0 ثانية عند 240 إطاراً/ثانية).
          */
-        const val VIDEO_MIN_HOLD_GRACE_MS = 1500L
+        const val VIDEO_MIN_HOLD_GRACE_MS = 1800L
         const val VIDEO_ANTI_FLICKER_GRACE_MS = SharedMotionTracker.TARGET_HOLD_TIMEOUT_MS
         const val VIDEO_OCCLUSION_GRACE_MS = 1950L
-        const val VIDEO_MAX_HOLD_MISSED_FRAMES = 120
+        const val VIDEO_MAX_HOLD_MISSED_FRAMES = SharedMotionTracker.TARGET_MAX_HOLD_MISSED_FRAMES
 
         const val DEFAULT_STALE_BOX_TTL_MS = 320L
         const val DEFAULT_ABSENCE_CONFIRM_FRAMES = 3
 
-        private fun safeElapsedRealtime(): Long =
+        fun safeElapsedRealtime(): Long =
             try {
                 SystemClock.elapsedRealtime()
             } catch (_: Throwable) {

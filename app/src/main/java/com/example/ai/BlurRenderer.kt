@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PointF
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
@@ -60,6 +61,15 @@ object BlurRenderer {
         val deepPath = Path()
         val roundRect = RectF()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        }
+        val dstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        val eyeHorizStops = FloatArray(12)
     }
 
     fun computeBlurRadiusPx(intensity: Float): Float {
@@ -782,16 +792,18 @@ object BlurRenderer {
                             cornerRatio = 0.30f
                         )
                     } else if (pixelRect.width() >= pixelRect.height() * 1.15f) {
-                        drawFeatheredRoundedRect(
+                        val coreHw = (pixelRect.width() * 0.52f).coerceAtLeast(16f)
+                        val outerHw = max(coreHw * 1.44f, coreHw + 14f)
+                        val bandHh = (pixelRect.height() * 0.48f).coerceAtLeast(8f)
+                        drawHorizontalFeatheredEyeBarMask(
                             canvas = maskCanvas,
                             cx = pixelRect.centerX(),
                             cy = pixelRect.centerY(),
-                            halfW = (pixelRect.width() * 0.52f).coerceAtLeast(16f),
-                            halfH = (pixelRect.height() * 0.42f).coerceAtLeast(8f),
+                            coreHalfW = coreHw,
+                            outerHalfW = outerHw,
+                            halfH = bandHh,
                             angleDeg = angleDeg,
-                            scratch = scratch,
-                            featherRatio = 0.22f,
-                            cornerRatio = 0.34f
+                            scratch = scratch
                         )
                     } else {
                         drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = angleDeg, scratch = scratch)
@@ -869,8 +881,9 @@ object BlurRenderer {
             val midY = (screenLeft.y + screenRight.y) * 0.5f
             val eyeDist = sqrt(dx * dx + dy * dy)
                 .coerceAtLeast(region.bounds.width() * 0.34f)
-            val halfW = (max(eyeDist * 1.24f, region.bounds.width() * 0.58f) * yawScale).coerceAtLeast(20f)
-            val halfH = max(eyeDist * 0.36f, max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f))
+            val coreHalfW = (max(eyeDist * 1.24f, region.bounds.width() * 0.57f) * yawScale).coerceAtLeast(20f)
+            val outerHalfW = (max(coreHalfW * 1.44f, coreHalfW + eyeDist * 0.44f)).coerceAtLeast(coreHalfW + 14f)
+            val halfH = max(eyeDist * 0.38f, max(region.eyeHeight * 1.62f, region.bounds.height() * 0.16f))
                 .coerceAtLeast(8f)
             val eyeAngleDeg = if (abs(dx) > 4f) {
                 Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -878,34 +891,38 @@ object BlurRenderer {
             } else {
                 region.headEulerAngleZ.coerceIn(-55f, 55f)
             }
+            // Shift subtly toward brow/eyelid along rotated local -Y while covering upper nose bridge
+            val rad = Math.toRadians(eyeAngleDeg.toDouble())
+            val upOffset = halfH * 0.06f
+            val shiftedCx = midX + (kotlin.math.sin(rad) * upOffset).toFloat()
+            val shiftedCy = midY - (kotlin.math.cos(rad) * upOffset).toFloat()
 
-            drawFeatheredRoundedRect(
+            drawHorizontalFeatheredEyeBarMask(
                 canvas = canvas,
-                cx = midX,
-                cy = midY,
-                halfW = halfW,
+                cx = shiftedCx,
+                cy = shiftedCy,
+                coreHalfW = coreHalfW,
+                outerHalfW = outerHalfW,
                 halfH = halfH,
                 angleDeg = eyeAngleDeg,
-                scratch = scratch,
-                featherRatio = 0.22f,
-                cornerRatio = 0.34f
+                scratch = scratch
             )
         } else if (leftEye != null || rightEye != null) {
             val visibleEye = leftEye ?: rightEye!!
-            val halfW = (region.bounds.width() * 0.58f * yawScale).coerceAtLeast(18f)
-            val halfH = max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f).coerceAtLeast(8f)
+            val coreHalfW = (region.bounds.width() * 0.57f * yawScale).coerceAtLeast(18f)
+            val outerHalfW = max(coreHalfW * 1.44f, coreHalfW + 14f)
+            val halfH = max(region.eyeHeight * 1.62f, region.bounds.height() * 0.16f).coerceAtLeast(8f)
             val shift = if (leftEye != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
             val centerX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
-            drawFeatheredRoundedRect(
+            drawHorizontalFeatheredEyeBarMask(
                 canvas = canvas,
                 cx = centerX,
-                cy = visibleEye.y,
-                halfW = halfW,
+                cy = visibleEye.y - halfH * 0.06f,
+                coreHalfW = coreHalfW,
+                outerHalfW = outerHalfW,
                 halfH = halfH,
-                angleDeg = region.headEulerAngleZ,
-                scratch = scratch,
-                featherRatio = 0.22f,
-                cornerRatio = 0.34f
+                angleDeg = region.headEulerAngleZ.coerceIn(-55f, 55f),
+                scratch = scratch
             )
         } else {
             drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ, yawScale, scratch)
@@ -921,20 +938,110 @@ object BlurRenderer {
     ) {
         val w = bounds.width().coerceAtLeast(16f)
         val h = bounds.height().coerceAtLeast(12f)
-        val eyeY = bounds.top + h * 0.39f
-        val halfW = (w * 0.58f * yawScale).coerceAtLeast(16f)
-        val halfH = (h * 0.145f).coerceAtLeast(7f)
-        drawFeatheredRoundedRect(
+        val eyeY = bounds.top + h * 0.38f
+        val coreHalfW = (w * 0.57f * yawScale).coerceAtLeast(16f)
+        val outerHalfW = max(coreHalfW * 1.44f, coreHalfW + 14f)
+        val halfH = (h * 0.16f).coerceAtLeast(7f)
+        drawHorizontalFeatheredEyeBarMask(
             canvas = canvas,
             cx = bounds.centerX(),
             cy = eyeY,
-            halfW = halfW,
+            coreHalfW = coreHalfW,
+            outerHalfW = outerHalfW,
             halfH = halfH,
-            angleDeg = angleDeg,
-            scratch = scratch,
-            featherRatio = 0.22f,
-            cornerRatio = 0.34f
+            angleDeg = angleDeg.coerceIn(-55f, 55f),
+            scratch = scratch
         )
+    }
+
+    /**
+     * Draws an extended horizontal feather/smudge eye-bar mask centered at ([cx], [cy]) rotated by [angleDeg]:
+     * solid across both eyes & inner temples ([coreHalfW]), tapering horizontally along extended
+     * smudge wings out to [outerHalfW] with silky vertical feathering and zero harsh borders.
+     */
+    private fun drawHorizontalFeatheredEyeBarMask(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        coreHalfW: Float,
+        outerHalfW: Float,
+        halfH: Float,
+        angleDeg: Float = 0f,
+        scratch: FeatheredDrawScratch = FeatheredDrawScratch()
+    ) {
+        val safeCoreHw = coreHalfW.coerceAtLeast(8f)
+        val safeOuterHw = outerHalfW.coerceAtLeast(safeCoreHw + 8f)
+        val safeHh = halfH.coerceAtLeast(5f)
+        val r = (safeCoreHw / safeOuterHw).coerceIn(0.45f, 0.85f)
+        val solidFrac = (r * 0.78f).coerceIn(0.28f, r - 0.04f)
+        val wingSpan = (1f - r).coerceAtLeast(0.12f)
+
+        val hStops = scratch.eyeHorizStops
+        hStops[0] = 0f
+        hStops[1] = (0.5f - 0.5f * (r + wingSpan * 0.82f)).coerceIn(0.01f, 0.45f)
+        hStops[2] = (0.5f - 0.5f * (r + wingSpan * 0.55f)).coerceIn(hStops[1] + 0.005f, 0.46f)
+        hStops[3] = (0.5f - 0.5f * (r + wingSpan * 0.26f)).coerceIn(hStops[2] + 0.005f, 0.47f)
+        hStops[4] = (0.5f - 0.5f * r).coerceIn(hStops[3] + 0.005f, 0.48f)
+        hStops[5] = (0.5f - 0.5f * solidFrac).coerceIn(hStops[4] + 0.005f, 0.495f)
+        hStops[6] = 1f - hStops[5]
+        hStops[7] = 1f - hStops[4]
+        hStops[8] = 1f - hStops[3]
+        hStops[9] = 1f - hStops[2]
+        hStops[10] = 1f - hStops[1]
+        hStops[11] = 1f
+
+        val hColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(16, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(196, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(196, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(16, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+
+        val vColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(62, 255, 255, 255),
+            Color.argb(182, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(182, 255, 255, 255),
+            Color.argb(62, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val vStops = floatArrayOf(0f, 0.08f, 0.16f, 0.27f, 0.73f, 0.84f, 0.92f, 1f)
+
+        canvas.save()
+        canvas.translate(cx, cy)
+        if (angleDeg != 0f) {
+            canvas.rotate(angleDeg)
+        }
+        val layerSave = canvas.saveLayer(-safeOuterHw - 1f, -safeHh - 1f, safeOuterHw + 1f, safeHh + 1f, null)
+        try {
+            scratch.srcPaint.shader = LinearGradient(
+                -safeOuterHw, 0f, safeOuterHw, 0f,
+                hColors, hStops, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(-safeOuterHw, -safeHh, safeOuterHw, safeHh, scratch.srcPaint)
+
+            scratch.dstInPaint.shader = LinearGradient(
+                0f, -safeHh, 0f, safeHh,
+                vColors, vStops, Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(-safeOuterHw, -safeHh, safeOuterHw, safeHh, scratch.dstInPaint)
+
+            scratch.srcPaint.shader = null
+            scratch.dstInPaint.shader = null
+        } finally {
+            canvas.restoreToCount(layerSave)
+        }
+        canvas.restore()
     }
 
     private fun drawFaceMaskForShape(
@@ -1495,7 +1602,7 @@ object BlurRenderer {
     ): Bitmap {
         val base = createHeavyGaussianBlur(
             source = source,
-            intensity = intensity.coerceAtLeast(0.76f),
+            intensity = intensity.coerceAtLeast(0.78f),
             grayscale = grayscale,
             referenceGaussianStyle = true
         )
@@ -1506,41 +1613,55 @@ object BlurRenderer {
         val pixels = IntArray(w * h)
         base.getPixels(pixels, 0, w, 0, 0, w, h)
         val smeared = IntArray(w * h)
-        val maxStepPx = (w * (0.016f + norm * 0.022f)).roundToInt().coerceIn(2, 24)
-        val step1 = (maxStepPx * 0.45f).roundToInt().coerceAtLeast(1)
-        val step2 = maxStepPx
+        val maxStepPx = (w * (0.022f + norm * 0.026f)).roundToInt().coerceIn(3, 28)
+        val step1 = (maxStepPx * 0.35f).roundToInt().coerceAtLeast(1)
+        val step2 = (maxStepPx * 0.70f).roundToInt().coerceAtLeast(step1 + 1)
+        val step3 = maxStepPx
 
         for (y in 0 until h) {
             val rowOffset = y * w
+            val rowAbove = ((y - 1).coerceAtLeast(0)) * w
+            val rowBelow = ((y + 1).coerceAtMost(h - 1)) * w
             for (x in 0 until w) {
                 val c0 = pixels[rowOffset + x]
                 val xm1 = pixels[rowOffset + (x - step1).coerceAtLeast(0)]
                 val xp1 = pixels[rowOffset + (x + step1).coerceAtMost(w - 1)]
                 val xm2 = pixels[rowOffset + (x - step2).coerceAtLeast(0)]
                 val xp2 = pixels[rowOffset + (x + step2).coerceAtMost(w - 1)]
+                val xm3 = pixels[rowOffset + (x - step3).coerceAtLeast(0)]
+                val xp3 = pixels[rowOffset + (x + step3).coerceAtMost(w - 1)]
+                val yu = pixels[rowAbove + x]
+                val yd = pixels[rowBelow + x]
 
-                val r = (((c0 ushr 16) and 0xFF) * 30 +
-                    ((xm1 ushr 16) and 0xFF) * 20 + ((xp1 ushr 16) and 0xFF) * 20 +
-                    ((xm2 ushr 16) and 0xFF) * 15 + ((xp2 ushr 16) and 0xFF) * 15) / 100
-                val g = (((c0 ushr 8) and 0xFF) * 30 +
-                    ((xm1 ushr 8) and 0xFF) * 20 + ((xp1 ushr 8) and 0xFF) * 20 +
-                    ((xm2 ushr 8) and 0xFF) * 15 + ((xp2 ushr 8) and 0xFF) * 15) / 100
-                val b = ((c0 and 0xFF) * 30 +
-                    (xm1 and 0xFF) * 20 + (xp1 and 0xFF) * 20 +
-                    (xm2 and 0xFF) * 15 + (xp2 and 0xFF) * 15) / 100
+                val hr = (((c0 ushr 16) and 0xFF) * 20 +
+                    ((xm1 ushr 16) and 0xFF) * 16 + ((xp1 ushr 16) and 0xFF) * 16 +
+                    ((xm2 ushr 16) and 0xFF) * 12 + ((xp2 ushr 16) and 0xFF) * 12 +
+                    ((xm3 ushr 16) and 0xFF) * 7 + ((xp3 ushr 16) and 0xFF) * 7 +
+                    ((yu ushr 16) and 0xFF) * 5 + ((yd ushr 16) and 0xFF) * 5) / 100
+                val hg = (((c0 ushr 8) and 0xFF) * 20 +
+                    ((xm1 ushr 8) and 0xFF) * 16 + ((xp1 ushr 8) and 0xFF) * 16 +
+                    ((xm2 ushr 8) and 0xFF) * 12 + ((xp2 ushr 8) and 0xFF) * 12 +
+                    ((xm3 ushr 8) and 0xFF) * 7 + ((xp3 ushr 8) and 0xFF) * 7 +
+                    ((yu ushr 8) and 0xFF) * 5 + ((yd ushr 8) and 0xFF) * 5) / 100
+                val hb = ((c0 and 0xFF) * 20 +
+                    (xm1 and 0xFF) * 16 + (xp1 and 0xFF) * 16 +
+                    (xm2 and 0xFF) * 12 + (xp2 and 0xFF) * 12 +
+                    (xm3 and 0xFF) * 7 + (xp3 and 0xFF) * 7 +
+                    (yu and 0xFF) * 5 + (yd and 0xFF) * 5) / 100
 
-                // Subtle 38% saturation damping toward cool-gray neutral tones for cohesive blur-bar look
-                val lum = (r * 30 + g * 59 + b * 11) / 100
-                val mr = ((r * 62 + lum * 38) / 100).coerceIn(0, 255)
-                val mg = ((g * 62 + lum * 38) / 100).coerceIn(0, 255)
-                val mb = ((b * 62 + lum * 38) / 100).coerceIn(0, 255)
+                // Harmonize toward calm neutral misty-gray for discreet blur-bar tone with no harsh color seams
+                val lum = (hr * 30 + hg * 59 + hb * 11) / 100
+                val calmGray = (lum * 76 + 88 * 24) / 100
+                val mr = ((hr * 32 + calmGray * 68) / 100).coerceIn(0, 255)
+                val mg = ((hg * 32 + calmGray * 68) / 100).coerceIn(0, 255)
+                val mb = ((hb * 32 + calmGray * 68) / 100).coerceIn(0, 255)
                 smeared[rowOffset + x] = (0xFF shl 24) or (mr shl 16) or (mg shl 8) or mb
             }
         }
         base.setPixels(smeared, 0, w, 0, 0, w, h)
 
-        val veilAlpha = (48f + norm * 32f).roundToInt().coerceIn(48, 80)
-        Canvas(base).drawColor(Color.argb(veilAlpha, 44, 48, 52))
+        val veilAlpha = (46f + norm * 28f).roundToInt().coerceIn(46, 74)
+        Canvas(base).drawColor(Color.argb(veilAlpha, 72, 76, 80))
         return base
     }
 

@@ -875,11 +875,15 @@ class GhaddViewModel(
     private var lastLiveInferMs = 0L
     private var liveConsecutiveSkips = 0
     private var liveConsecutiveEmpty = 0
+    @Volatile
+    private var liveVideoOverlayAnchorMs = 0L
     private var lastLiveCameraNonEmptyMs = 0L
     private var lastLiveCameraDetectorRunMs = 0L
     private var lastLiveCameraInferMs = 0L
     private var liveCameraConsecutiveSkips = 0
     private var liveCameraConsecutiveEmpty = 0
+    @Volatile
+    private var liveCameraOverlayAnchorMs = 0L
     private var lastBrowserNonEmptyMs = 0L
     private var lastBrowserDetectorRunMs = 0L
     private var lastBrowserInferMs = 0L
@@ -930,6 +934,18 @@ class GhaddViewModel(
 
     fun canScanLiveCameraFrame(): Boolean = !isLiveCameraScanning.get()
 
+    fun sampleLiveVideoSubframeDelta(): Pair<Float, Float> {
+        val anchor = liveVideoOverlayAnchorMs
+        if (anchor <= 0L || _liveVideoRegions.value.isEmpty()) return 0f to 0f
+        return liveVideoTracker.subframeDeltaSince(anchor, System.nanoTime() / 1_000_000L)
+    }
+
+    fun sampleLiveCameraSubframeDelta(): Pair<Float, Float> {
+        val anchor = liveCameraOverlayAnchorMs
+        if (anchor <= 0L || _liveCameraRegionsCount.value <= 0) return 0f to 0f
+        return liveCameraTracker.subframeDeltaSince(anchor, System.nanoTime() / 1_000_000L)
+    }
+
     fun resetLiveCameraTracking() {
         liveCameraTracker.reset()
         liveCameraFaceCache.reset()
@@ -937,6 +953,7 @@ class GhaddViewModel(
         liveCameraSceneAnalyzer.reset()
         liveCameraGenderStabilizer.clear()
         detector.resetTrackingState()
+        liveCameraOverlayAnchorMs = 0L
         lastLiveCameraNonEmptyMs = 0L
         lastLiveCameraDetectorRunMs = 0L
         liveCameraConsecutiveSkips = 0
@@ -1012,7 +1029,7 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val hasMissedCameraTrack = currentCameraTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = 16L
+                val maxStaticHoldMs = 12L
                 val isStaticHold = !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1262,6 +1279,7 @@ class GhaddViewModel(
                     }
                 }
                 result.maskBitmap?.recycle()
+                liveCameraOverlayAnchorMs = nowMs
                 _liveCameraRegionsCount.value = predicted.size
                 _liveCameraOverlayBitmap.value = overlay
             } finally {
@@ -1278,6 +1296,7 @@ class GhaddViewModel(
         liveVideoSceneAnalyzer.reset()
         liveVideoGenderStabilizer.clear()
         detector.resetTrackingState()
+        liveVideoOverlayAnchorMs = 0L
         lastLiveNonEmptyMs = 0L
         lastLiveDetectorRunMs = 0L
         liveConsecutiveSkips = 0
@@ -1351,7 +1370,7 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
                 }
                 val hasMissedLiveTrack = currentLiveTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = 16L
+                val maxStaticHoldMs = 12L
                 val isStaticHold = !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1595,6 +1614,7 @@ class GhaddViewModel(
                     }
                 }
                 result.maskBitmap?.recycle()
+                liveVideoOverlayAnchorMs = nowMs
                 _liveVideoRegions.value = predicted
                 _liveVideoOverlayBitmap.value = overlay
             } finally {
@@ -1820,6 +1840,9 @@ class GhaddViewModel(
     }
 
     companion object {
+        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
+        const val TARGET_FRAME_INTERVAL_MS = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+
         fun factory(
             application: Application,
             userId: String = LocalAccountRepository.LOCAL_USER_ID,

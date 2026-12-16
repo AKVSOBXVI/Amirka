@@ -1999,7 +1999,8 @@ class PersonDetectorEngine(
         private const val SPATIAL_SNAPSHOT_TTL_MS = 950L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
-        private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2."
+        private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"
+        private val accelStoreLock = Any()
 
         fun shouldAcceptStreamTarget(
             region: DetectedFaceRegion,
@@ -2081,28 +2082,30 @@ class PersonDetectorEngine(
 
         fun ensureMlKitAccelerationStoreReady(context: Context?) {
             if (context == null) return
-            val rootDirs = listOfNotNull(
-                runCatching { context.filesDir }.getOrNull(),
-                runCatching { context.noBackupFilesDir }.getOrNull()
-            ).distinctBy { it.absolutePath }
-            for (rootDir in rootDirs) {
-                runCatching {
-                    if (!rootDir.exists()) {
-                        rootDir.mkdirs()
-                    }
-                    val accelDir = File(rootDir, ACCEL_DIR_NAME)
-                    if (accelDir.exists() && !accelDir.isDirectory) {
-                        accelDir.delete()
-                    }
-                    if (!accelDir.exists()) {
-                        accelDir.mkdirs()
-                    }
-                    val analyticsFile = File(accelDir, ACCEL_ANALYTICS_FILE_NAME)
-                    if (analyticsFile.exists() && analyticsFile.isDirectory) {
-                        analyticsFile.deleteRecursively()
-                    }
-                    if (!analyticsFile.exists()) {
-                        analyticsFile.createNewFile()
+            synchronized(accelStoreLock) {
+                val rootDirs = listOfNotNull(
+                    runCatching { context.filesDir }.getOrNull(),
+                    runCatching { context.noBackupFilesDir }.getOrNull()
+                ).distinctBy { it.absolutePath }
+                for (rootDir in rootDirs) {
+                    runCatching {
+                        if (!rootDir.exists()) {
+                            rootDir.mkdirs()
+                        }
+                        val accelDir = File(rootDir, ACCEL_DIR_NAME)
+                        if (accelDir.exists() && !accelDir.isDirectory) {
+                            accelDir.delete()
+                        }
+                        if (!accelDir.exists()) {
+                            accelDir.mkdirs()
+                        }
+                        val analyticsFile = File(accelDir, ACCEL_ANALYTICS_FILE_NAME)
+                        if (analyticsFile.exists() && analyticsFile.isDirectory) {
+                            analyticsFile.deleteRecursively()
+                        }
+                        if (!analyticsFile.exists()) {
+                            analyticsFile.createNewFile()
+                        }
                     }
                 }
             }

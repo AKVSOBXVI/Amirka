@@ -92,8 +92,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -106,6 +108,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.R
+import com.example.ai.PersonMotionTracker
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -162,6 +165,8 @@ fun MediaStudioScreen(
     onBlurImageLegsChange: (Boolean) -> Unit = {},
     onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
+    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -377,7 +382,8 @@ fun MediaStudioScreen(
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onBlurImageHandsChange = onBlurImageHandsChange,
                         onBlurImageLegsChange = onBlurImageLegsChange,
-                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -431,7 +437,8 @@ fun MediaStudioScreen(
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
-                        canScanLiveVideoFrame = canScanLiveVideoFrame
+                        canScanLiveVideoFrame = canScanLiveVideoFrame,
+                        onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta
                     )
                 }
             }
@@ -501,7 +508,8 @@ private fun PhotoStudioContent(
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
     onBlurImageHandsChange: (Boolean) -> Unit,
     onBlurImageLegsChange: (Boolean) -> Unit,
-    onAiAutoBlurStrengthChange: (Boolean) -> Unit
+    onAiAutoBlurStrengthChange: (Boolean) -> Unit,
+    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
 ) {
     if (isExpandedScreen) {
         Row(
@@ -531,7 +539,8 @@ private fun PhotoStudioContent(
                         onClearImagePreview = onClearImagePreview,
                         onSaveImage = onSaveImage,
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
-                        onReopenLiveCamera = onReopenLiveCamera
+                        onReopenLiveCamera = onReopenLiveCamera,
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
                     )
                 }
             }
@@ -604,7 +613,8 @@ private fun PhotoStudioContent(
                         onClearImagePreview = onClearImagePreview,
                         onSaveImage = onSaveImage,
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
-                        onReopenLiveCamera = onReopenLiveCamera
+                        onReopenLiveCamera = onReopenLiveCamera,
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
                     )
                 }
             item {
@@ -656,7 +666,8 @@ private fun PhotoPreviewPane(
     onClearImagePreview: () -> Unit,
     onSaveImage: () -> Unit,
     onCaptureCameraPhoto: (Bitmap) -> Unit,
-    onReopenLiveCamera: () -> Unit
+    onReopenLiveCamera: () -> Unit,
+    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -701,7 +712,8 @@ private fun PhotoPreviewPane(
                 onScanFrame = onScanLiveCameraFrame,
                 onResetTracking = onResetLiveCameraTracking,
                 onCapturePhoto = onCaptureCameraPhoto,
-                onClose = onToggleLiveCamera
+                onClose = onToggleLiveCamera,
+                onSampleSubframeDelta = onSampleLiveCameraSubframeDelta
             )
             return@Column
         }
@@ -1050,7 +1062,8 @@ private fun LiveCameraBlurPreviewBox(
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit,
     onCapturePhoto: (Bitmap) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1063,8 +1076,26 @@ private fun LiveCameraBlurPreviewBox(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
+    var camWidthPx by remember { mutableIntStateOf(0) }
+    var camHeightPx by remember { mutableIntStateOf(0) }
+    var camSubframeDxNorm by remember { mutableFloatStateOf(0f) }
+    var camSubframeDyNorm by remember { mutableFloatStateOf(0f) }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    LaunchedEffect(isPaused, overlayBitmap) {
+        if (isPaused || overlayBitmap == null || overlayBitmap.isRecycled) {
+            camSubframeDxNorm = 0f
+            camSubframeDyNorm = 0f
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val (dx, dy) = onSampleSubframeDelta()
+            camSubframeDxNorm = dx
+            camSubframeDyNorm = dy
+            delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1297,6 +1328,10 @@ private fun LiveCameraBlurPreviewBox(
                         .aspectRatio(previewAspectRatio.coerceIn(0.56f, 1.5f))
                         .clip(RoundedCornerShape(18.dp))
                         .background(Color.Black)
+                        .onSizeChanged {
+                            camWidthPx = it.width
+                            camHeightPx = it.height
+                        }
                 ) {
                     AndroidView(
                         factory = { ctx ->
@@ -1317,7 +1352,12 @@ private fun LiveCameraBlurPreviewBox(
                             bitmap = overlayBitmap.asImageBitmap(),
                             contentDescription = "طبقة ضبابية فورية على ملامح الوجه",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    translationX = camSubframeDxNorm * camWidthPx
+                                    translationY = camSubframeDyNorm * camHeightPx
+                                }
                         )
                     }
 
@@ -1451,7 +1491,8 @@ private fun VideoStudioContent(
     onConfidenceThresholdChange: (Float) -> Unit,
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
-    canScanLiveVideoFrame: () -> Boolean = { true }
+    canScanLiveVideoFrame: () -> Boolean = { true },
+    onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1589,7 +1630,7 @@ private fun VideoStudioContent(
                                 uri = Uri.parse(sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
-                                scanIntervalMs = (settings.powerProfile.shieldIntervalMs / 4L).coerceIn(16L, 28L),
+                                scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
                                 maxCaptureSide = when (settings.powerProfile) {
                                     com.example.domain.model.PowerProfile.HIGH_PRECISION -> 840
                                     com.example.domain.model.PowerProfile.BALANCED -> 680
@@ -1597,7 +1638,8 @@ private fun VideoStudioContent(
                                 },
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
-                                onResetTracking = onResetLiveVideoTracking
+                                onResetTracking = onResetLiveVideoTracking,
+                                onSampleSubframeDelta = onSampleLiveVideoSubframeDelta
                             )
 
                             var showSaveVideoConfirmDialog by remember(sourceUriString) { mutableStateOf(false) }
@@ -1840,14 +1882,33 @@ private fun LiveTrackedVideoPreviewBox(
     maxCaptureSide: Int = 680,
     canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
-    onResetTracking: () -> Unit
+    onResetTracking: () -> Unit,
+    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
 ) {
     val context = LocalContext.current
     var isPlaying by remember(uri) { mutableStateOf(true) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
+    var boxWidthPx by remember { mutableIntStateOf(0) }
+    var boxHeightPx by remember { mutableIntStateOf(0) }
+    var subframeDxNorm by remember { mutableFloatStateOf(0f) }
+    var subframeDyNorm by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(uri) {
         onResetTracking()
+    }
+
+    LaunchedEffect(liveTrackingEnabled, isPlaying, overlayBitmap) {
+        if (!liveTrackingEnabled || !isPlaying || overlayBitmap == null || overlayBitmap.isRecycled) {
+            subframeDxNorm = 0f
+            subframeDyNorm = 0f
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            val (dx, dy) = onSampleSubframeDelta()
+            subframeDxNorm = dx
+            subframeDyNorm = dy
+            delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
+        }
     }
 
     val exoPlayer = remember(uri) {
@@ -1892,6 +1953,7 @@ private fun LiveTrackedVideoPreviewBox(
 
     LaunchedEffect(liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide) {
         val tv = textureViewRef ?: return@LaunchedEffect
+        val effectiveScanStepMs = scanIntervalMs.coerceAtLeast(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         while (isActive && liveTrackingEnabled && isPlaying) {
             if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
                 val rawW = tv.width.coerceAtLeast(360)
@@ -1904,7 +1966,7 @@ private fun LiveTrackedVideoPreviewBox(
                     onScanFrame(frame)
                 }
             }
-            delay(scanIntervalMs)
+            delay(effectiveScanStepMs)
         }
     }
 
@@ -1914,6 +1976,10 @@ private fun LiveTrackedVideoPreviewBox(
             .aspectRatio(16f / 10f)
             .clip(RoundedCornerShape(16.dp))
             .background(Color.Black)
+            .onSizeChanged {
+                boxWidthPx = it.width
+                boxHeightPx = it.height
+            }
     ) {
         AndroidView(
             factory = { ctx ->
@@ -1933,7 +1999,12 @@ private fun LiveTrackedVideoPreviewBox(
                 bitmap = overlayBitmap.asImageBitmap(),
                 contentDescription = "تمويه ملامح الأشخاص المتتبعين",
                 contentScale = ContentScale.FillBounds,
-                modifier = Modifier.fillMaxSize()
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        translationX = subframeDxNorm * boxWidthPx
+                        translationY = subframeDyNorm * boxHeightPx
+                    }
             )
         }
 

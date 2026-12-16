@@ -40,6 +40,7 @@ data class VideoProcessResult(
 )
 
 object VideoProcessor {
+    const val TRACKING_TARGET_FPS = PersonMotionTracker.TARGET_FPS
 
     suspend fun extractMetadata(context: Context, uri: Uri): VideoMetadataInfo = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
@@ -261,7 +262,11 @@ object VideoProcessor {
                         } else {
                             motionTracker.pruneExpiredTracks(frameTimeMs)
                         }
-                        predictedRects = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        predictedRects = if (sceneChange == SceneChangeType.STATIC) {
+                            held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        } else {
+                            motionTracker.interpolateAt(frameTimeMs, leadScale = leadScale, padRatio = padRatio)
+                        }
                         predictedAngles = PersonMotionTracker.matchAnglesToPredictedBounds(
                             predictedBounds = predictedRects,
                             detectedBounds = emptyList(),

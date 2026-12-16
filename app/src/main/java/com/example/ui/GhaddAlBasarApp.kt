@@ -545,12 +545,14 @@ fun GhaddAlBasarApp(
                                     onScanLiveCameraFrame = viewModel::scanLiveCameraFrame,
                                     onResetLiveCameraTracking = viewModel::resetLiveCameraTracking,
                                     canScanLiveCameraFrame = viewModel::canScanLiveCameraFrame,
+                                    onSampleLiveCameraSubframeDelta = viewModel::sampleLiveCameraSubframeDelta,
                                     onSaveImage = { viewModel.saveProcessedImage(context as? Activity) },
                                     onCaptureCameraPhoto = viewModel::captureAndBlurCameraPhoto,
                                     onCreateShareImageUri = viewModel::createShareImageUri,
                                     onVideoSelected = viewModel::selectVideo,
                                     onScanLiveVideoFrame = viewModel::scanLiveVideoFrame,
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
+                                    onSampleLiveVideoSubframeDelta = viewModel::sampleLiveVideoSubframeDelta,
                                     onStartVideoBlur = {
                                         if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
                                             viewModel.startVideoBlurring(
