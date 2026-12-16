@@ -194,9 +194,12 @@ class PersonMotionTracker(
 
     companion object {
         /**
-         * معدل تحديث حلقة التتبع والاستيفاء الزمني فوق 200 إطار/ثانية (قابل للتعديل بوضوح):
-         * - [TARGET_FPS] = 240: تحديث التتبع والاستيفاء بمعدل 240 إطاراً في الثانية (~4.17ms).
+         * معدل القراءة والتتبع الفائق على الشاشة (قابل للتعديل بوضوح):
+         * - [SCAN_RATE_HZ] = 1000: تحديث وتتبع الموقع 1000 مرة في الثانية (فاصل 1ms).
          */
+        const val SCAN_RATE_HZ = SharedMotionTracker.SCAN_RATE_HZ
+        const val SCAN_INTERVAL_MS = SharedMotionTracker.SCAN_INTERVAL_MS
+        const val SCAN_INTERVAL_NANOS = SharedMotionTracker.SCAN_INTERVAL_NANOS
         const val TARGET_FPS = SharedMotionTracker.TARGET_FPS
         const val TARGET_FRAME_INTERVAL_MS = SharedMotionTracker.TARGET_FRAME_INTERVAL_MS
         const val TARGET_FRAME_INTERVAL_NANOS = SharedMotionTracker.TARGET_FRAME_INTERVAL_NANOS
@@ -209,11 +212,11 @@ class PersonMotionTracker(
         const val KALMAN_EMA_ALPHA = SharedMotionTracker.KALMAN_EMA_ALPHA
 
         /**
-         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا المباشرة (لا تقل عن 1800ms):
-         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1800ms: الحد الأدنى للاحتفاظ بالهدف حتى مع المسح السريع.
+         * إعدادات مهلة الاحتفاظ بالتتبع في الفيديو والكاميرا والشاشة (لا تقل عن 1800ms):
+         * - [VIDEO_MIN_HOLD_GRACE_MS] = 1800ms: الحد الأدنى للاحتفاظ بالهدف حتى مع الحركة السريعة.
          * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1800ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
          * - [VIDEO_OCCLUSION_GRACE_MS] = 1950ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
-         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 480: سقف الإطارات المفقودة (~2.0 ثانية عند 240 إطاراً/ثانية).
+         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 1800: سقف الخطوات المفقودة حتى عند معدل 1000 Hz.
          */
         const val VIDEO_MIN_HOLD_GRACE_MS = 1800L
         const val VIDEO_ANTI_FLICKER_GRACE_MS = SharedMotionTracker.TARGET_HOLD_TIMEOUT_MS
@@ -348,10 +351,41 @@ class PersonMotionTracker(
                                 detectedAnglesDeg.add(0f)
                                 continue
                             }
+                            val outerR = region.rightEyeOuterCorner
+                            val outerL = region.leftEyeOuterCorner
                             val left = region.leftEyeCenter
                             val right = region.rightEyeCenter
                             val yawScale = 1f + (abs(region.headEulerAngleY) / 90f).coerceIn(0f, 0.28f)
-                            if (left != null && right != null) {
+                            if (outerR != null && outerL != null) {
+                                val screenLeft = if (outerR.x <= outerL.x) outerR else outerL
+                                val screenRight = if (outerR.x <= outerL.x) outerL else outerR
+                                val dx = screenRight.x - screenLeft.x
+                                val dy = screenRight.y - screenLeft.y
+                                val spanDist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                                    .coerceAtLeast(region.bounds.width() * 0.42f)
+                                val midX = (screenLeft.x + screenRight.x) * 0.5f
+                                val midY = (screenLeft.y + screenRight.y) * 0.5f
+                                val halfW = max(spanDist * 0.58f, region.bounds.width() * 0.54f) * yawScale
+                                val halfH = max(
+                                    spanDist * 0.22f,
+                                    max(region.eyeHeight * 1.60f, region.bounds.height() * 0.155f)
+                                )
+                                val angle = if (abs(dx) > 4f) {
+                                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                                        .coerceIn(-55f, 55f)
+                                } else {
+                                    region.headEulerAngleZ.coerceIn(-55f, 55f)
+                                }
+                                normalizedDetections.add(
+                                    RectF(
+                                        ((midX - halfW) / w).coerceIn(0f, 1f),
+                                        ((midY - halfH) / h).coerceIn(0f, 1f),
+                                        ((midX + halfW) / w).coerceIn(0f, 1f),
+                                        ((midY + halfH) / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(angle)
+                            } else if (left != null && right != null) {
                                 val screenLeft = if (left.x <= right.x) left else right
                                 val screenRight = if (left.x <= right.x) right else left
                                 val dx = screenRight.x - screenLeft.x
@@ -363,7 +397,7 @@ class PersonMotionTracker(
                                 val halfW = max(dist * 1.24f, region.bounds.width() * 0.58f) * yawScale
                                 val halfH = max(
                                     dist * 0.36f,
-                                    max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f)
+                                    max(region.eyeHeight * 1.55f, region.bounds.height() * 0.15f)
                                 )
                                 val angle = if (abs(dx) > 4f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -846,6 +880,8 @@ class VideoTrackFaceCache {
             faceContour = region.faceContour.map(::shiftPt),
             leftEyeCenter = region.leftEyeCenter?.let(::shiftPt),
             rightEyeCenter = region.rightEyeCenter?.let(::shiftPt),
+            rightEyeOuterCorner = region.rightEyeOuterCorner?.let(::shiftPt),
+            leftEyeOuterCorner = region.leftEyeOuterCorner?.let(::shiftPt),
             headEulerAngleZ = targetAngle,
             facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
             facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)

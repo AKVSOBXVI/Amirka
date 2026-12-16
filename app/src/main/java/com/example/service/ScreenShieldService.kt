@@ -88,8 +88,10 @@ import kotlin.math.sin
 class ScreenShieldService : Service() {
 
     companion object {
-        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
-        const val TARGET_FRAME_INTERVAL_MS = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+        const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
+        const val SCAN_INTERVAL_MS = PersonMotionTracker.SCAN_INTERVAL_MS
+        const val TARGET_FPS = SCAN_RATE_HZ
+        const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
 
         const val ACTION_START = "com.example.service.ACTION_START_SHIELD"
         const val ACTION_STOP = "com.example.service.ACTION_STOP_SHIELD"
@@ -472,13 +474,13 @@ class ScreenShieldService : Service() {
                         continue
                     }
 
-                    withTimeoutOrNull(12L) {
+                    withTimeoutOrNull(4L) {
                         frameChannel.receive()
                     }
 
                     val frameBitmap = acquireLatestFrameBitmap()
                     if (frameBitmap == null) {
-                        delay(8L)
+                        delay(SCAN_INTERVAL_MS)
                         continue
                     }
 
@@ -889,11 +891,11 @@ class ScreenShieldService : Service() {
                     )
 
                     val targetPeriodMs = when (activeSettings.powerProfile) {
-                        PowerProfile.HIGH_PRECISION -> TARGET_FRAME_INTERVAL_MS
-                        PowerProfile.BALANCED -> 12L
-                        PowerProfile.BATTERY_SAVER -> 20L
+                        PowerProfile.HIGH_PRECISION -> SCAN_INTERVAL_MS
+                        PowerProfile.BALANCED -> 6L
+                        PowerProfile.BATTERY_SAVER -> 12L
                     }
-                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(TARGET_FRAME_INTERVAL_MS, 16L)
+                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(SCAN_INTERVAL_MS, 12L)
                     delay(remainingDelay)
                 }
             } finally {
@@ -1737,7 +1739,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         invalidate()
         removeCallbacks(animTick)
-        postDelayed(animTick, ScreenShieldService.TARGET_FRAME_INTERVAL_MS)
+        postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
     }
 
     fun clearOverlay() {
@@ -1769,7 +1771,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         val keepAnimating = stepLerpTowardTargets(now)
         invalidate()
         if (keepAnimating) {
-            postDelayed(animTick, ScreenShieldService.TARGET_FRAME_INTERVAL_MS)
+            postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
         }
     }
 
@@ -1779,7 +1781,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         val dtMs = if (lastStepUptimeMs > 0L) {
             (nowUptimeMs - lastStepUptimeMs).coerceIn(1L, 32L)
         } else {
-            ScreenShieldService.TARGET_FRAME_INTERVAL_MS
+            ScreenShieldService.SCAN_INTERVAL_MS
         }
         lastStepUptimeMs = nowUptimeMs
 
@@ -1789,8 +1791,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
             0.55f
         }
         val canExtrapolateMore = sinceConfirmMs <= 110L
-        // Frame-rate independent exponential smoothing tuned for 240 FPS sub-frame cadence
-        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.24f, 0.96f)
+        // Frame-rate independent exponential smoothing tuned for 1000 Hz (1ms) sub-millisecond cadence
+        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.095f, 0.96f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]

@@ -32,7 +32,7 @@ enum class BlurStyle(val titleAr: String, val subtitleAr: String) {
 }
 
 enum class BlurTarget(val titleAr: String, val subtitleAr: String) {
-    EYES_ONLY("تمويه الأعين", "شريط ضبابي أفقي متماسك يمتد قليلاً خارج الصدغين لتغطية العينين بسلاسة"),
+    EYES_ONLY("تمويه الأعين", "تمويه ضبابي حقيقي يمتد بنعومة من بداية العين اليمنى إلى نهاية العين اليسرى"),
     FULL_FACE("الوجه بالكامل", "تمويه متدرج يتبع شكل الوجه الطبيعي دون مربعات أو إطارات"),
     PERSONS_AND_FACES("الأشخاص والوجوه", "أعلى تغطية: يجمع بين تحديد الجسم وتمويه الوجوه"),
     FULL_PERSON("الأشخاص بالكامل", "تحديد جسم الشخص كاملاً وعزله عن الخلفية")
@@ -56,6 +56,8 @@ data class DetectedFaceRegion(
     val faceContour: List<PointF> = emptyList(),
     val leftEyeCenter: PointF? = null,
     val rightEyeCenter: PointF? = null,
+    val rightEyeOuterCorner: PointF? = null,
+    val leftEyeOuterCorner: PointF? = null,
     val eyeWidth: Float = 0f,
     val eyeHeight: Float = 0f,
     val headEulerAngleZ: Float = 0f,

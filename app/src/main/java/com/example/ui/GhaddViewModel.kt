@@ -1840,8 +1840,10 @@ class GhaddViewModel(
     }
 
     companion object {
-        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
-        const val TARGET_FRAME_INTERVAL_MS = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+        const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
+        const val SCAN_INTERVAL_MS = PersonMotionTracker.SCAN_INTERVAL_MS
+        const val TARGET_FPS = SCAN_RATE_HZ
+        const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
 
         fun factory(
             application: Application,

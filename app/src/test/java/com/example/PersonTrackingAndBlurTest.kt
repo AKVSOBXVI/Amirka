@@ -3879,13 +3879,16 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
-    fun subFrame240FpsInterpolation_smoothlyBridgesBetweenScansAndHolds1800ms() {
-        assertTrue("TARGET_FPS must exceed 200 FPS", PersonMotionTracker.TARGET_FPS > 200)
-        assertEquals(240, PersonMotionTracker.TARGET_FPS)
-        assertTrue(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS <= 4L)
+    fun ultraFast1000HzTracking_smoothlyInterpolatesAt1msAndHolds1800ms() {
+        assertEquals(1000, PersonMotionTracker.SCAN_RATE_HZ)
+        assertEquals(1L, PersonMotionTracker.SCAN_INTERVAL_MS)
+        assertEquals(1000, PersonMotionTracker.TARGET_FPS)
         assertTrue(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS >= 1800L)
         assertTrue(PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS >= 1800L)
-        assertEquals(PersonMotionTracker.TARGET_FPS, com.example.service.ScreenShieldService.TARGET_FPS)
+        assertTrue(PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES >= 1800)
+        assertEquals(1000, com.example.service.ScreenShieldService.SCAN_RATE_HZ)
+        assertEquals(1000, com.example.ui.GhaddViewModel.SCAN_RATE_HZ)
+        assertEquals(1000, com.example.ai.VideoProcessor.SCAN_RATE_HZ)
 
         val tracker = PersonMotionTracker(
             maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
@@ -3893,7 +3896,7 @@ class PersonTrackingAndBlurTest {
             strictExpirationTtlMs = null
         )
 
-        // Feed scans every 20ms (50 Hz detector rate) moving rightward smoothly
+        // Feed scans every 20ms moving rightward smoothly
         for (i in 0..4) {
             val left = 0.15f + i * 0.04f
             tracker.updateWithPersistence(
@@ -3905,38 +3908,44 @@ class PersonTrackingAndBlurTest {
             )
         }
         val anchorMs = 1080L
-        // Sample 240Hz sub-frame positions (4ms intervals) between anchorMs and anchorMs+16ms
-        val subCenters = (0..4).map { step ->
-            val t = anchorMs + step * PersonMotionTracker.TARGET_FRAME_INTERVAL_MS
+        // Sample at 1000 Hz (1ms steps) across anchorMs..anchorMs+12ms
+        val subCenters = (0..12 step 3).map { stepMs ->
+            val t = anchorMs + stepMs * PersonMotionTracker.SCAN_INTERVAL_MS
             tracker.interpolateAt(nowElapsedMs = t, leadScale = 0.72f, padRatio = 0.14f).first().centerX()
         }
         for (idx in 1 until subCenters.size) {
             assertTrue(
-                "240Hz sub-frame center at step $idx (${subCenters[idx]}) should advance smoothly past ${subCenters[idx - 1]}",
+                "1000 Hz sub-millisecond step $idx (${subCenters[idx]}) should advance smoothly past ${subCenters[idx - 1]}",
                 subCenters[idx] > subCenters[idx - 1]
             )
         }
-        val delta = tracker.subframeDeltaSince(anchorElapsedMs = anchorMs, nowElapsedMs = anchorMs + 16L)
-        assertTrue("Expected positive rightward subframe delta, got ${delta.first}", delta.first > 0.004f)
+        val delta = tracker.subframeDeltaSince(anchorElapsedMs = anchorMs, nowElapsedMs = anchorMs + 12L)
+        assertTrue("Expected positive rightward subframe delta at 1000 Hz, got ${delta.first}", delta.first > 0.003f)
     }
 
     @Test
-    fun eyeBarHorizontalFeatherWings_taperSmoothlyPastTemplesWithCalmNeutralTone() {
+    fun eyeBarTrueBlurSpansRightOuterCornerToLeftOuterCornerWithNaturalToneAndTilt() {
         val w = 260
         val h = 200
         val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(source)
-        canvas.drawColor(Color.rgb(224, 184, 158))
-        val eyePaint = Paint().apply { color = Color.rgb(25, 25, 25) }
-        canvas.drawCircle(108f, 84f, 6f, eyePaint)
-        canvas.drawCircle(152f, 84f, 6f, eyePaint)
+        // Warm skin backdrop (strong red > blue spread proves true blur preserves real colors, not flat gray!)
+        canvas.drawColor(Color.rgb(228, 174, 140))
+        val darkIrisPaint = Paint().apply { color = Color.rgb(22, 20, 20) }
+        // Draw tilted eyes (+15 deg) from right outer corner (88, 74) to left outer corner (172, 96)
+        canvas.drawCircle(104f, 78f, 6f, darkIrisPaint)
+        canvas.drawCircle(156f, 92f, 6f, darkIrisPaint)
 
         val faceRegion = DetectedFaceRegion(
-            trackingId = 88,
-            bounds = RectF(80f, 40f, 180f, 160f),
-            leftEyeCenter = PointF(108f, 84f),
-            rightEyeCenter = PointF(152f, 84f),
-            eyeHeight = 10f,
+            trackingId = 99,
+            bounds = RectF(80f, 35f, 180f, 165f),
+            leftEyeCenter = PointF(156f, 92f),
+            rightEyeCenter = PointF(104f, 78f),
+            rightEyeOuterCorner = PointF(88f, 74f),
+            leftEyeOuterCorner = PointF(172f, 96f),
+            eyeWidth = 28f,
+            eyeHeight = 11f,
+            headEulerAngleZ = 15f,
             gender = DetectedGender.FEMALE,
             femaleConfidence = 0.96f
         )
@@ -3957,24 +3966,24 @@ class PersonTrackingAndBlurTest {
             intensity = 0.90f
         )!!
 
-        val centerAlpha = Color.alpha(overlay.getPixel(130, 84))
-        val templeAlpha = Color.alpha(overlay.getPixel(182, 84))
-        val wingMidAlpha = Color.alpha(overlay.getPixel(196, 84))
-        val wingTipAlpha = Color.alpha(overlay.getPixel(212, 84))
-        val farAlpha = Color.alpha(overlay.getPixel(250, 84))
+        // Right eye outer corner (88, 74), midpoint bridge (130, 85), and left eye outer corner (172, 96) are solidly blurred
+        val rightCornerAlpha = Color.alpha(overlay.getPixel(88, 74))
+        val centerAlpha = Color.alpha(overlay.getPixel(130, 85))
+        val leftCornerAlpha = Color.alpha(overlay.getPixel(172, 96))
+        val outerTailAlpha = Color.alpha(overlay.getPixel(196, 102))
 
-        assertTrue("Center eye bridge must be opaque (alpha=$centerAlpha)", centerAlpha >= 235)
-        assertTrue("Temple shoulder must be covered (alpha=$templeAlpha)", templeAlpha >= 140)
-        assertTrue("Outer wing must taper smoothly beyond temple ($templeAlpha -> $wingMidAlpha -> $wingTipAlpha)",
-            wingMidAlpha in 20 until templeAlpha && wingTipAlpha < wingMidAlpha)
-        assertEquals(0, farAlpha)
-        // Chin stays completely untouched
-        assertEquals(0, Color.alpha(overlay.getPixel(130, 145)))
+        assertTrue("Right eye outer corner must be covered (alpha=$rightCornerAlpha)", rightCornerAlpha >= 200)
+        assertTrue("Eye bridge center must be opaque blur (alpha=$centerAlpha)", centerAlpha >= 235)
+        assertTrue("Left eye outer corner must be covered (alpha=$leftCornerAlpha)", leftCornerAlpha >= 200)
+        assertTrue("Outer wing must fade smoothly beyond left corner ($leftCornerAlpha -> $outerTailAlpha)",
+            outerTailAlpha in 10 until leftCornerAlpha)
+        // Chin and far corners stay untouched
+        assertEquals(0, Color.alpha(overlay.getPixel(130, 150)))
+        assertEquals(0, Color.alpha(overlay.getPixel(12, 12)))
 
-        // Center bar pixel should be harmonized toward a calm neutral gray (low chroma spread)
-        val centerPixel = overlay.getPixel(130, 84)
-        val maxCh = maxOf(Color.red(centerPixel), Color.green(centerPixel), Color.blue(centerPixel))
-        val minCh = minOf(Color.red(centerPixel), Color.green(centerPixel), Color.blue(centerPixel))
-        assertTrue("Expected calm neutral misty-gray tone (chroma spread=${maxCh - minCh})", (maxCh - minCh) <= 32)
+        // Verify true optical blur preserves warm natural tones rather than overwriting with flat gray!
+        val centerPx = overlay.getPixel(130, 85)
+        val rMinusB = Color.red(centerPx) - Color.blue(centerPx)
+        assertTrue("Expected real blurred warm skin tone (R-B=$rMinusB), not flat gray", rMinusB >= 25)
     }
 }

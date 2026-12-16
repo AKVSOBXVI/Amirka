@@ -124,8 +124,8 @@ class SharedMotionTracker(
     fun currentTracks(): List<SharedTrackedRegion> = activeTracks.toList()
 
     /**
-     * Sub-frame >200 FPS temporal interpolation query: evaluates every active track at
-     * [nowElapsedMs] without triggering a full ML scan so blur masks glide at 240 Hz.
+     * Ultra-fast 1000 Hz sub-millisecond temporal interpolation query: evaluates every active
+     * track at [nowElapsedMs] without triggering a full ML scan so blur masks glide at 1000 Hz.
      */
     fun interpolateTracksAt(
         nowElapsedMs: Long = monotonicClockMs()
@@ -579,14 +579,20 @@ class SharedMotionTracker(
     }
 
     companion object {
-        const val TARGET_FPS = 240
-        const val TARGET_FRAME_INTERVAL_MS = 4L
-        const val TARGET_SUBFRAME_STEP_MS = 1000f / TARGET_FPS
-        const val TARGET_FRAME_INTERVAL_NANOS = 1_000_000_000L / TARGET_FPS
+        /**
+         * معدل قراءة وتحديث التتبع على الشاشة: 1000 مرة في الثانية (1000 Hz)
+         */
+        const val SCAN_RATE_HZ = 1000
+        const val SCAN_INTERVAL_MS = 1L
+        const val SCAN_INTERVAL_NANOS = 1_000_000_000L / SCAN_RATE_HZ
+        const val TARGET_FPS = SCAN_RATE_HZ
+        const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
+        const val TARGET_SUBFRAME_STEP_MS = 1000f / SCAN_RATE_HZ
+        const val TARGET_FRAME_INTERVAL_NANOS = SCAN_INTERVAL_NANOS
         const val TARGET_INTERP_WINDOW_MS = 18.0f
         const val KALMAN_EMA_ALPHA = 0.35f
         const val TARGET_HOLD_TIMEOUT_MS = 1800L
-        const val TARGET_MAX_HOLD_MISSED_FRAMES = 480
+        const val TARGET_MAX_HOLD_MISSED_FRAMES = 1800
     }
 }
 

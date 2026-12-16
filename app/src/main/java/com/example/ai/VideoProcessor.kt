@@ -40,7 +40,8 @@ data class VideoProcessResult(
 )
 
 object VideoProcessor {
-    const val TRACKING_TARGET_FPS = PersonMotionTracker.TARGET_FPS
+    const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
+    const val TRACKING_TARGET_FPS = SCAN_RATE_HZ
 
     suspend fun extractMetadata(context: Context, uri: Uri): VideoMetadataInfo = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()

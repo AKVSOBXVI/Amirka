@@ -237,7 +237,7 @@ class PersonDetectorEngine(
         facialFeaturesOnly: Boolean = false
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
-        target != BlurTarget.EYES_ONLY && (facialFeaturesOnly || powerProfile != PowerProfile.BATTERY_SAVER) -> streamFaceDetector
+        (facialFeaturesOnly || powerProfile != PowerProfile.BATTERY_SAVER) -> streamFaceDetector
         target == BlurTarget.EYES_ONLY || personFilter != PersonFilter.WOMEN_AND_MEN -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
     }
@@ -1168,6 +1168,54 @@ class PersonDetectorEngine(
         }
         val screenTiltDeg = tiltFromEyes.coerceIn(-55f, 55f)
 
+        val eyeRad = Math.toRadians(screenTiltDeg.toDouble())
+        val eyeUx = kotlin.math.cos(eyeRad).toFloat()
+        val eyeUy = kotlin.math.sin(eyeRad).toFloat()
+
+        // Extract exact outermost corners (Right Eye Outer Corner -> Left Eye Outer Corner) along tilted eye axis
+        val scaledRightEyeContour = rightEyeContour?.map { pt ->
+            PointF(
+                (pt.x * invScaleX).coerceIn(0f, frameW),
+                (pt.y * invScaleY).coerceIn(0f, frameH)
+            )
+        }
+        val scaledLeftEyeContour = leftEyeContour?.map { pt ->
+            PointF(
+                (pt.x * invScaleX).coerceIn(0f, frameW),
+                (pt.y * invScaleY).coerceIn(0f, frameH)
+            )
+        }
+
+        val (rightOuterCorner, leftOuterCorner) = when {
+            !scaledRightEyeContour.isNullOrEmpty() && !scaledLeftEyeContour.isNullOrEmpty() -> {
+                val allEyePts = scaledRightEyeContour + scaledLeftEyeContour
+                val minProjPt = allEyePts.minBy { it.x * eyeUx + it.y * eyeUy }
+                val maxProjPt = allEyePts.maxBy { it.x * eyeUx + it.y * eyeUy }
+                val rAvgProj = scaledRightEyeContour.sumOf { (it.x * eyeUx + it.y * eyeUy).toDouble() } / scaledRightEyeContour.size
+                val lAvgProj = scaledLeftEyeContour.sumOf { (it.x * eyeUx + it.y * eyeUy).toDouble() } / scaledLeftEyeContour.size
+                if (rAvgProj <= lAvgProj) {
+                    minProjPt to maxProjPt
+                } else {
+                    maxProjPt to minProjPt
+                }
+            }
+            rightEye != null && leftEye != null -> {
+                val interDist = hypot((leftEye.x - rightEye.x).toDouble(), (leftEye.y - rightEye.y).toDouble()).toFloat()
+                val cornerOffset = max(eyeWidth * 0.56f, interDist * 0.28f)
+                val rProj = rightEye.x * eyeUx + rightEye.y * eyeUy
+                val lProj = leftEye.x * eyeUx + leftEye.y * eyeUy
+                val dir = if (rProj <= lProj) 1f else -1f
+                PointF(
+                    (rightEye.x - dir * eyeUx * cornerOffset).coerceIn(0f, frameW),
+                    (rightEye.y - dir * eyeUy * cornerOffset).coerceIn(0f, frameH)
+                ) to PointF(
+                    (leftEye.x + dir * eyeUx * cornerOffset).coerceIn(0f, frameW),
+                    (leftEye.y + dir * eyeUy * cornerOffset).coerceIn(0f, frameH)
+                )
+            }
+            else -> null to null
+        }
+
         val featureContourIds = intArrayOf(
             FaceContour.LEFT_EYEBROW_TOP,
             FaceContour.RIGHT_EYEBROW_TOP,
@@ -1228,6 +1276,8 @@ class PersonDetectorEngine(
             faceContour = contourPts,
             leftEyeCenter = leftEye,
             rightEyeCenter = rightEye,
+            rightEyeOuterCorner = rightOuterCorner,
+            leftEyeOuterCorner = leftOuterCorner,
             eyeWidth = eyeWidth,
             eyeHeight = eyeHeight,
             headEulerAngleZ = screenTiltDeg,
@@ -1606,6 +1656,8 @@ class PersonDetectorEngine(
             faceContour = region.faceContour.map(::shiftPt),
             leftEyeCenter = region.leftEyeCenter?.let(::shiftPt),
             rightEyeCenter = region.rightEyeCenter?.let(::shiftPt),
+            rightEyeOuterCorner = region.rightEyeOuterCorner?.let(::shiftPt),
+            leftEyeOuterCorner = region.leftEyeOuterCorner?.let(::shiftPt),
             facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
             facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)
         )
