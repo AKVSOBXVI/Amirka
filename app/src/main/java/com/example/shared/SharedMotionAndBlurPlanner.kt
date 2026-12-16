@@ -19,17 +19,21 @@ data class SharedTrackedRegion(
     val lastUpdateElapsedMs: Long = lastSeenElapsedMs,
     val interpolationDurationMs: Float = SharedMotionTracker.TARGET_INTERP_WINDOW_MS,
     val velocityPerSecX: Float = 0f,
-    val velocityPerSecY: Float = 0f
+    val velocityPerSecY: Float = 0f,
+    val lastUpdateElapsedNanos: Long = lastUpdateElapsedMs * 1_000_000L
 ) {
-    fun interpolateBoundsAt(nowElapsedMs: Long): NormRect {
-        val elapsedMs = (nowElapsedMs - lastUpdateElapsedMs).coerceAtLeast(0L).toFloat()
+    fun interpolateBoundsAt(nowElapsedMs: Long): NormRect =
+        interpolateBoundsAtNanos(nowElapsedMs * 1_000_000L)
+
+    fun interpolateBoundsAtNanos(nowElapsedNanos: Long): NormRect {
+        val elapsedMs = ((nowElapsedNanos - lastUpdateElapsedNanos).coerceAtLeast(0L) / 1_000_000f)
         val windowMs = interpolationDurationMs.coerceIn(
             SharedMotionTracker.TARGET_SUBFRAME_STEP_MS,
             60f
         )
         return if (framesMissed == 0 && elapsedMs <= windowMs) {
             val t = (elapsedMs / windowMs).coerceIn(0f, 1f)
-            // C1 Hermite Smoothstep interpolation for >200 FPS fluid motion between detector scans
+            // C1 Hermite Smoothstep interpolation for 2000 FPS sub-millisecond motion between scans
             val smoothT = t * t * (3f - 2f * t)
             val l = prevBounds.left + (bounds.left - prevBounds.left) * smoothT
             val top = prevBounds.top + (bounds.top - prevBounds.top) * smoothT
@@ -124,19 +128,24 @@ class SharedMotionTracker(
     fun currentTracks(): List<SharedTrackedRegion> = activeTracks.toList()
 
     /**
-     * Ultra-fast 1000 Hz sub-millisecond temporal interpolation query: evaluates every active
-     * track at [nowElapsedMs] without triggering a full ML scan so blur masks glide at 1000 Hz.
+     * Ultra-fast 2000 Hz sub-millisecond temporal interpolation query: evaluates every active
+     * track at [nowElapsedMs] or [nowElapsedNanos] without triggering a full ML scan.
      */
     fun interpolateTracksAt(
         nowElapsedMs: Long = monotonicClockMs()
+    ): List<SharedTrackedRegion> = interpolateTracksAtNanos(nowElapsedMs * 1_000_000L)
+
+    fun interpolateTracksAtNanos(
+        nowElapsedNanos: Long = System.nanoTime()
     ): List<SharedTrackedRegion> {
         if (activeTracks.isEmpty()) return emptyList()
+        val nowElapsedMs = nowElapsedNanos / 1_000_000L
         return activeTracks.mapNotNull { track ->
             val elapsedSinceSeen = (nowElapsedMs - track.lastSeenElapsedMs).coerceAtLeast(0L)
             if (holdGracePeriodMs > 0L && elapsedSinceSeen > holdGracePeriodMs) {
                 null
             } else {
-                track.copy(bounds = track.interpolateBoundsAt(nowElapsedMs))
+                track.copy(bounds = track.interpolateBoundsAtNanos(nowElapsedNanos))
             }
         }
     }
@@ -412,8 +421,8 @@ class SharedMotionTracker(
 
                 val reversedDir = dx * existing.velocityX < -0.0005f || dy * existing.velocityY < -0.0005f
                 val gain = when {
-                    existing.framesMissed > 0 || innovation >= 0.12f -> 0.85f
-                    reversedDir || innovation >= 0.065f -> 0.62f
+                    existing.framesMissed > 0 || innovation >= 0.065f -> 0.90f
+                    reversedDir || innovation >= 0.025f -> 0.72f
                     else -> KALMAN_EMA_ALPHA
                 }
 
@@ -561,8 +570,8 @@ class SharedMotionTracker(
         val dxCurr = a.centerX - b.centerX
         val dyCurr = a.centerY - b.centerY
         val distCurr = sqrt(dxCurr * dxCurr + dyCurr * dyCurr)
-        val predGate = if (existing.framesMissed in 1..18) 0.48f else 0.34f
-        val currGate = 0.34f
+        val predGate = if (existing.framesMissed in 1..24) 0.56f else 0.44f
+        val currGate = 0.44f
         if (iou <= 0f && distCurr > currGate && distPred > predGate) return 0f
 
         val dist = min(distPred, distCurr)
@@ -580,19 +589,20 @@ class SharedMotionTracker(
 
     companion object {
         /**
-         * معدل قراءة وتحديث التتبع على الشاشة: 1000 مرة في الثانية (1000 Hz)
+         * معدل قراءة وتحديث التتبع والتنبؤ بالحركة: 2000 إطار بالثانية (2000 Hz / 0.5ms step)
          */
-        const val SCAN_RATE_HZ = 1000
+        const val SCAN_RATE_HZ = 2000
+        const val TARGET_FPS = SCAN_RATE_HZ
+        const val PERSISTENCE_MS = 1800L
         const val SCAN_INTERVAL_MS = 1L
         const val SCAN_INTERVAL_NANOS = 1_000_000_000L / SCAN_RATE_HZ
-        const val TARGET_FPS = SCAN_RATE_HZ
         const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
         const val TARGET_SUBFRAME_STEP_MS = 1000f / SCAN_RATE_HZ
         const val TARGET_FRAME_INTERVAL_NANOS = SCAN_INTERVAL_NANOS
         const val TARGET_INTERP_WINDOW_MS = 18.0f
         const val KALMAN_EMA_ALPHA = 0.35f
-        const val TARGET_HOLD_TIMEOUT_MS = 1800L
-        const val TARGET_MAX_HOLD_MISSED_FRAMES = 1800
+        const val TARGET_HOLD_TIMEOUT_MS = PERSISTENCE_MS
+        const val TARGET_MAX_HOLD_MISSED_FRAMES = 3600
     }
 }
 
@@ -829,8 +839,8 @@ class SharedSceneChangeDetector(
         val meanCombinedDiff = max(centeredMeanLumaDiff, meanChromaDiff * 0.85f)
 
         val isStructuralCut = bgCells >= 16 &&
-            centeredChangedCells >= (bgCells * 0.64f) &&
-            meanCombinedDiff >= 15.0f
+            centeredChangedCells >= (bgCells * 0.78f) &&
+            meanCombinedDiff >= (sceneCutThreshold * 0.78f)
 
         val newEntryDetected = bgHighEntryCells >= 3 || (bgHighEntryCells >= 2 && bgMaxCellDelta >= 26f)
 

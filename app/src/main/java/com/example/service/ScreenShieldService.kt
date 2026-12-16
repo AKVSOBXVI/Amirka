@@ -90,8 +90,11 @@ class ScreenShieldService : Service() {
     companion object {
         const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
         const val SCAN_INTERVAL_MS = PersonMotionTracker.SCAN_INTERVAL_MS
-        const val TARGET_FPS = SCAN_RATE_HZ
+        const val SCAN_INTERVAL_NANOS = PersonMotionTracker.SCAN_INTERVAL_NANOS
+        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
+        const val PERSISTENCE_MS = PersonMotionTracker.PERSISTENCE_MS
         const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
+        const val TARGET_FRAME_INTERVAL_NANOS = SCAN_INTERVAL_NANOS
 
         const val ACTION_START = "com.example.service.ACTION_START_SHIELD"
         const val ACTION_STOP = "com.example.service.ACTION_STOP_SHIELD"
@@ -530,7 +533,7 @@ class ScreenShieldService : Service() {
 
                     val currentActiveTracks = motionTracker.currentTracks()
                     val hasMovingTrack = currentActiveTracks.any {
-                        abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                        abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
                     }
                     val hasMissedTrack = currentActiveTracks.any { it.framesMissed > 0 }
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
@@ -1637,7 +1640,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private val renderScratch = ShieldOverlayRenderer.OverlayRenderScratch()
 
     private var lastConfirmedUiMs: Long = 0L
-    private var lastStepUptimeMs: Long = 0L
+    private var lastStepUptimeNanos: Long = 0L
     private var activeWatchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS
 
     private val animTick = Runnable { stepLerpAndInvalidate() }
@@ -1713,7 +1716,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         if (activeRectCount == 0) {
             lastConfirmedUiMs = 0L
-            lastStepUptimeMs = 0L
+            lastStepUptimeNanos = 0L
             targetNormalizedContours = emptyList()
             removeCallbacks(animTick)
             removeCallbacks(staleWatchdogRunnable)
@@ -1725,7 +1728,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
 
         lastConfirmedUiMs = SystemClock.uptimeMillis()
-        lastStepUptimeMs = lastConfirmedUiMs
+        val nowNanos = System.nanoTime()
+        lastStepUptimeNanos = nowNanos
         removeCallbacks(staleWatchdogRunnable)
         postDelayed(staleWatchdogRunnable, OVERLAY_WATCHDOG_CHECK_MS)
 
@@ -1734,7 +1738,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 displayRectPool[i].set(baseTargetRectPool[i])
             }
         } else {
-            stepLerpTowardTargets(lastConfirmedUiMs)
+            stepLerpTowardTargets(lastConfirmedUiMs, nowNanos)
         }
 
         invalidate()
@@ -1745,7 +1749,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     fun clearOverlay() {
         activeRectCount = 0
         lastConfirmedUiMs = 0L
-        lastStepUptimeMs = 0L
+        lastStepUptimeNanos = 0L
         targetNormalizedContours = emptyList()
         val old = styledBitmap
         styledBitmap = null
@@ -1768,22 +1772,23 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private fun stepLerpAndInvalidate() {
         if (activeRectCount == 0) return
         val now = SystemClock.uptimeMillis()
-        val keepAnimating = stepLerpTowardTargets(now)
+        val nowNanos = System.nanoTime()
+        val keepAnimating = stepLerpTowardTargets(now, nowNanos)
         invalidate()
         if (keepAnimating) {
             postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
         }
     }
 
-    private fun stepLerpTowardTargets(nowUptimeMs: Long): Boolean {
+    private fun stepLerpTowardTargets(nowUptimeMs: Long, nowNanos: Long = System.nanoTime()): Boolean {
         var anySignificantDelta = false
         val sinceConfirmMs = (nowUptimeMs - lastConfirmedUiMs).coerceAtLeast(0L)
-        val dtMs = if (lastStepUptimeMs > 0L) {
-            (nowUptimeMs - lastStepUptimeMs).coerceIn(1L, 32L)
+        val dtMs = if (lastStepUptimeNanos > 0L) {
+            ((nowNanos - lastStepUptimeNanos).coerceIn(500_000L, 32_000_000L) / 1_000_000.0)
         } else {
-            ScreenShieldService.SCAN_INTERVAL_MS
+            PersonMotionTracker.TARGET_SUBFRAME_STEP_MS.toDouble()
         }
-        lastStepUptimeMs = nowUptimeMs
+        lastStepUptimeNanos = nowNanos
 
         val extrapScale = if (sinceConfirmMs <= 120L) {
             (sinceConfirmMs.toFloat() / 24f).coerceIn(0f, 1.35f) * 0.55f
@@ -1791,8 +1796,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
             0.55f
         }
         val canExtrapolateMore = sinceConfirmMs <= 110L
-        // Frame-rate independent exponential smoothing tuned for 1000 Hz (1ms) sub-millisecond cadence
-        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.095f, 0.96f)
+        // Frame-rate independent exponential smoothing tuned for 2000 Hz (0.5ms) sub-millisecond cadence
+        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.05f, 0.96f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]

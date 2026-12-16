@@ -937,13 +937,13 @@ class GhaddViewModel(
     fun sampleLiveVideoSubframeDelta(): Pair<Float, Float> {
         val anchor = liveVideoOverlayAnchorMs
         if (anchor <= 0L || _liveVideoRegions.value.isEmpty()) return 0f to 0f
-        return liveVideoTracker.subframeDeltaSince(anchor, System.nanoTime() / 1_000_000L)
+        return liveVideoTracker.subframeDeltaSinceNanos(anchor, System.nanoTime())
     }
 
     fun sampleLiveCameraSubframeDelta(): Pair<Float, Float> {
         val anchor = liveCameraOverlayAnchorMs
         if (anchor <= 0L || _liveCameraRegionsCount.value <= 0) return 0f to 0f
-        return liveCameraTracker.subframeDeltaSince(anchor, System.nanoTime() / 1_000_000L)
+        return liveCameraTracker.subframeDeltaSinceNanos(anchor, System.nanoTime())
     }
 
     fun resetLiveCameraTracking() {
@@ -971,7 +971,7 @@ class GhaddViewModel(
             frameBitmap.recycle()
             return
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
                 val activeSettings = settings.value
@@ -1026,7 +1026,7 @@ class GhaddViewModel(
 
                 val currentCameraTracks = liveCameraTracker.currentTracks()
                 val hasMovingTrack = currentCameraTracks.any {
-                    abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                    abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
                 }
                 val hasMissedCameraTrack = currentCameraTracks.any { it.framesMissed > 0 }
                 val maxStaticHoldMs = 12L
@@ -1313,7 +1313,7 @@ class GhaddViewModel(
             return
         }
         isLiveVideoScanning = true
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.Default) {
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
                 val activeSettings = settings.value
@@ -1367,7 +1367,7 @@ class GhaddViewModel(
 
                 val currentLiveTracks = liveVideoTracker.currentTracks()
                 val hasMovingLiveTrack = currentLiveTracks.any {
-                    abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                    abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
                 }
                 val hasMissedLiveTrack = currentLiveTracks.any { it.framesMissed > 0 }
                 val maxStaticHoldMs = 12L
@@ -1630,7 +1630,7 @@ class GhaddViewModel(
             return
         }
         currentBrowserScanJob?.cancel()
-        currentBrowserScanJob = viewModelScope.launch {
+        currentBrowserScanJob = viewModelScope.launch(Dispatchers.Default) {
             _browserIsScanning.value = true
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
@@ -1842,8 +1842,11 @@ class GhaddViewModel(
     companion object {
         const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
         const val SCAN_INTERVAL_MS = PersonMotionTracker.SCAN_INTERVAL_MS
-        const val TARGET_FPS = SCAN_RATE_HZ
+        const val SCAN_INTERVAL_NANOS = PersonMotionTracker.SCAN_INTERVAL_NANOS
+        const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
+        const val PERSISTENCE_MS = PersonMotionTracker.PERSISTENCE_MS
         const val TARGET_FRAME_INTERVAL_MS = SCAN_INTERVAL_MS
+        const val TARGET_FRAME_INTERVAL_NANOS = SCAN_INTERVAL_NANOS
 
         fun factory(
             application: Application,

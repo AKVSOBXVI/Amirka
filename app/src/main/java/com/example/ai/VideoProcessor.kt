@@ -41,7 +41,9 @@ data class VideoProcessResult(
 
 object VideoProcessor {
     const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
-    const val TRACKING_TARGET_FPS = SCAN_RATE_HZ
+    const val TARGET_FPS = PersonMotionTracker.TARGET_FPS
+    const val TRACKING_TARGET_FPS = TARGET_FPS
+    const val PERSISTENCE_MS = PersonMotionTracker.PERSISTENCE_MS
 
     suspend fun extractMetadata(context: Context, uri: Uri): VideoMetadataInfo = withContext(Dispatchers.IO) {
         val retriever = MediaMetadataRetriever()
@@ -227,7 +229,7 @@ object VideoProcessor {
 
                     val currentVideoTracks = motionTracker.currentTracks()
                     val hasMovingTrack = currentVideoTracks.any {
-                        abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
+                        abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
                     }
                     val hasMissedTrack = currentVideoTracks.any { it.framesMissed > 0 }
                     val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&

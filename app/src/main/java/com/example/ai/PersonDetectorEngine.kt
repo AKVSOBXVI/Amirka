@@ -427,8 +427,8 @@ class PersonDetectorEngine(
                     baseRegion.rightEyeCenter == null
                 val cropIsOccluded = streamMode && (
                     occludedNormalizedRegions.any { occ ->
-                        normRect.centerX() in occ.left..occ.right &&
-                            normRect.centerY() in occ.top..occ.bottom
+                        normRect.centerX() in (occ.left - 0.08f)..(occ.right + 0.08f) &&
+                            normRect.centerY() in (occ.top - 0.08f)..(occ.bottom + 0.08f)
                     } || (prevGenderState != null && hasPartialFaceOcclusion)
                 )
 
@@ -658,22 +658,37 @@ class PersonDetectorEngine(
                         val confirmedOppositeGender = resolvedRegion.gender == oppositeGender &&
                             (nextGenderState?.confirmedFrames ?: 0) >= 2
                         val overlapsActiveTrack = streamMode && occludedNormalizedRegions.any { occ ->
-                            RectF.intersects(occ, normRect)
+                            val expandedOcc = RectF(
+                                (occ.left - 0.10f).coerceIn(0f, 1f),
+                                (occ.top - 0.10f).coerceIn(0f, 1f),
+                                (occ.right + 0.10f).coerceIn(0f, 1f),
+                                (occ.bottom + 0.10f).coerceIn(0f, 1f)
+                            )
+                            RectF.intersects(expandedOcc, normRect) ||
+                                hypot(
+                                    (occ.centerX() - normRect.centerX()).toDouble(),
+                                    (occ.centerY() - normRect.centerY()).toDouble()
+                                ) <= 0.24
                         }
                         val spatialMatchesTarget = streamMode &&
-                            spatialSeed?.genderState?.latchedGender == expectedTargetGender
-                        val preservePendingTargetTrack = streamMode &&
+                            spatialSeed?.genderState?.latchedGender == expectedTargetGender &&
+                            (spatialSeed.genderState.confirmedFrames >= 1)
+                        val matchesTrackMomentum = streamMode &&
                             !confirmedOppositeGender &&
-                            resolvedRegion.gender == DetectedGender.UNKNOWN &&
                             (overlapsActiveTrack || spatialMatchesTarget)
-                        if (!preservePendingTargetTrack) {
+                        if (matchesTrackMomentum && resolvedRegion.gender == expectedTargetGender) {
+                            acceptedRegions.add(resolvedRegion)
+                            if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
+                                hasAmbiguousFemaleFallback = true
+                            }
+                        } else if (!matchesTrackMomentum) {
                             rejectedBounds.add(RectF(resolvedRegion.bounds))
                         }
                     }
                 }
             }
 
-            var hasForegroundPersonPresence = false
+            var hasForegroundPersonPresence = acceptedRegions.isNotEmpty()
 
             val allFaceNormsSnapshot = allHumanFaceRegions.map { r ->
                 RectF(
@@ -767,7 +782,15 @@ class PersonDetectorEngine(
                             val latched = spatialSeed?.genderState?.latchedGender
                             val confirmed = spatialSeed?.genderState?.confirmedFrames ?: 0
                             val seedConf = spatialSeed?.genderState?.emaFemaleConf ?: 0.5f
-                            val overlapsOccludedTrack = occludedNormalizedRegions.any { RectF.intersects(it, normBlob) }
+                            val overlapsOccludedTrack = occludedNormalizedRegions.any { occ ->
+                                val expandedOcc = RectF(
+                                    (occ.left - 0.09f).coerceIn(0f, 1f),
+                                    (occ.top - 0.09f).coerceIn(0f, 1f),
+                                    (occ.right + 0.09f).coerceIn(0f, 1f),
+                                    (occ.bottom + 0.09f).coerceIn(0f, 1f)
+                                )
+                                RectF.intersects(expandedOcc, normBlob)
+                            }
 
                             val poseHeadRect = if (!streamMode) {
                                 detectPoseGuidedHeadBounds(bitmap, pixelBlob)
@@ -1721,7 +1744,7 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) {
             val iter = recentSpatialStates.iterator()
             var best: SpatialTrackSnapshot? = null
-            var bestDist = 0.26f
+            var bestDist = 0.38f
             while (iter.hasNext()) {
                 val snap = iter.next()
                 if (nowMs - snap.timestampMs > SPATIAL_SNAPSHOT_TTL_MS) {
@@ -1733,7 +1756,7 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                if (dist < bestDist && ratioW > 0.45f) {
+                if (dist < bestDist && ratioW > 0.35f) {
                     bestDist = dist
                     best = snap
                 }
@@ -2048,7 +2071,7 @@ class PersonDetectorEngine(
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
-        private const val SPATIAL_SNAPSHOT_TTL_MS = 950L
+        private const val SPATIAL_SNAPSHOT_TTL_MS = 2200L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"

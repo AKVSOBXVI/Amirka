@@ -2,26 +2,28 @@ package com.example
 
 import android.app.Application
 import android.content.Context
+import android.os.Build
 import com.example.ai.PersonDetectorEngine
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GhaddAlBasarApplication : Application() {
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(base)
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(base)
-        PersonDetectorEngine.ensureMlKitAccelerationStoreReady(this)
-        cleanCorruptedWebViewSeedFiles(base)
-        cleanCorruptedWebViewSeedFiles(this)
+        runOnceStartupSanitize(base)
     }
 
     override fun onCreate() {
         super.onCreate()
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(this)
-        cleanCorruptedWebViewSeedFiles(this)
+        runOnceStartupSanitize(this)
     }
 
     companion object {
+        private val startupSanitized = AtomicBoolean(false)
+
         private val SEED_FILE_NAMES = setOf(
             "variations_seed",
             "variations_seed_new"
@@ -36,61 +38,140 @@ class GhaddAlBasarApplication : Application() {
             "GrShaderCache"
         )
 
+        private fun runOnceStartupSanitize(context: Context?) {
+            if (context == null) return
+            if (startupSanitized.compareAndSet(false, true)) {
+                cleanCorruptedWebViewSeedFiles(context)
+            }
+        }
+
         /**
-         * Removes empty or unsigned Chromium WebView variations seed files and stale GPU/shader
-         * caches before WebView / Ads initialization so `variations_seed_loader.cc` and
-         * `aw_browser_terminator.cc` do not fail on stale emulator state.
+         * Removes empty or unsigned Chromium WebView variations seed files, cleans stale
+         * GPU/shader caches, and ensures Chromium SimpleCache (`cache/WebView/Default/HTTP Cache/Code Cache/js`)
+         * directories exist and are readable/writable before WebView or Ads initialize.
          */
         fun cleanCorruptedWebViewSeedFiles(context: Context?) {
             val ctx = context ?: return
             runCatching {
                 val dataRoot = ctx.filesDir?.parentFile
                     ?: ctx.applicationInfo?.dataDir?.let(::File)
-                    ?: return
-                if (!dataRoot.exists() || !dataRoot.isDirectory) return
+                if (dataRoot != null && dataRoot.exists() && dataRoot.isDirectory) {
+                    val webViewDirs = dataRoot.listFiles { file ->
+                        file.isDirectory && file.name.startsWith("app_webview")
+                    } ?: emptyArray()
 
-                val webViewDirs = dataRoot.listFiles { file ->
-                    file.isDirectory && file.name.startsWith("app_webview")
-                } ?: return
-
-                for (webViewDir in webViewDirs) {
-                    var removedAnySeed = false
-                    for (seedName in SEED_FILE_NAMES) {
-                        val seedFile = File(webViewDir, seedName)
-                        if (seedFile.exists() && seedFile.isFile && isEmptyOrMissingSignatureSeed(seedFile)) {
-                            if (seedFile.delete()) {
-                                removedAnySeed = true
+                    for (webViewDir in webViewDirs) {
+                        var removedAnySeed = false
+                        for (seedName in SEED_FILE_NAMES) {
+                            val seedFile = File(webViewDir, seedName)
+                            if (seedFile.exists() && seedFile.isFile && isEmptyOrMissingSignatureSeed(seedFile)) {
+                                if (seedFile.delete()) {
+                                    removedAnySeed = true
+                                }
                             }
                         }
-                    }
-                    if (removedAnySeed) {
-                        val stampFile = File(webViewDir, "variations_seed_stamp")
-                        if (stampFile.exists() && stampFile.isFile) {
-                            stampFile.delete()
+                        if (removedAnySeed) {
+                            val stampFile = File(webViewDir, "variations_seed_stamp")
+                            if (stampFile.exists() && stampFile.isFile) {
+                                stampFile.delete()
+                            }
                         }
-                    }
-                    cleanTransientGpuCachesInside(webViewDir)
-                    val defaultProfileDir = File(webViewDir, "Default")
-                    if (defaultProfileDir.isDirectory) {
-                        cleanTransientGpuCachesInside(defaultProfileDir)
+                        cleanTransientGpuCachesInside(webViewDir)
+                        val defaultProfileDir = File(webViewDir, "Default")
+                        if (defaultProfileDir.isDirectory) {
+                            cleanTransientGpuCachesInside(defaultProfileDir)
+                        }
                     }
                 }
 
-                val webViewCacheDir = ctx.cacheDir?.let { File(it, "WebView") }
-                if (webViewCacheDir != null && webViewCacheDir.isDirectory) {
-                    cleanTransientGpuCachesInside(webViewCacheDir)
-                    val defaultCacheDir = File(webViewCacheDir, "Default")
-                    if (defaultCacheDir.isDirectory) {
-                        cleanTransientGpuCachesInside(defaultCacheDir)
+                ensureWebViewSimpleCacheDirectoriesReady(ctx)
+            }
+        }
+
+        internal fun ensureWebViewSimpleCacheDirectoriesReady(ctx: Context) {
+            val cacheRoot = ctx.cacheDir ?: return
+            if (cacheRoot.exists() && !cacheRoot.isDirectory) {
+                cacheRoot.delete()
+            }
+            if (!cacheRoot.exists()) {
+                cacheRoot.mkdirs()
+            }
+            applyOwnerRwxPermissions(cacheRoot)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                runCatching {
+                    ctx.codeCacheDir?.let { codeDir ->
+                        if (codeDir.exists() && !codeDir.isDirectory) codeDir.delete()
+                        if (!codeDir.exists()) codeDir.mkdirs()
+                        applyOwnerRwxPermissions(codeDir)
                     }
                 }
+            }
+
+            val webViewCacheDir = File(cacheRoot, "WebView")
+            if (webViewCacheDir.exists() && !webViewCacheDir.isDirectory) {
+                webViewCacheDir.delete()
+            }
+            if (webViewCacheDir.isDirectory) {
+                cleanTransientGpuCachesInside(webViewCacheDir)
+                val defaultCacheDir = File(webViewCacheDir, "Default")
+                if (defaultCacheDir.isDirectory) {
+                    cleanTransientGpuCachesInside(defaultCacheDir)
+                }
+            }
+
+            // Repair or cleanly recreate the Simple Cache directory hierarchy before Chromium starts
+            val defaultDir = File(webViewCacheDir, "Default")
+            val httpCacheDir = File(defaultDir, "HTTP Cache")
+            val codeCacheDir = File(httpCacheDir, "Code Cache")
+
+            val staleCodeSubdirs = listOf("js", "wasm")
+            for (subName in staleCodeSubdirs) {
+                val subDir = File(codeCacheDir, subName)
+                if (subDir.exists()) {
+                    // Purge stale/corrupt SimpleCache js/wasm entries so SimpleBackendImpl never
+                    // hits an unreadable index-dir or UID mismatch on recreated emulator containers.
+                    subDir.deleteRecursively()
+                }
+            }
+
+            val requiredDirs = listOf(
+                webViewCacheDir,
+                defaultDir,
+                httpCacheDir,
+                File(httpCacheDir, "Cache"),
+                codeCacheDir,
+                File(codeCacheDir, "js"),
+                File(codeCacheDir, "wasm")
+            )
+            for (dir in requiredDirs) {
+                if (dir.exists() && !dir.isDirectory) {
+                    dir.delete()
+                }
+                if (!dir.exists()) {
+                    dir.mkdirs()
+                }
+                applyOwnerRwxPermissions(dir)
+                if (!dir.isDirectory || !dir.canRead() || !dir.canWrite()) {
+                    dir.deleteRecursively()
+                    dir.mkdirs()
+                    applyOwnerRwxPermissions(dir)
+                }
+            }
+        }
+
+        private fun applyOwnerRwxPermissions(dir: File) {
+            runCatching {
+                dir.setReadable(true, true)
+                dir.setWritable(true, true)
+                dir.setExecutable(true, true)
             }
         }
 
         private fun cleanTransientGpuCachesInside(parentDir: File) {
             for (cacheDirName in TRANSIENT_GPU_CACHE_DIRS) {
                 val target = File(parentDir, cacheDirName)
-                if (target.exists() && target.isDirectory) {
+                if (target.exists()) {
                     target.deleteRecursively()
                 }
             }

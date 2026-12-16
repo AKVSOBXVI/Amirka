@@ -3891,16 +3891,25 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
-    fun ultraFast1000HzTracking_smoothlyInterpolatesAt1msAndHolds1800ms() {
-        assertEquals(1000, PersonMotionTracker.SCAN_RATE_HZ)
+    fun ultraFast2000HzTracking_smoothlyInterpolatesSubMillisecondAndHolds1800ms() {
+        assertEquals(2000, PersonMotionTracker.SCAN_RATE_HZ)
         assertEquals(1L, PersonMotionTracker.SCAN_INTERVAL_MS)
-        assertEquals(1000, PersonMotionTracker.TARGET_FPS)
+        assertEquals(500_000L, PersonMotionTracker.SCAN_INTERVAL_NANOS)
+        assertEquals(0.5f, PersonMotionTracker.TARGET_SUBFRAME_STEP_MS, 0.0001f)
+        assertEquals(2000, PersonMotionTracker.TARGET_FPS)
+        assertEquals(1800L, PersonMotionTracker.PERSISTENCE_MS)
         assertTrue(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS >= 1800L)
         assertTrue(PersonMotionTracker.VIDEO_MIN_HOLD_GRACE_MS >= 1800L)
-        assertTrue(PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES >= 1800)
-        assertEquals(1000, com.example.service.ScreenShieldService.SCAN_RATE_HZ)
-        assertEquals(1000, com.example.ui.GhaddViewModel.SCAN_RATE_HZ)
-        assertEquals(1000, com.example.ai.VideoProcessor.SCAN_RATE_HZ)
+        assertTrue(PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES >= 3600)
+        assertEquals(2000, com.example.service.ScreenShieldService.SCAN_RATE_HZ)
+        assertEquals(2000, com.example.service.ScreenShieldService.TARGET_FPS)
+        assertEquals(1800L, com.example.service.ScreenShieldService.PERSISTENCE_MS)
+        assertEquals(2000, com.example.ui.GhaddViewModel.SCAN_RATE_HZ)
+        assertEquals(2000, com.example.ui.GhaddViewModel.TARGET_FPS)
+        assertEquals(1800L, com.example.ui.GhaddViewModel.PERSISTENCE_MS)
+        assertEquals(2000, com.example.ai.VideoProcessor.SCAN_RATE_HZ)
+        assertEquals(2000, com.example.ai.VideoProcessor.TARGET_FPS)
+        assertEquals(1800L, com.example.ai.VideoProcessor.PERSISTENCE_MS)
 
         val tracker = PersonMotionTracker(
             maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
@@ -3920,19 +3929,46 @@ class PersonTrackingAndBlurTest {
             )
         }
         val anchorMs = 1080L
-        // Sample at 1000 Hz (1ms steps) across anchorMs..anchorMs+12ms
-        val subCenters = (0..12 step 3).map { stepMs ->
-            val t = anchorMs + stepMs * PersonMotionTracker.SCAN_INTERVAL_MS
-            tracker.interpolateAt(nowElapsedMs = t, leadScale = 0.72f, padRatio = 0.14f).first().centerX()
+        val anchorNanos = anchorMs * 1_000_000L
+        // Sample at 2000 Hz (0.5ms = 500_000ns steps) across anchorNanos..anchorNanos+5ms
+        val subCenters = (0..10).map { stepHalfMs ->
+            val tNanos = anchorNanos + stepHalfMs * PersonMotionTracker.SCAN_INTERVAL_NANOS
+            tracker.interpolateAtNanos(nowElapsedNanos = tNanos, leadScale = 0.72f, padRatio = 0.14f)
+                .first().centerX()
         }
         for (idx in 1 until subCenters.size) {
             assertTrue(
-                "1000 Hz sub-millisecond step $idx (${subCenters[idx]}) should advance smoothly past ${subCenters[idx - 1]}",
+                "2000 Hz sub-millisecond step $idx (${subCenters[idx]}) should advance smoothly past ${subCenters[idx - 1]}",
                 subCenters[idx] > subCenters[idx - 1]
             )
         }
-        val delta = tracker.subframeDeltaSince(anchorElapsedMs = anchorMs, nowElapsedMs = anchorMs + 12L)
-        assertTrue("Expected positive rightward subframe delta at 1000 Hz, got ${delta.first}", delta.first > 0.003f)
+        val delta = tracker.subframeDeltaSinceNanos(
+            anchorElapsedMs = anchorMs,
+            nowElapsedNanos = anchorNanos + 12_000_000L
+        )
+        assertTrue("Expected positive rightward subframe delta at 2000 Hz, got ${delta.first}", delta.first > 0.003f)
+    }
+
+    @Test
+    fun webViewSimpleCacheDirectoriesAreRepairedForChromiumSimpleBackend() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val cacheRoot = context.cacheDir
+        val codeCacheDir = java.io.File(cacheRoot, "WebView/Default/HTTP Cache/Code Cache")
+        codeCacheDir.mkdirs()
+        // Simulate a stale/corrupt file blocking the Simple Cache js directory
+        val jsEntry = java.io.File(codeCacheDir, "js")
+        if (jsEntry.exists()) jsEntry.deleteRecursively()
+        jsEntry.writeText("corrupt-file-blocking-dir")
+        assertTrue(jsEntry.isFile)
+
+        GhaddAlBasarApplication.cleanCorruptedWebViewSeedFiles(context)
+
+        val repairedJsDir = java.io.File(codeCacheDir, "js")
+        val repairedWasmDir = java.io.File(codeCacheDir, "wasm")
+        val repairedHttpCacheDir = java.io.File(cacheRoot, "WebView/Default/HTTP Cache/Cache")
+        assertTrue("WebView SimpleCache js dir must be repaired as directory", repairedJsDir.isDirectory && repairedJsDir.canRead() && repairedJsDir.canWrite())
+        assertTrue("WebView SimpleCache wasm dir must be repaired as directory", repairedWasmDir.isDirectory && repairedWasmDir.canRead() && repairedWasmDir.canWrite())
+        assertTrue("WebView SimpleCache Cache dir must be repaired as directory", repairedHttpCacheDir.isDirectory && repairedHttpCacheDir.canRead() && repairedHttpCacheDir.canWrite())
     }
 
     @Test
@@ -3997,5 +4033,103 @@ class PersonTrackingAndBlurTest {
         val centerPx = overlay.getPixel(130, 85)
         val rMinusB = Color.red(centerPx) - Color.blue(centerPx)
         assertTrue("Expected real blurred warm skin tone (R-B=$rMinusB), not flat gray", rMinusB >= 25)
+    }
+
+    @Test
+    fun fastMovingVideoTargetStaysCenteredWithoutEmaLagOrFalsePanReset() {
+        val width = 360
+        val height = 240
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+        val cache = com.example.ai.VideoTrackFaceCache()
+
+        fun makeDetected(cxNorm: Float): Pair<DetectionMaskResult, RectF> {
+            val wPx = 60f
+            val hPx = 78f
+            val left = cxNorm * width - wPx * 0.5f
+            val top = 120f - hPx * 0.5f
+            val bounds = RectF(left, top, left + wPx, top + hPx)
+            val contour = BlurRenderer.buildAnatomicalFaceContourPoints(bounds)
+            val region = DetectedFaceRegion(
+                trackingId = 101,
+                bounds = bounds,
+                faceContour = contour,
+                facialFeaturesBounds = bounds,
+                facialFeaturesContour = contour,
+                gender = DetectedGender.FEMALE,
+                femaleConfidence = 0.95f
+            )
+            val det = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(bounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 3L,
+                faceRegions = listOf(region)
+            )
+            val norm = RectF(
+                bounds.left / width,
+                bounds.top / height,
+                bounds.right / width,
+                bounds.bottom / height
+            )
+            return det to norm
+        }
+
+        // Fast rightward sprint across frames (+0.10 per step)
+        var lockedTrackId = -1
+        for (step in 0..3) {
+            val cx = 0.20f + step * 0.10f
+            val (det, norm) = makeDetected(cx)
+            val res = tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(norm),
+                nowElapsedMs = 1000L + step * 33L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+            )
+            assertEquals(1, res.tracks.size)
+            if (lockedTrackId == -1) lockedTrackId = res.tracks[0].trackId
+            assertEquals(lockedTrackId, res.tracks[0].trackId)
+
+            val predicted = res.tracks.map { it.predictedBounds(leadScale = 0.82f, padRatio = 0.16f) }
+            val stabilized = cache.stabilizeDetectionForTracks(
+                rawDetection = det,
+                rawExtractedBounds = listOf(norm),
+                tracked = res.tracks,
+                predictedBounds = predicted,
+                predictedAngles = listOf(0f),
+                frameWidth = width,
+                frameHeight = height,
+                leadScale = 0.82f
+            )
+            val renderedCx = stabilized.detection.faceRegions.first().bounds.centerX() / width
+            // Must never trail behind true detected face center!
+            assertTrue(
+                "Rendered face mask ($renderedCx) must stay centered on or slightly ahead of fast-moving target ($cx)",
+                renderedCx >= cx - 0.004f
+            )
+        }
+
+        // Contextual pan simulation (~68% of background shifted by 16 luma < 0.78 * threshold) must stay MOTION, not SCENE_CUT
+        val sceneDetector = com.example.shared.SharedSceneChangeDetector(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+        val g = 12
+        val n = g * g
+        val sigA = com.example.shared.SharedContextualSignature(g, IntArray(n) { 110 }, IntArray(n) { 0 }, IntArray(n) { 0 })
+        val sigPan = com.example.shared.SharedContextualSignature(
+            g,
+            IntArray(n) { idx -> if (idx % g < 8) 126 else 110 },
+            IntArray(n) { 0 },
+            IntArray(n) { 0 }
+        )
+        sceneDetector.analyzeContextualDiff(sigA, emptyList())
+        val panResult = sceneDetector.analyzeContextualDiff(sigPan, emptyList())
+        assertNotEquals(com.example.shared.SharedSceneChange.SCENE_CUT, panResult.changeType)
+
+        // True scene cut clears track immediately
+        val cutClear = tracker.updateWithPersistence(emptyList(), nowElapsedMs = 1200L, sceneCut = true)
+        assertTrue(cutClear.tracks.isEmpty())
     }
 }

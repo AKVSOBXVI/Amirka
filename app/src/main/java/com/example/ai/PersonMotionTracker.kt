@@ -73,27 +73,46 @@ class PersonMotionTracker(
         sharedTracker.currentTracks().map { it.toAndroid() }
 
     /**
-     * Sub-frame >200 FPS interpolation query returning smoothly interpolated/extrapolated
-     * target bounds at [nowElapsedMs] without stalling between ML detector scans.
+     * Sub-frame 2000 FPS interpolation query returning smoothly interpolated/extrapolated
+     * target bounds at [nowElapsedMs] or [nowElapsedNanos] without stalling between ML detector scans.
      */
     fun interpolateAt(
         nowElapsedMs: Long = safeElapsedRealtime(),
         leadScale: Float = 0.76f,
         padRatio: Float = 0.14f
+    ): List<RectF> = interpolateAtNanos(
+        nowElapsedNanos = nowElapsedMs * 1_000_000L,
+        leadScale = leadScale,
+        padRatio = padRatio
+    )
+
+    fun interpolateAtNanos(
+        nowElapsedNanos: Long = System.nanoTime(),
+        leadScale: Float = 0.76f,
+        padRatio: Float = 0.14f
     ): List<RectF> =
-        sharedTracker.interpolateTracksAt(nowElapsedMs)
+        sharedTracker.interpolateTracksAtNanos(nowElapsedNanos)
             .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio).toRectF() }
 
     /**
      * Computes average sub-frame normalized translation offset between [anchorElapsedMs]
-     * (when the last blur bitmap was generated) and [nowElapsedMs] at >200 FPS cadence.
+     * (when the last blur bitmap was generated) and [nowElapsedMs] / [nowElapsedNanos] at 2000 FPS cadence.
      */
     fun subframeDeltaSince(
         anchorElapsedMs: Long,
         nowElapsedMs: Long = safeElapsedRealtime()
+    ): Pair<Float, Float> = subframeDeltaSinceNanos(
+        anchorElapsedMs = anchorElapsedMs,
+        nowElapsedNanos = nowElapsedMs * 1_000_000L
+    )
+
+    fun subframeDeltaSinceNanos(
+        anchorElapsedMs: Long,
+        nowElapsedNanos: Long = System.nanoTime()
     ): Pair<Float, Float> {
         val raw = sharedTracker.currentTracks()
         if (raw.isEmpty() || anchorElapsedMs <= 0L) return 0f to 0f
+        val nowElapsedMs = nowElapsedNanos / 1_000_000L
         var sumDx = 0f
         var sumDy = 0f
         var count = 0
@@ -101,7 +120,7 @@ class PersonMotionTracker(
             val elapsedSinceSeen = (nowElapsedMs - t.lastSeenElapsedMs).coerceAtLeast(0L)
             if (elapsedSinceSeen > VIDEO_OCCLUSION_GRACE_MS) continue
             val atAnchor = t.interpolateBoundsAt(anchorElapsedMs)
-            val atNow = t.interpolateBoundsAt(nowElapsedMs)
+            val atNow = t.interpolateBoundsAtNanos(nowElapsedNanos)
             sumDx += (atNow.centerX - atAnchor.centerX)
             sumDy += (atNow.centerY - atAnchor.centerY)
             count++
@@ -195,13 +214,17 @@ class PersonMotionTracker(
     companion object {
         /**
          * معدل القراءة والتتبع الفائق على الشاشة (قابل للتعديل بوضوح):
-         * - [SCAN_RATE_HZ] = 1000: تحديث وتتبع الموقع 1000 مرة في الثانية (فاصل 1ms).
+         * - [SCAN_RATE_HZ] = 2000: تحديث وتتبع الموقع 2000 مرة في الثانية (فاصل 0.5ms / 500,000ns).
+         * - [TARGET_FPS] = 2000: معدل التحديث والاستيفاء الزمني المستهدف.
+         * - [PERSISTENCE_MS] = 1800ms: مهلة احتفاظ تمنع سقوط القناع أثناء الحركة السريعة.
          */
         const val SCAN_RATE_HZ = SharedMotionTracker.SCAN_RATE_HZ
+        const val TARGET_FPS = SharedMotionTracker.TARGET_FPS
+        const val PERSISTENCE_MS = SharedMotionTracker.PERSISTENCE_MS
         const val SCAN_INTERVAL_MS = SharedMotionTracker.SCAN_INTERVAL_MS
         const val SCAN_INTERVAL_NANOS = SharedMotionTracker.SCAN_INTERVAL_NANOS
-        const val TARGET_FPS = SharedMotionTracker.TARGET_FPS
         const val TARGET_FRAME_INTERVAL_MS = SharedMotionTracker.TARGET_FRAME_INTERVAL_MS
+        const val TARGET_SUBFRAME_STEP_MS = SharedMotionTracker.TARGET_SUBFRAME_STEP_MS
         const val TARGET_FRAME_INTERVAL_NANOS = SharedMotionTracker.TARGET_FRAME_INTERVAL_NANOS
 
         const val DEFAULT_SAFETY_PADDING_RATIO = 0.15f
@@ -216,9 +239,9 @@ class PersonMotionTracker(
          * - [VIDEO_MIN_HOLD_GRACE_MS] = 1800ms: الحد الأدنى للاحتفاظ بالهدف حتى مع الحركة السريعة.
          * - [VIDEO_ANTI_FLICKER_GRACE_MS] = 1800ms: مدة التتبع السلس أثناء الحركة السريعة وغباش الحركة.
          * - [VIDEO_OCCLUSION_GRACE_MS] = 1950ms: مدة التتبع عند مرور يد أو التفاف الرأس أو عائق جزئي.
-         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 1800: سقف الخطوات المفقودة حتى عند معدل 1000 Hz.
+         * - [VIDEO_MAX_HOLD_MISSED_FRAMES] = 3600: سقف الخطوات المفقودة حتى عند معدل 2000 Hz.
          */
-        const val VIDEO_MIN_HOLD_GRACE_MS = 1800L
+        const val VIDEO_MIN_HOLD_GRACE_MS = PERSISTENCE_MS
         const val VIDEO_ANTI_FLICKER_GRACE_MS = SharedMotionTracker.TARGET_HOLD_TIMEOUT_MS
         const val VIDEO_OCCLUSION_GRACE_MS = 1950L
         const val VIDEO_MAX_HOLD_MISSED_FRAMES = SharedMotionTracker.TARGET_MAX_HOLD_MISSED_FRAMES
@@ -756,12 +779,40 @@ class VideoTrackFaceCache {
                 }
                 smoothedAnglesByTrackId[track.trackId] = emaAngle
 
-                val dxPx = (targetCenterX - rawNorm.centerX()) * fw
-                val dyPx = (targetCenterY - rawNorm.centerY()) * fh
+                // Keep freshly detected frames locked dead-center on the true face position (with subtle
+                // forward lead during rapid motion, and tiny jitter damping only when nearly stationary)
+                // so the mask never lags behind moving faces.
+                val prevCached = cachedByTrackId[track.trackId]
+                val speedNorm = hypot(track.velocityX.toDouble(), track.velocityY.toDouble()).toFloat()
+                val jitterDx = if (prevCached != null &&
+                    prevCached.frameWidth == frameWidth &&
+                    prevCached.frameHeight == frameHeight &&
+                    speedNorm < 0.008f
+                ) {
+                    val deltaRawX = rawNorm.centerX() - prevCached.rawNormBounds.centerX()
+                    val deltaRawY = rawNorm.centerY() - prevCached.rawNormBounds.centerY()
+                    if (hypot(deltaRawX.toDouble(), deltaRawY.toDouble()) < 0.008) {
+                        (-deltaRawX * 0.45f * fw) to (-deltaRawY * 0.45f * fh)
+                    } else {
+                        0f to 0f
+                    }
+                } else {
+                    0f to 0f
+                }
+                val forwardLeadX = if (speedNorm >= 0.008f) {
+                    (track.velocityX * leadScale * 0.22f).coerceIn(-0.03f, 0.03f) * fw
+                } else {
+                    0f
+                }
+                val forwardLeadY = if (speedNorm >= 0.008f) {
+                    (track.velocityY * leadScale * 0.22f).coerceIn(-0.025f, 0.025f) * fh
+                } else {
+                    0f
+                }
                 val aligned = translateFaceRegion(
                     region = rawRegion,
-                    dxPx = dxPx,
-                    dyPx = dyPx,
+                    dxPx = jitterDx.first + forwardLeadX,
+                    dyPx = jitterDx.second + forwardLeadY,
                     frameW = fw,
                     frameH = fh,
                     overrideAngleDeg = emaAngle
@@ -778,11 +829,20 @@ class VideoTrackFaceCache {
             } else {
                 val cached = cachedByTrackId[track.trackId]
                 val coastAngle = smoothedAnglesByTrackId[track.trackId] ?: predAngle
-                if (cached != null && cached.frameWidth == frameWidth && cached.frameHeight == frameHeight) {
+                if (cached != null) {
+                    val scaledCached = if (cached.frameWidth == frameWidth && cached.frameHeight == frameHeight) {
+                        cached.region
+                    } else {
+                        scaleFaceRegion(
+                            region = cached.region,
+                            scaleX = fw / cached.frameWidth.coerceAtLeast(1).toFloat(),
+                            scaleY = fh / cached.frameHeight.coerceAtLeast(1).toFloat()
+                        )
+                    }
                     val dxPx = (targetCenterX - cached.anchorNormCenterX) * fw
                     val dyPx = (targetCenterY - cached.anchorNormCenterY) * fh
                     val coasted = translateFaceRegion(
-                        region = cached.region,
+                        region = scaledCached,
                         dxPx = dxPx,
                         dyPx = dyPx,
                         frameW = fw,
@@ -885,6 +945,33 @@ class VideoTrackFaceCache {
             headEulerAngleZ = targetAngle,
             facialFeaturesBounds = region.facialFeaturesBounds?.let(::shiftRect),
             facialFeaturesContour = region.facialFeaturesContour.map(::shiftPt)
+        )
+    }
+
+    private fun scaleFaceRegion(
+        region: DetectedFaceRegion,
+        scaleX: Float,
+        scaleY: Float
+    ): DetectedFaceRegion {
+        if (abs(scaleX - 1f) < 0.01f && abs(scaleY - 1f) < 0.01f) return region
+        fun scaleRect(r: RectF): RectF = RectF(
+            r.left * scaleX,
+            r.top * scaleY,
+            r.right * scaleX,
+            r.bottom * scaleY
+        )
+        fun scalePt(p: PointF): PointF = PointF(p.x * scaleX, p.y * scaleY)
+        return region.copy(
+            bounds = scaleRect(region.bounds),
+            faceContour = region.faceContour.map(::scalePt),
+            leftEyeCenter = region.leftEyeCenter?.let(::scalePt),
+            rightEyeCenter = region.rightEyeCenter?.let(::scalePt),
+            rightEyeOuterCorner = region.rightEyeOuterCorner?.let(::scalePt),
+            leftEyeOuterCorner = region.leftEyeOuterCorner?.let(::scalePt),
+            eyeWidth = region.eyeWidth * scaleX,
+            eyeHeight = region.eyeHeight * scaleY,
+            facialFeaturesBounds = region.facialFeaturesBounds?.let(::scaleRect),
+            facialFeaturesContour = region.facialFeaturesContour.map(::scalePt)
         )
     }
 }
