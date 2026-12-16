@@ -353,19 +353,31 @@ private fun ProtectedBrowserPane(
 
     var lastScrollScanTimeMs by remember { mutableStateOf(0L) }
 
-    fun captureAndScanWebView() {
-        if (rendererCrashed) return
+    fun captureAndScanWebView(force: Boolean = false) {
+        if (rendererCrashed || (!force && browserIsScanning)) return
         val wv = webViewRef ?: return
-        if (!wv.isAttachedToWindow || wv.visibility != View.VISIBLE || wv.width <= 0 || wv.height <= 0) return
+        if (!wv.isAttachedToWindow ||
+            wv.windowToken == null ||
+            wv.visibility != View.VISIBLE ||
+            wv.width <= 0 ||
+            wv.height <= 0
+        ) {
+            return
+        }
         val scale = 0.30f
         val bmpW = (wv.width * scale).toInt().coerceAtLeast(160)
         val bmpH = (wv.height * scale).toInt().coerceAtLeast(240)
-        val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
-        val canvas = AndroidCanvas(bmp)
-        canvas.scale(bmpW.toFloat() / wv.width.toFloat(), bmpH.toFloat() / wv.height.toFloat())
-        val drawn = runCatching { wv.draw(canvas) }.isSuccess
+        val bmp = runCatching {
+            Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: return
+
+        val drawn = runCatching {
+            val canvas = AndroidCanvas(bmp)
+            canvas.scale(bmpW.toFloat() / wv.width.toFloat(), bmpH.toFloat() / wv.height.toFloat())
+            wv.draw(canvas)
+        }.isSuccess
         if (!drawn) {
-            bmp.recycle()
+            if (!bmp.isRecycled) bmp.recycle()
             return
         }
         onScanSnapshot(bmp, wv.width, wv.height)
@@ -374,8 +386,8 @@ private fun ProtectedBrowserPane(
     DisposableEffect(lifecycleOwner, webViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE -> webViewRef?.onPause()
-                Lifecycle.Event.ON_RESUME -> webViewRef?.onResume()
+                Lifecycle.Event.ON_PAUSE -> runCatching { webViewRef?.onPause() }
+                Lifecycle.Event.ON_RESUME -> runCatching { webViewRef?.onResume() }
                 else -> Unit
             }
         }
@@ -385,7 +397,7 @@ private fun ProtectedBrowserPane(
 
     LaunchedEffect(autoScanEnabled, scanIntervalMs, webViewRef, rendererCrashed) {
         while (isActive && autoScanEnabled && !rendererCrashed && webViewRef != null) {
-            delay(scanIntervalMs.coerceIn(160L, 300L))
+            delay(scanIntervalMs.coerceIn(220L, 350L))
             captureAndScanWebView()
         }
     }
@@ -494,7 +506,7 @@ private fun ProtectedBrowserPane(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
-                        onClick = { captureAndScanWebView() },
+                        onClick = { captureAndScanWebView(force = true) },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
@@ -568,7 +580,7 @@ private fun ProtectedBrowserPane(
                         factory = { ctx ->
                             WebView(ctx).apply {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+                                    setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                 }
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
@@ -604,7 +616,7 @@ private fun ProtectedBrowserPane(
                                                 if (!rendererCrashed && view === webViewRef && view.isAttachedToWindow) {
                                                     captureAndScanWebView()
                                                 }
-                                            }, 180L)
+                                            }, 220L)
                                         }
                                     }
 
@@ -615,14 +627,16 @@ private fun ProtectedBrowserPane(
                                         if (view === webViewRef) {
                                             webViewRef = null
                                         }
-                                        (view?.parent as? ViewGroup)?.removeView(view)
                                         runCatching {
                                             view?.stopLoading()
+                                            view?.onPause()
+                                            view?.loadUrl("about:blank")
+                                            view?.clearHistory()
+                                            view?.removeAllViews()
+                                            (view?.parent as? ViewGroup)?.removeView(view)
                                             view?.destroy()
                                         }
-                                        val didCrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                                            (detail?.didCrash() == true)
-                                        if (!didCrash && autoRecoveryAttempts < 1) {
+                                        if (autoRecoveryAttempts < 2) {
                                             autoRecoveryAttempts += 1
                                             rendererCrashed = false
                                             webViewEpoch += 1
@@ -636,7 +650,7 @@ private fun ProtectedBrowserPane(
                                     setOnScrollChangeListener { _, _, _, _, _ ->
                                         if (autoScanEnabled && !rendererCrashed && !browserIsScanning) {
                                             val now = System.nanoTime() / 1_000_000L
-                                            if (now - lastScrollScanTimeMs >= 45L) {
+                                            if (now - lastScrollScanTimeMs >= 90L) {
                                                 lastScrollScanTimeMs = now
                                                 captureAndScanWebView()
                                             }
@@ -654,7 +668,10 @@ private fun ProtectedBrowserPane(
                             runCatching {
                                 wv.stopLoading()
                                 wv.onPause()
+                                wv.loadUrl("about:blank")
+                                wv.clearHistory()
                                 wv.removeAllViews()
+                                (wv.parent as? ViewGroup)?.removeView(wv)
                                 wv.destroy()
                             }
                         },

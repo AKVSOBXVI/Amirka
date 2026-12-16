@@ -184,7 +184,10 @@ fun GhaddAlBasarApp(
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
-        viewModel.initializeUnityAds()
+        launch {
+            delay(650L)
+            viewModel.initializeUnityAds()
+        }
         viewModel.uiMessages.collect { message ->
             snackbarHostState.showSnackbar(message)
         }

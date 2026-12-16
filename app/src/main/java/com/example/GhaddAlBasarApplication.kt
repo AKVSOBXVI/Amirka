@@ -27,9 +27,19 @@ class GhaddAlBasarApplication : Application() {
             "variations_seed_new"
         )
 
+        private val TRANSIENT_GPU_CACHE_DIRS = setOf(
+            "GPUCache",
+            "DawnCache",
+            "DawnGraphiteCache",
+            "DawnWebGPUCache",
+            "ShaderCache",
+            "GrShaderCache"
+        )
+
         /**
-         * Removes empty or unsigned Chromium WebView variations seed files before WebView / AdMob
-         * initialization so `variations_seed_loader.cc` does not fail with `Seed missing signature`.
+         * Removes empty or unsigned Chromium WebView variations seed files and stale GPU/shader
+         * caches before WebView / Ads initialization so `variations_seed_loader.cc` and
+         * `aw_browser_terminator.cc` do not fail on stale emulator state.
          */
         fun cleanCorruptedWebViewSeedFiles(context: Context?) {
             val ctx = context ?: return
@@ -59,6 +69,29 @@ class GhaddAlBasarApplication : Application() {
                             stampFile.delete()
                         }
                     }
+                    cleanTransientGpuCachesInside(webViewDir)
+                    val defaultProfileDir = File(webViewDir, "Default")
+                    if (defaultProfileDir.isDirectory) {
+                        cleanTransientGpuCachesInside(defaultProfileDir)
+                    }
+                }
+
+                val webViewCacheDir = ctx.cacheDir?.let { File(it, "WebView") }
+                if (webViewCacheDir != null && webViewCacheDir.isDirectory) {
+                    cleanTransientGpuCachesInside(webViewCacheDir)
+                    val defaultCacheDir = File(webViewCacheDir, "Default")
+                    if (defaultCacheDir.isDirectory) {
+                        cleanTransientGpuCachesInside(defaultCacheDir)
+                    }
+                }
+            }
+        }
+
+        private fun cleanTransientGpuCachesInside(parentDir: File) {
+            for (cacheDirName in TRANSIENT_GPU_CACHE_DIRS) {
+                val target = File(parentDir, cacheDirName)
+                if (target.exists() && target.isDirectory) {
+                    target.deleteRecursively()
                 }
             }
         }

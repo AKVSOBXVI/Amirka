@@ -2934,11 +2934,23 @@ class PersonTrackingAndBlurTest {
         val stamp = java.io.File(webViewDir, "variations_seed_stamp")
         stamp.writeText("12345")
 
+        val gpuCacheDir = java.io.File(webViewDir, "Default/GPUCache")
+        val dawnCacheDir = java.io.File(webViewDir, "Default/DawnCache")
+        val cookiesFile = java.io.File(webViewDir, "Default/Cookies")
+        assertTrue(gpuCacheDir.mkdirs())
+        assertTrue(dawnCacheDir.mkdirs())
+        java.io.File(gpuCacheDir, "index").writeText("corrupt")
+        java.io.File(dawnCacheDir, "shader").writeText("corrupt")
+        cookiesFile.writeText("keep-me")
+
         GhaddAlBasarApplication.cleanCorruptedWebViewSeedFiles(context)
 
         assertFalse("Empty variations_seed must be removed", emptySeed.exists())
         assertFalse("Unsigned variations_seed_new must be removed", unsignedSeed.exists())
         assertFalse("Stamp must be cleared when corrupt seeds are removed", stamp.exists())
+        assertFalse("Transient GPUCache must be cleaned", gpuCacheDir.exists())
+        assertFalse("Transient DawnCache must be cleaned", dawnCacheDir.exists())
+        assertTrue("User Cookies must be preserved", cookiesFile.exists())
 
         // Valid signed seed: field 1 (signature = "sig") + field 2 (country = "US")
         emptySeed.writeBytes(

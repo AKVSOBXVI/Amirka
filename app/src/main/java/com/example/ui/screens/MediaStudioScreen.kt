@@ -1091,8 +1091,12 @@ private fun LiveCameraBlurPreviewBox(
         }
         while (isActive) {
             val (dx, dy) = onSampleSubframeDelta()
-            camSubframeDxNorm = dx
-            camSubframeDyNorm = dy
+            if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
+                kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
+            ) {
+                camSubframeDxNorm = dx
+                camSubframeDyNorm = dy
+            }
             delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         }
     }
@@ -1905,8 +1909,12 @@ private fun LiveTrackedVideoPreviewBox(
         }
         while (isActive) {
             val (dx, dy) = onSampleSubframeDelta()
-            subframeDxNorm = dx
-            subframeDyNorm = dy
+            if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
+                kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
+            ) {
+                subframeDxNorm = dx
+                subframeDyNorm = dy
+            }
             delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         }
     }

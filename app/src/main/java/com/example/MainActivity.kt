@@ -80,7 +80,6 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(Unit) {
-                unityAdsManager.initialize()
                 if (!mountMainContent) {
                     withFrameNanos { }
                     kotlinx.coroutines.delay(80L)
