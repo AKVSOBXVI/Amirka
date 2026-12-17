@@ -546,6 +546,7 @@ fun GhaddAlBasarApp(
                                     onImageSelected = viewModel::loadAndBlurImage,
                                     onClearImagePreview = viewModel::clearImagePreview,
                                     onScanLiveCameraFrame = viewModel::scanLiveCameraFrame,
+                                    onReportLiveCameraFrameTimestamp = viewModel::reportLiveCameraFrameTimestamp,
                                     onResetLiveCameraTracking = viewModel::resetLiveCameraTracking,
                                     canScanLiveCameraFrame = viewModel::canScanLiveCameraFrame,
                                     onSampleLiveCameraSubframeDelta = viewModel::sampleLiveCameraSubframeDelta,
@@ -554,6 +555,7 @@ fun GhaddAlBasarApp(
                                     onCreateShareImageUri = viewModel::createShareImageUri,
                                     onVideoSelected = viewModel::selectVideo,
                                     onScanLiveVideoFrame = viewModel::scanLiveVideoFrame,
+                                    onReportLiveVideoFrameTimestamp = viewModel::reportLiveVideoFrameTimestamp,
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
                                     onSampleLiveVideoSubframeDelta = viewModel::sampleLiveVideoSubframeDelta,
                                     onStartVideoBlur = {

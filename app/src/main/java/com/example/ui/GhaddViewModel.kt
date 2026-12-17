@@ -884,6 +884,12 @@ class GhaddViewModel(
     private var liveCameraConsecutiveEmpty = 0
     @Volatile
     private var liveCameraOverlayAnchorMs = 0L
+    @Volatile
+    private var pendingLiveCameraTimestampMs = -1L
+    private var lastLiveCameraTimestampMs = -1L
+    @Volatile
+    private var pendingLiveVideoTimestampMs = -1L
+    private var lastLiveVideoTimestampMs = -1L
     private var lastBrowserNonEmptyMs = 0L
     private var lastBrowserDetectorRunMs = 0L
     private var lastBrowserInferMs = 0L
@@ -946,6 +952,18 @@ class GhaddViewModel(
         return liveCameraTracker.subframeDeltaSinceNanos(anchor, System.nanoTime())
     }
 
+    fun reportLiveVideoFrameTimestamp(timestampMs: Long) {
+        if (timestampMs >= 0L) {
+            pendingLiveVideoTimestampMs = timestampMs
+        }
+    }
+
+    fun reportLiveCameraFrameTimestamp(timestampMs: Long) {
+        if (timestampMs >= 0L) {
+            pendingLiveCameraTimestampMs = timestampMs
+        }
+    }
+
     fun resetLiveCameraTracking() {
         liveCameraTracker.reset()
         liveCameraFaceCache.reset()
@@ -954,6 +972,8 @@ class GhaddViewModel(
         liveCameraGenderStabilizer.clear()
         detector.resetTrackingState()
         liveCameraOverlayAnchorMs = 0L
+        pendingLiveCameraTimestampMs = -1L
+        lastLiveCameraTimestampMs = -1L
         lastLiveCameraNonEmptyMs = 0L
         lastLiveCameraDetectorRunMs = 0L
         liveCameraConsecutiveSkips = 0
@@ -971,9 +991,13 @@ class GhaddViewModel(
             frameBitmap.recycle()
             return
         }
+        val capturedFrameTsMs = pendingLiveCameraTimestampMs
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
+                if (capturedFrameTsMs >= 0L) {
+                    lastLiveCameraTimestampMs = capturedFrameTsMs
+                }
                 val activeSettings = settings.value
                 val absenceFrames = activeSettings.effectiveAbsenceConfirmFrames
                 val ttlMs = activeSettings.effectiveStaleBoxTtlMs
@@ -1297,6 +1321,8 @@ class GhaddViewModel(
         liveVideoGenderStabilizer.clear()
         detector.resetTrackingState()
         liveVideoOverlayAnchorMs = 0L
+        pendingLiveVideoTimestampMs = -1L
+        lastLiveVideoTimestampMs = -1L
         lastLiveNonEmptyMs = 0L
         lastLiveDetectorRunMs = 0L
         liveConsecutiveSkips = 0
@@ -1313,9 +1339,25 @@ class GhaddViewModel(
             return
         }
         isLiveVideoScanning = true
+        val capturedFrameTsMs = pendingLiveVideoTimestampMs
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
+                val prevTsMs = lastLiveVideoTimestampMs
+                if (capturedFrameTsMs >= 0L) {
+                    if (prevTsMs >= 0L && capturedFrameTsMs + 300L < prevTsMs) {
+                        // Video looped or sought backwards cleanly reset stale tracks
+                        liveVideoTracker.reset()
+                        liveVideoFaceCache.reset()
+                        liveVideoHaloTracker.reset()
+                        liveVideoSceneAnalyzer.reset()
+                        liveVideoGenderStabilizer.clear()
+                        detector.resetTrackingState()
+                        _liveVideoRegions.value = emptyList()
+                        _liveVideoOverlayBitmap.value = null
+                    }
+                    lastLiveVideoTimestampMs = capturedFrameTsMs
+                }
                 val activeSettings = settings.value
                 val absenceFrames = activeSettings.effectiveAbsenceConfirmFrames
                 val ttlMs = activeSettings.effectiveStaleBoxTtlMs

@@ -673,11 +673,27 @@ class PersonDetectorEngine(
                         val spatialMatchesTarget = streamMode &&
                             spatialSeed?.genderState?.latchedGender == expectedTargetGender &&
                             (spatialSeed.genderState.confirmedFrames >= 1)
+                        val priorLockedTarget =
+                            (prevGenderState?.latchedGender == expectedTargetGender && prevGenderState.confirmedFrames >= 2) ||
+                                (spatialSeed?.genderState?.latchedGender == expectedTargetGender && spatialSeed.genderState.confirmedFrames >= 2)
                         val matchesTrackMomentum = streamMode &&
                             !confirmedOppositeGender &&
                             (overlapsActiveTrack || spatialMatchesTarget)
-                        if (matchesTrackMomentum && resolvedRegion.gender == expectedTargetGender) {
-                            acceptedRegions.add(resolvedRegion)
+                        val preserveTransientBlurLock = matchesTrackMomentum &&
+                            resolvedRegion.gender == DetectedGender.UNKNOWN &&
+                            priorLockedTarget
+                        if (matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) {
+                            val acceptedLockedRegion = if (preserveTransientBlurLock) {
+                                resolvedRegion.copy(
+                                    gender = expectedTargetGender,
+                                    femaleConfidence = prevGenderState?.emaFemaleConf
+                                        ?: spatialSeed?.genderState?.emaFemaleConf
+                                        ?: if (expectedTargetGender == DetectedGender.FEMALE) minFemConf else maxFemForMale
+                                )
+                            } else {
+                                resolvedRegion
+                            }
+                            acceptedRegions.add(acceptedLockedRegion)
                             if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                                 hasAmbiguousFemaleFallback = true
                             }

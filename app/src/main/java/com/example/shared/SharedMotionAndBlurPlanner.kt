@@ -31,30 +31,36 @@ data class SharedTrackedRegion(
             SharedMotionTracker.TARGET_SUBFRAME_STEP_MS,
             60f
         )
-        return if (framesMissed == 0 && elapsedMs <= windowMs) {
+        val leadFactor = if (framesMissed == 0) 0.72f else 0f
+        val leadCapSec = windowMs / 1000f
+        return if (elapsedMs <= windowMs) {
             val t = (elapsedMs / windowMs).coerceIn(0f, 1f)
-            // C1 Hermite Smoothstep interpolation for 2000 FPS sub-millisecond motion between scans
+            // C1 Hermite Smoothstep + continuous forward velocity lead for 2000 Hz sub-millisecond tracking
             val smoothT = t * t * (3f - 2f * t)
-            val l = prevBounds.left + (bounds.left - prevBounds.left) * smoothT
-            val top = prevBounds.top + (bounds.top - prevBounds.top) * smoothT
-            val r = prevBounds.right + (bounds.right - prevBounds.right) * smoothT
-            val b = prevBounds.bottom + (bounds.bottom - prevBounds.bottom) * smoothT
-            val safeL = l.coerceIn(0f, 1f)
-            val safeT = top.coerceIn(0f, 1f)
+            val elapsedSec = elapsedMs / 1000f
+            val fwdX = velocityPerSecX * elapsedSec * leadFactor * smoothT
+            val fwdY = velocityPerSecY * elapsedSec * leadFactor * smoothT
+            val w = prevBounds.width + (bounds.width - prevBounds.width) * smoothT
+            val h = prevBounds.height + (bounds.height - prevBounds.height) * smoothT
+            val maxL = (1f - w).coerceAtLeast(0f)
+            val maxT = (1f - h).coerceAtLeast(0f)
+            val l = (prevBounds.left + (bounds.left - prevBounds.left) * smoothT + fwdX).coerceIn(0f, maxL)
+            val top = (prevBounds.top + (bounds.top - prevBounds.top) * smoothT + fwdY).coerceIn(0f, maxT)
             NormRect(
-                left = safeL,
-                top = safeT,
-                right = r.coerceIn(safeL, 1f),
-                bottom = b.coerceIn(safeT, 1f)
+                left = l,
+                top = top,
+                right = (l + w).coerceIn(l, 1f),
+                bottom = (top + h).coerceIn(top, 1f)
             )
         } else {
-            val extraSec = ((elapsedMs - if (framesMissed == 0) windowMs else 0f) / 1000f)
-                .coerceIn(0f, 1.85f)
-            val damping = exp((-extraSec * 2.2f).toDouble()).toFloat()
+            val extraSec = ((elapsedMs - windowMs) / 1000f).coerceIn(0f, 1.85f)
+            val damping = exp((-extraSec * 1.65f).toDouble()).toFloat()
             val w = bounds.width
             val h = bounds.height
-            val shiftX = (velocityPerSecX * extraSec * damping).coerceIn(-0.24f, 0.24f)
-            val shiftY = (velocityPerSecY * extraSec * damping).coerceIn(-0.20f, 0.20f)
+            val baseLeadX = velocityPerSecX * leadCapSec * leadFactor
+            val baseLeadY = velocityPerSecY * leadCapSec * leadFactor
+            val shiftX = (baseLeadX + velocityPerSecX * extraSec * damping).coerceIn(-0.28f, 0.28f)
+            val shiftY = (baseLeadY + velocityPerSecY * extraSec * damping).coerceIn(-0.24f, 0.24f)
             val l = (bounds.left + shiftX).coerceIn(0f, (1f - w).coerceAtLeast(0f))
             val top = (bounds.top + shiftY).coerceIn(0f, (1f - h).coerceAtLeast(0f))
             NormRect(

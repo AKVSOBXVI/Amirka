@@ -170,6 +170,8 @@ fun ProtectionShieldScreen(
     canScanLiveVideoFrame: () -> Boolean = { true },
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
+    onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -272,7 +274,9 @@ fun ProtectionShieldScreen(
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame,
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
-                        onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta
+                        onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta,
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
+                        onReportLiveVideoFrameTimestamp = onReportLiveVideoFrameTimestamp
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(

@@ -28,7 +28,9 @@ data class TrackedPersonRegion(
     val velocityX: Float,
     val velocityY: Float,
     val framesMissed: Int = 0,
-    val lastSeenElapsedMs: Long = 0L
+    val lastSeenElapsedMs: Long = 0L,
+    val velocityPerSecX: Float = 0f,
+    val velocityPerSecY: Float = 0f
 ) {
     fun predictedBounds(leadScale: Float = 0.65f, padRatio: Float = 0.18f): RectF {
         val padW = bounds.width() * padRatio
@@ -208,7 +210,9 @@ class PersonMotionTracker(
         velocityX = velocityX,
         velocityY = velocityY,
         framesMissed = framesMissed,
-        lastSeenElapsedMs = lastSeenElapsedMs
+        lastSeenElapsedMs = lastSeenElapsedMs,
+        velocityPerSecX = velocityPerSecX,
+        velocityPerSecY = velocityPerSecY
     )
 
     companion object {

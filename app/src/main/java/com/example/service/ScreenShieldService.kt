@@ -43,6 +43,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -152,8 +153,8 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 26.0f)
-    private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 28.0f)
+    private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+    private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 34.0f)
 
     private fun reconfigureTrackersForSettings(s: AppSettings) {
         val absenceFrames = maxOf(s.effectiveAbsenceConfirmFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES)
@@ -334,7 +335,7 @@ class ScreenShieldService : Service() {
         screenDensity = metrics.densityDpi
 
         val maxSide = max(screenWidth, screenHeight).toFloat()
-        val scale = (640f / maxSide).coerceAtMost(1f)
+        val scale = (540f / maxSide).coerceAtMost(1f)
         captureWidth = ((screenWidth * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
         captureHeight = ((screenHeight * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
     }
@@ -573,6 +574,8 @@ class ScreenShieldService : Service() {
                         }
                         val heldNorm = held.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
                         val heldVel = held.map { it.velocityX to it.velocityY }
+                        val heldVelPerSec = held.map { it.velocityPerSecX to it.velocityPerSecY }
+                        val heldTrackIds = held.map { it.trackId }
                         activeNormalizedRegions = heldNorm
                         val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
                         val staticEffectiveIntensity = if (styleChangedOnStatic && !isSolidStyle) {
@@ -605,7 +608,7 @@ class ScreenShieldService : Service() {
                         } else {
                             null
                         }
-                        if (styleChangedOnStatic || shouldSmartSkipForLoad) {
+                        if (styleChangedOnStatic || shouldSmartSkipForLoad || hasMovingTrack) {
                             lastRenderedStyle = activeSettings.blurStyle
                             lastRenderedIntensity = staticEffectiveIntensity
                             lastRenderedGrayscale = activeSettings.grayscaleBlur
@@ -628,8 +631,11 @@ class ScreenShieldService : Service() {
                                         styledBitmap = refreshedStyled,
                                         keepExistingBitmapIfNull = !isSolidStyle && refreshedStyled == null,
                                         normalizedVelocities = heldVel,
+                                        normalizedVelocitiesPerSec = heldVelPerSec,
+                                        trackIds = heldTrackIds,
                                         watchdogTtlMs = uiWatchdogTtlMs,
-                                        keepExistingContours = !isBand
+                                        keepExistingContours = !isBand,
+                                        keepExistingAngles = isBand
                                     )
                                 }
                             }
@@ -757,9 +763,14 @@ class ScreenShieldService : Service() {
                     }
 
                     val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
+                    val hasRemainingTracks = motionTracker.currentTracks().isNotEmpty()
                     val backgroundDepartureConfirmed = extracted.normalizedBounds.isEmpty() &&
                         !foregroundOcclusionConfirmed &&
-                        (diff.backgroundScrollDelta >= 12f || rejectedNormBounds.isNotEmpty())
+                        ((!hasRemainingTracks && diff.backgroundScrollDelta >= 18f) ||
+                            (!hasRemainingTracks && rejectedNormBounds.isNotEmpty()) ||
+                            (!activeSettings.immediateClearOnAbsence &&
+                                consecutiveEmptyDetectorScans >= 12 &&
+                                diff.backgroundScrollDelta >= 28f))
 
                     val trackingInputBounds = if (extracted.normalizedBounds.isNotEmpty()) {
                         extracted.normalizedBounds
@@ -805,12 +816,17 @@ class ScreenShieldService : Service() {
                     } else {
                         emptyList()
                     }
+                    val velocitiesPerSec = if (predictedNorm.size == tracked.size) {
+                        tracked.map { it.velocityPerSecX to it.velocityPerSecY }
+                    } else {
+                        emptyList()
+                    }
+                    val trackIds = tracked.map { it.trackId }
 
-                    val activeWatchdogMs = when {
-                        persistence.heldByOcclusion -> 1950L
-                        persistence.heldByAntiFlicker -> 1850L
-                        activeSettings.immediateClearOnAbsence -> 280L
-                        else -> 480L
+                    val activeWatchdogMs = if (activeSettings.immediateClearOnAbsence) {
+                        320L
+                    } else {
+                        maxOf(PERSISTENCE_MS + 150L, 1950L)
                     }
 
                     val shouldRenderBlurLayer = predictedNorm.isNotEmpty()
@@ -880,6 +896,8 @@ class ScreenShieldService : Service() {
                                 grayscaleBlur = lastRenderedGrayscale,
                                 styledBitmap = styledLayer,
                                 normalizedVelocities = velocities,
+                                normalizedVelocitiesPerSec = velocitiesPerSec,
+                                trackIds = trackIds,
                                 watchdogTtlMs = activeWatchdogMs,
                                 normalizedContours = normalizedContours
                             )
@@ -895,10 +913,10 @@ class ScreenShieldService : Service() {
 
                     val targetPeriodMs = when (activeSettings.powerProfile) {
                         PowerProfile.HIGH_PRECISION -> SCAN_INTERVAL_MS
-                        PowerProfile.BALANCED -> 6L
-                        PowerProfile.BATTERY_SAVER -> 12L
+                        PowerProfile.BALANCED -> 4L
+                        PowerProfile.BATTERY_SAVER -> 8L
                     }
-                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(SCAN_INTERVAL_MS, 12L)
+                    val remainingDelay = (targetPeriodMs - elapsed).coerceIn(SCAN_INTERVAL_MS, 8L)
                     delay(remainingDelay)
                 }
             } finally {
@@ -1614,11 +1632,18 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
     private val baseTargetRectPool = mutableListOf<RectF>()
     private val displayRectPool = mutableListOf<RectF>()
+    private val prevDisplaySnapshot = mutableListOf<RectF>()
+    private val prevTrackIdSnapshot = mutableListOf<Int>()
+    private val prevAngleSnapshot = mutableListOf<Float>()
+    private val trackIdPool = mutableListOf<Int>()
     private val velocityXPool = mutableListOf<Float>()
     private val velocityYPool = mutableListOf<Float>()
+    private val velocityPerSecXPool = mutableListOf<Float>()
+    private val velocityPerSecYPool = mutableListOf<Float>()
+    private val targetAnglePool = mutableListOf<Float>()
+    private val displayAnglePool = mutableListOf<Float>()
     private var activeRectCount = 0
 
-    private var targetAngles: List<Float> = emptyList()
     private var targetNormalizedContours: List<List<PointF>> = emptyList()
     private var isBandMode: Boolean = false
     private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
@@ -1640,10 +1665,21 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private val renderScratch = ShieldOverlayRenderer.OverlayRenderScratch()
 
     private var lastConfirmedUiMs: Long = 0L
+    private var lastConfirmedNanos: Long = 0L
     private var lastStepUptimeNanos: Long = 0L
     private var activeWatchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS
+    private var vsyncScheduled = false
 
-    private val animTick = Runnable { stepLerpAndInvalidate() }
+    private val choreographer: Choreographer? = runCatching { Choreographer.getInstance() }.getOrNull()
+    private val vsyncCallback = Choreographer.FrameCallback { frameTimeNanos ->
+        vsyncScheduled = false
+        stepLerpAndInvalidate(frameTimeNanos)
+    }
+    private val animTick = Runnable {
+        vsyncScheduled = false
+        stepLerpAndInvalidate(System.nanoTime())
+    }
+
     private val staleWatchdogRunnable = object : Runnable {
         override fun run() {
             if (activeRectCount <= 0) return
@@ -1654,6 +1690,23 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 postDelayed(this, OVERLAY_WATCHDOG_CHECK_MS)
             }
         }
+    }
+
+    private fun scheduleNextAnimFrame() {
+        if (vsyncScheduled || activeRectCount <= 0) return
+        vsyncScheduled = true
+        val ch = choreographer
+        if (ch != null) {
+            ch.postFrameCallback(vsyncCallback)
+        } else {
+            postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
+        }
+    }
+
+    private fun cancelAnimFrame() {
+        vsyncScheduled = false
+        choreographer?.removeFrameCallback(vsyncCallback)
+        removeCallbacks(animTick)
     }
 
     fun touchHeartbeat() {
@@ -1672,9 +1725,12 @@ private class ShieldOverlayView(context: Context) : View(context) {
         styledBitmap: Bitmap?,
         keepExistingBitmapIfNull: Boolean = false,
         normalizedVelocities: List<Pair<Float, Float>> = emptyList(),
+        normalizedVelocitiesPerSec: List<Pair<Float, Float>> = emptyList(),
+        trackIds: List<Int> = emptyList(),
         watchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS,
         normalizedContours: List<List<PointF>> = emptyList(),
-        keepExistingContours: Boolean = false
+        keepExistingContours: Boolean = false,
+        keepExistingAngles: Boolean = false
     ) {
         if (!keepExistingBitmapIfNull || styledBitmap != null) {
             val oldBitmap = this.styledBitmap
@@ -1684,27 +1740,88 @@ private class ShieldOverlayView(context: Context) : View(context) {
             }
         }
 
+        val prevCount = activeRectCount
+        prevDisplaySnapshot.clear()
+        prevTrackIdSnapshot.clear()
+        prevAngleSnapshot.clear()
+        for (i in 0 until prevCount) {
+            prevDisplaySnapshot.add(RectF(displayRectPool[i]))
+            prevTrackIdSnapshot.add(trackIdPool[i])
+            prevAngleSnapshot.add(displayAnglePool[i])
+        }
+
         val newCount = normalizedRects.size
         while (baseTargetRectPool.size < newCount) baseTargetRectPool.add(RectF())
         while (displayRectPool.size < newCount) displayRectPool.add(RectF())
+        while (trackIdPool.size < newCount) trackIdPool.add(-1)
         while (velocityXPool.size < newCount) velocityXPool.add(0f)
         while (velocityYPool.size < newCount) velocityYPool.add(0f)
+        while (velocityPerSecXPool.size < newCount) velocityPerSecXPool.add(0f)
+        while (velocityPerSecYPool.size < newCount) velocityPerSecYPool.add(0f)
+        while (targetAnglePool.size < newCount) targetAnglePool.add(0f)
+        while (displayAnglePool.size < newCount) displayAnglePool.add(0f)
 
+        val usedPrev = BooleanArray(prevCount)
         for (i in 0 until newCount) {
-            baseTargetRectPool[i].set(normalizedRects[i])
-            if (i < normalizedVelocities.size) {
-                velocityXPool[i] = normalizedVelocities[i].first
-                velocityYPool[i] = normalizedVelocities[i].second
+            val targetRect = normalizedRects[i]
+            baseTargetRectPool[i].set(targetRect)
+
+            val tid = trackIds.getOrElse(i) { -1 }
+            trackIdPool[i] = tid
+
+            val vPair = normalizedVelocities.getOrNull(i)
+            val vx = vPair?.first ?: 0f
+            val vy = vPair?.second ?: 0f
+            velocityXPool[i] = vx
+            velocityYPool[i] = vy
+
+            val vSecPair = normalizedVelocitiesPerSec.getOrNull(i)
+            velocityPerSecXPool[i] = vSecPair?.first ?: (vx * 30f)
+            velocityPerSecYPool[i] = vSecPair?.second ?: (vy * 30f)
+
+            val inAngle = anglesDeg.getOrElse(i) { 0f }
+
+            // Match existing smoothly displayed overlay rect/angle by trackId first, then spatial proximity,
+            // so adding/dropping another face never causes active masks to snap or jump!
+            var matchedPrevIdx = -1
+            if (tid >= 0) {
+                for (p in 0 until prevCount) {
+                    if (!usedPrev[p] && prevTrackIdSnapshot[p] == tid) {
+                        matchedPrevIdx = p
+                        break
+                    }
+                }
+            }
+            if (matchedPrevIdx < 0 && prevCount > 0) {
+                var bestDist = 0.30f
+                for (p in 0 until prevCount) {
+                    if (usedPrev[p]) continue
+                    val prev = prevDisplaySnapshot[p]
+                    val dx = prev.centerX() - targetRect.centerX()
+                    val dy = prev.centerY() - targetRect.centerY()
+                    val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                    if (dist < bestDist) {
+                        bestDist = dist
+                        matchedPrevIdx = p
+                    }
+                }
+            }
+
+            if (matchedPrevIdx >= 0) {
+                usedPrev[matchedPrevIdx] = true
+                displayRectPool[i].set(prevDisplaySnapshot[matchedPrevIdx])
+                val prevAng = prevAngleSnapshot[matchedPrevIdx]
+                displayAnglePool[i] = prevAng
+                targetAnglePool[i] = if (keepExistingAngles) prevAng else inAngle
             } else {
-                velocityXPool[i] = 0f
-                velocityYPool[i] = 0f
+                displayRectPool[i].set(targetRect)
+                targetAnglePool[i] = inAngle
+                displayAnglePool[i] = inAngle
             }
         }
 
-        val countChanged = activeRectCount != newCount
         activeRectCount = newCount
-        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 2100L)
-        targetAngles = anglesDeg
+        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 2200L)
         if (!keepExistingContours) {
             targetNormalizedContours = normalizedContours
         }
@@ -1716,9 +1833,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         if (activeRectCount == 0) {
             lastConfirmedUiMs = 0L
+            lastConfirmedNanos = 0L
             lastStepUptimeNanos = 0L
             targetNormalizedContours = emptyList()
-            removeCallbacks(animTick)
+            cancelAnimFrame()
             removeCallbacks(staleWatchdogRunnable)
             val old = this.styledBitmap
             this.styledBitmap = null
@@ -1729,32 +1847,28 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         lastConfirmedUiMs = SystemClock.uptimeMillis()
         val nowNanos = System.nanoTime()
-        lastStepUptimeNanos = nowNanos
+        lastConfirmedNanos = nowNanos
+        if (lastStepUptimeNanos <= 0L) {
+            lastStepUptimeNanos = nowNanos
+        }
         removeCallbacks(staleWatchdogRunnable)
         postDelayed(staleWatchdogRunnable, OVERLAY_WATCHDOG_CHECK_MS)
 
-        if (countChanged) {
-            for (i in 0 until activeRectCount) {
-                displayRectPool[i].set(baseTargetRectPool[i])
-            }
-        } else {
-            stepLerpTowardTargets(lastConfirmedUiMs, nowNanos)
-        }
-
+        stepLerpTowardTargets(lastConfirmedUiMs, nowNanos)
         invalidate()
-        removeCallbacks(animTick)
-        postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
+        scheduleNextAnimFrame()
     }
 
     fun clearOverlay() {
         activeRectCount = 0
         lastConfirmedUiMs = 0L
+        lastConfirmedNanos = 0L
         lastStepUptimeNanos = 0L
         targetNormalizedContours = emptyList()
         val old = styledBitmap
         styledBitmap = null
         if (old != null && !old.isRecycled) old.recycle()
-        removeCallbacks(animTick)
+        cancelAnimFrame()
         removeCallbacks(staleWatchdogRunnable)
         invalidate()
     }
@@ -1765,66 +1879,76 @@ private class ShieldOverlayView(context: Context) : View(context) {
     }
 
     companion object {
-        private const val DEFAULT_OVERLAY_WATCHDOG_TTL_MS = 180L
+        private const val DEFAULT_OVERLAY_WATCHDOG_TTL_MS = 1950L
         private const val OVERLAY_WATCHDOG_CHECK_MS = 50L
     }
 
-    private fun stepLerpAndInvalidate() {
+    private fun stepLerpAndInvalidate(frameTimeNanos: Long) {
         if (activeRectCount == 0) return
         val now = SystemClock.uptimeMillis()
-        val nowNanos = System.nanoTime()
-        val keepAnimating = stepLerpTowardTargets(now, nowNanos)
+        val keepAnimating = stepLerpTowardTargets(now, frameTimeNanos)
         invalidate()
         if (keepAnimating) {
-            postDelayed(animTick, ScreenShieldService.SCAN_INTERVAL_MS)
+            scheduleNextAnimFrame()
         }
     }
 
     private fun stepLerpTowardTargets(nowUptimeMs: Long, nowNanos: Long = System.nanoTime()): Boolean {
         var anySignificantDelta = false
-        val sinceConfirmMs = (nowUptimeMs - lastConfirmedUiMs).coerceAtLeast(0L)
+        val sinceConfirmMs = if (lastConfirmedNanos > 0L) {
+            ((nowNanos - lastConfirmedNanos).coerceAtLeast(0L) / 1_000_000f)
+        } else {
+            (nowUptimeMs - lastConfirmedUiMs).coerceAtLeast(0L).toFloat()
+        }
         val dtMs = if (lastStepUptimeNanos > 0L) {
-            ((nowNanos - lastStepUptimeNanos).coerceIn(500_000L, 32_000_000L) / 1_000_000.0)
+            ((nowNanos - lastStepUptimeNanos).coerceIn(ScreenShieldService.SCAN_INTERVAL_NANOS, 34_000_000L) / 1_000_000.0)
         } else {
             PersonMotionTracker.TARGET_SUBFRAME_STEP_MS.toDouble()
         }
         lastStepUptimeNanos = nowNanos
 
-        val extrapScale = if (sinceConfirmMs <= 120L) {
-            (sinceConfirmMs.toFloat() / 24f).coerceIn(0f, 1.35f) * 0.55f
-        } else {
-            0.55f
-        }
-        val canExtrapolateMore = sinceConfirmMs <= 110L
-        // Frame-rate independent exponential smoothing tuned for 2000 Hz (0.5ms) sub-millisecond cadence
-        val subAlpha = (1.0 - Math.exp((-dtMs / 10.0))).toFloat().coerceIn(0.05f, 0.96f)
+        // Continuous physical velocity prediction & exponential damping all the way across PERSISTENCE_MS (1800ms)
+        val coastSec = (sinceConfirmMs / 1000f).coerceIn(0f, (activeWatchdogTtlMs / 1000f))
+        val damping = kotlin.math.exp((-coastSec * 1.55).toDouble()).toFloat()
+        val canCoast = sinceConfirmMs <= activeWatchdogTtlMs.toFloat()
+
+        // Smooth frame-rate-independent interpolation (tau = 16ms) with 0.5ms nanosecond step precision;
+        // never snaps/jumps even across large rapid displacements!
+        val posAlpha = (1.0 - kotlin.math.exp(-dtMs / 16.0)).toFloat().coerceIn(0.03f, 0.92f)
+        val angleAlpha = (1.0 - kotlin.math.exp(-dtMs / 24.0)).toFloat().coerceIn(0.03f, 0.85f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]
             val base = baseTargetRectPool[i]
-            val vx = velocityXPool[i]
-            val vy = velocityYPool[i]
-            val shiftX = vx * extrapScale
-            val shiftY = vy * extrapScale
-            val dstL = (base.left + shiftX).coerceIn(0f, 1f)
-            val dstT = (base.top + shiftY).coerceIn(0f, 1f)
-            val dstR = (base.right + shiftX).coerceIn(dstL, 1f)
-            val dstB = (base.bottom + shiftY).coerceIn(dstT, 1f)
+            val vxSec = velocityPerSecXPool[i]
+            val vySec = velocityPerSecYPool[i]
+            val shiftX = (vxSec * coastSec * damping).coerceIn(-0.32f, 0.32f)
+            val shiftY = (vySec * coastSec * damping).coerceIn(-0.26f, 0.26f)
+            val bw = base.width()
+            val bh = base.height()
+            val dstL = (base.left + shiftX).coerceIn(0f, (1f - bw).coerceAtLeast(0f))
+            val dstT = (base.top + shiftY).coerceIn(0f, (1f - bh).coerceAtLeast(0f))
+            val dstR = (dstL + bw).coerceIn(dstL, 1f)
+            val dstB = (dstT + bh).coerceIn(dstT, 1f)
 
             val delta = max(
                 max(abs(dstL - cur.left), abs(dstR - cur.right)),
                 max(abs(dstT - cur.top), abs(dstB - cur.bottom))
             )
-            if (delta > 0.0012f || (canExtrapolateMore && (abs(vx) > 0.003f || abs(vy) > 0.003f))) {
+            val targetAng = targetAnglePool[i]
+            val curAng = displayAnglePool[i]
+            val angDiff = abs(targetAng - curAng)
+            val speedMag = abs(vxSec) + abs(vySec)
+            if (delta > 0.0008f || angDiff > 0.25f || (canCoast && speedMag > 0.02f)) {
                 anySignificantDelta = true
             }
-            val factor = if (delta >= 0.06f) 1.0f else subAlpha
             cur.set(
-                cur.left + (dstL - cur.left) * factor,
-                cur.top + (dstT - cur.top) * factor,
-                cur.right + (dstR - cur.right) * factor,
-                cur.bottom + (dstB - cur.bottom) * factor
+                cur.left + (dstL - cur.left) * posAlpha,
+                cur.top + (dstT - cur.top) * posAlpha,
+                cur.right + (dstR - cur.right) * posAlpha,
+                cur.bottom + (dstB - cur.bottom) * posAlpha
             )
+            displayAnglePool[i] = curAng + (targetAng - curAng) * angleAlpha
         }
         return anySignificantDelta
     }
@@ -1869,7 +1993,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 (n.right * vw).coerceIn(0f, vw),
                 (n.bottom * vh).coerceIn(0f, vh)
             )
-            val angle = if (i < targetAngles.size) targetAngles[i] else 0f
+            val angle = displayAnglePool[i]
             val normContour = if (!isBandMode && i < targetNormalizedContours.size) targetNormalizedContours[i] else emptyList()
             val screenContour = if (normContour.size >= 6) {
                 val shiftX = n.centerX() - baseN.centerX()

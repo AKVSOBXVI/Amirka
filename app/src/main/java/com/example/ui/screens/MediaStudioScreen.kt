@@ -87,6 +87,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -167,6 +168,8 @@ fun MediaStudioScreen(
     canScanLiveVideoFrame: () -> Boolean = { true },
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
+    onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -383,7 +386,8 @@ fun MediaStudioScreen(
                         onBlurImageHandsChange = onBlurImageHandsChange,
                         onBlurImageLegsChange = onBlurImageLegsChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
-                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -438,7 +442,8 @@ fun MediaStudioScreen(
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame,
-                        onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta
+                        onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta,
+                        onReportLiveVideoFrameTimestamp = onReportLiveVideoFrameTimestamp
                     )
                 }
             }
@@ -509,7 +514,8 @@ private fun PhotoStudioContent(
     onBlurImageHandsChange: (Boolean) -> Unit,
     onBlurImageLegsChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
-    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
+    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {}
 ) {
     if (isExpandedScreen) {
         Row(
@@ -540,7 +546,8 @@ private fun PhotoStudioContent(
                         onSaveImage = onSaveImage,
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
                         onReopenLiveCamera = onReopenLiveCamera,
-                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
                     )
                 }
             }
@@ -614,7 +621,8 @@ private fun PhotoStudioContent(
                         onSaveImage = onSaveImage,
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
                         onReopenLiveCamera = onReopenLiveCamera,
-                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta
+                        onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
                     )
                 }
             item {
@@ -667,7 +675,8 @@ private fun PhotoPreviewPane(
     onSaveImage: () -> Unit,
     onCaptureCameraPhoto: (Bitmap) -> Unit,
     onReopenLiveCamera: () -> Unit,
-    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
+    onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {}
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -713,7 +722,8 @@ private fun PhotoPreviewPane(
                 onResetTracking = onResetLiveCameraTracking,
                 onCapturePhoto = onCaptureCameraPhoto,
                 onClose = onToggleLiveCamera,
-                onSampleSubframeDelta = onSampleLiveCameraSubframeDelta
+                onSampleSubframeDelta = onSampleLiveCameraSubframeDelta,
+                onReportFrameTimestamp = onReportLiveCameraFrameTimestamp
             )
             return@Column
         }
@@ -1063,7 +1073,8 @@ private fun LiveCameraBlurPreviewBox(
     onResetTracking: () -> Unit,
     onCapturePhoto: (Bitmap) -> Unit,
     onClose: () -> Unit,
-    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
+    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportFrameTimestamp: (Long) -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1090,14 +1101,15 @@ private fun LiveCameraBlurPreviewBox(
             return@LaunchedEffect
         }
         while (isActive) {
-            val (dx, dy) = onSampleSubframeDelta()
-            if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
-                kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
-            ) {
-                camSubframeDxNorm = dx
-                camSubframeDyNorm = dy
+            withFrameNanos {
+                val (dx, dy) = onSampleSubframeDelta()
+                if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
+                    kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
+                ) {
+                    camSubframeDxNorm = dx
+                    camSubframeDyNorm = dy
+                }
             }
-            delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         }
     }
 
@@ -1187,6 +1199,7 @@ private fun LiveCameraBlurPreviewBox(
                                             if (!disposed) previewAspectRatio = ratio
                                         }
                                     }
+                                    onReportFrameTimestamp(imageProxy.imageInfo.timestamp / 1_000_000L)
                                     onScanFrame(oriented)
                                 } else {
                                     oriented.recycle()
@@ -1496,7 +1509,8 @@ private fun VideoStudioContent(
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
     canScanLiveVideoFrame: () -> Boolean = { true },
-    onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
+    onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportLiveVideoFrameTimestamp: (Long) -> Unit = {}
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1636,14 +1650,15 @@ private fun VideoStudioContent(
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
                                 maxCaptureSide = when (settings.powerProfile) {
-                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 840
-                                    com.example.domain.model.PowerProfile.BALANCED -> 680
-                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 520
+                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 640
+                                    com.example.domain.model.PowerProfile.BALANCED -> 520
+                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 420
                                 },
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
                                 onResetTracking = onResetLiveVideoTracking,
-                                onSampleSubframeDelta = onSampleLiveVideoSubframeDelta
+                                onSampleSubframeDelta = onSampleLiveVideoSubframeDelta,
+                                onReportFrameTimestamp = onReportLiveVideoFrameTimestamp
                             )
 
                             var showSaveVideoConfirmDialog by remember(sourceUriString) { mutableStateOf(false) }
@@ -1887,7 +1902,8 @@ private fun LiveTrackedVideoPreviewBox(
     canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit,
-    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f }
+    onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
+    onReportFrameTimestamp: (Long) -> Unit = {}
 ) {
     val context = LocalContext.current
     var isPlaying by remember(uri) { mutableStateOf(true) }
@@ -1908,14 +1924,15 @@ private fun LiveTrackedVideoPreviewBox(
             return@LaunchedEffect
         }
         while (isActive) {
-            val (dx, dy) = onSampleSubframeDelta()
-            if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
-                kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
-            ) {
-                subframeDxNorm = dx
-                subframeDyNorm = dy
+            withFrameNanos {
+                val (dx, dy) = onSampleSubframeDelta()
+                if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
+                    kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
+                ) {
+                    subframeDxNorm = dx
+                    subframeDyNorm = dy
+                }
             }
-            delay(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         }
     }
 
@@ -1967,10 +1984,14 @@ private fun LiveTrackedVideoPreviewBox(
                 val rawW = tv.width.coerceAtLeast(360)
                 val rawH = tv.height.coerceAtLeast(240)
                 val capScale = (maxCaptureSide.toFloat() / maxOf(rawW, rawH).toFloat()).coerceAtMost(1f)
-                val capW = (rawW * capScale).roundToInt().coerceAtLeast(480)
-                val capH = (rawH * capScale).roundToInt().coerceAtLeast(300)
+                val capW = (rawW * capScale).roundToInt().coerceAtLeast(360)
+                val capH = (rawH * capScale).roundToInt().coerceAtLeast(240)
+                val frameTimestampMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(-1L)
                 val frame = runCatching { tv.getBitmap(capW, capH) }.getOrNull()
                 if (frame != null) {
+                    if (frameTimestampMs >= 0L) {
+                        onReportFrameTimestamp(frameTimestampMs)
+                    }
                     onScanFrame(frame)
                 }
             }

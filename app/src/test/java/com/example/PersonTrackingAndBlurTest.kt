@@ -4132,4 +4132,58 @@ class PersonTrackingAndBlurTest {
         val cutClear = tracker.updateWithPersistence(emptyList(), nowElapsedMs = 1200L, sceneCut = true)
         assertTrue(cutClear.tracks.isEmpty())
     }
+
+    @Test
+    fun continuous2000HzChasing_maintainsForwardVelocityAnd1800msHoldWithoutDiscontinuity() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+
+        // Feed diagonal motion (right + down)
+        for (i in 0..4) {
+            val cx = 0.18f + i * 0.045f
+            val cy = 0.25f + i * 0.025f
+            tracker.updateWithPersistence(
+                detectedNormalizedBounds = listOf(RectF(cx - 0.08f, cy - 0.10f, cx + 0.08f, cy + 0.10f)),
+                nowElapsedMs = 2000L + i * 25L,
+                antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
+                occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+            )
+        }
+
+        val activeTrack = tracker.currentTracks().first()
+        assertTrue("Expected positive velocityPerSecX > 0.5f, got ${activeTrack.velocityPerSecX}", activeTrack.velocityPerSecX > 0.5f)
+        assertTrue("Expected positive velocityPerSecY > 0.25f, got ${activeTrack.velocityPerSecY}", activeTrack.velocityPerSecY > 0.25f)
+
+        // Sample continuously across windowMs boundary (2100ms + 0ms..120ms) at 5ms steps:
+        // must advance monotonically without backward snap when transitioning from smoothstep to coasting!
+        var prevX = -1f
+        var prevY = -1f
+        for (dtMs in 0L..120L step 5L) {
+            val r = tracker.interpolateAtNanos(nowElapsedNanos = (2100L + dtMs) * 1_000_000L, leadScale = 0.82f, padRatio = 0.15f).first()
+            if (prevX >= 0f) {
+                assertTrue("Mask snapped backward horizontally at +${dtMs}ms ($prevX -> ${r.centerX()})", r.centerX() >= prevX - 0.0001f)
+                assertTrue("Mask snapped backward vertically at +${dtMs}ms ($prevY -> ${r.centerY()})", r.centerY() >= prevY - 0.0001f)
+            }
+            prevX = r.centerX()
+            prevY = r.centerY()
+        }
+
+        // Missed frames during scroll hold cleanly for 1700ms (< PERSISTENCE_MS = 1800ms)
+        val missedRes = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 3700L,
+            foregroundOcclusionConfirmed = false,
+            sceneCut = false,
+            backgroundDepartureConfirmed = false,
+            antiFlickerGraceMs = PersonMotionTracker.PERSISTENCE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+        )
+        assertEquals("Track must remain alive inside 1800ms PERSISTENCE_MS window", 1, missedRes.tracks.size)
+        assertTrue(missedRes.heldByAntiFlicker)
+    }
 }
