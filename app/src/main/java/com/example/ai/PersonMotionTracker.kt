@@ -356,7 +356,7 @@ class PersonMotionTracker(
                 }
                 val boxW = endX - startX
                 val boxH = maxY - minY
-                if (boxW >= max(3, w / 36) && boxH >= max(5, h / 24)) {
+                if (boxW >= max(2, w / 64) && boxH >= max(3, h / 48)) {
                     val leftN = startX.toFloat() / w
                     val topN = minY.toFloat() / h
                     val rightN = (endX + 1).toFloat() / w
@@ -428,7 +428,7 @@ class PersonMotionTracker(
                                     spanDist * 0.22f,
                                     max(region.eyeHeight * 1.60f, region.bounds.height() * 0.155f)
                                 )
-                                val angle = if (abs(dx) > 4f) {
+                                val angle = if (abs(dx) > 2f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                                         .coerceIn(-55f, 55f)
                                 } else {
@@ -457,7 +457,7 @@ class PersonMotionTracker(
                                     dist * 0.36f,
                                     max(region.eyeHeight * 1.55f, region.bounds.height() * 0.15f)
                                 )
-                                val angle = if (abs(dx) > 4f) {
+                                val angle = if (abs(dx) > 2f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
                                         .coerceIn(-55f, 55f)
                                 } else {
@@ -819,15 +819,16 @@ class VideoTrackFaceCache {
                 // so the mask never lags behind moving faces.
                 val prevCached = cachedByTrackId[track.trackId]
                 val speedNorm = hypot(track.velocityX.toDouble(), track.velocityY.toDouble()).toFloat()
+                val jitterCeiling = min(0.003f, max(0.001f, rawNorm.width() * 0.04f))
                 val jitterDx = if (prevCached != null &&
                     prevCached.frameWidth == frameWidth &&
                     prevCached.frameHeight == frameHeight &&
-                    speedNorm < 0.008f
+                    speedNorm < jitterCeiling
                 ) {
                     val deltaRawX = rawNorm.centerX() - prevCached.rawNormBounds.centerX()
                     val deltaRawY = rawNorm.centerY() - prevCached.rawNormBounds.centerY()
-                    if (hypot(deltaRawX.toDouble(), deltaRawY.toDouble()) < 0.008) {
-                        (-deltaRawX * 0.45f * fw) to (-deltaRawY * 0.45f * fh)
+                    if (hypot(deltaRawX.toDouble(), deltaRawY.toDouble()) < jitterCeiling) {
+                        (-deltaRawX * 0.35f * fw) to (-deltaRawY * 0.35f * fh)
                     } else {
                         0f to 0f
                     }

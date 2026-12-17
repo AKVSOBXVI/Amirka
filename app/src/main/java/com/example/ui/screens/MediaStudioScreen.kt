@@ -1661,9 +1661,9 @@ private fun VideoStudioContent(
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
                                 maxCaptureSide = when (settings.powerProfile) {
-                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 640
-                                    com.example.domain.model.PowerProfile.BALANCED -> 520
-                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 420
+                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
+                                    com.example.domain.model.PowerProfile.BALANCED -> 780
+                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 600
                                 },
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,

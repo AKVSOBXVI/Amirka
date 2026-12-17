@@ -29,7 +29,7 @@ data class SharedTrackedRegion(
         val elapsedMs = ((nowElapsedNanos - lastUpdateElapsedNanos).coerceAtLeast(0L) / 1_000_000f)
         val windowMs = interpolationDurationMs.coerceIn(
             SharedMotionTracker.TARGET_SUBFRAME_STEP_MS,
-            60f
+            95f
         )
         val leadFactor = if (framesMissed == 0) 0.72f else 0f
         val leadCapSec = windowMs / 1000f
@@ -426,9 +426,12 @@ class SharedMotionTracker(
                 val innovation = max(abs(innovX), abs(innovY)) + max(dw, dh) * 0.5f
 
                 val reversedDir = dx * existing.velocityX < -0.0005f || dy * existing.velocityY < -0.0005f
+                val refW = max(0.03f, priorBounds.width)
+                val refH = max(0.03f, priorBounds.height)
+                val relInnovation = max(abs(innovX) / refW, abs(innovY) / refH)
                 val gain = when {
-                    existing.framesMissed > 0 || innovation >= 0.065f -> 0.90f
-                    reversedDir || innovation >= 0.025f -> 0.72f
+                    existing.framesMissed > 0 || innovation >= 0.055f || relInnovation >= 0.32f -> 0.92f
+                    reversedDir || innovation >= 0.018f || relInnovation >= 0.14f -> 0.78f
                     else -> KALMAN_EMA_ALPHA
                 }
 
@@ -442,7 +445,7 @@ class SharedMotionTracker(
                         bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gain).coerceIn(0f, 1f)
                     )
                 }
-                val velAlpha = if (reversedDir) 0.65f else KALMAN_EMA_ALPHA
+                val velAlpha = if (reversedDir || relInnovation >= 0.14f) 0.68f else KALMAN_EMA_ALPHA
                 val smoothVx = existing.velocityX * (1f - velAlpha) + dx * velAlpha
                 val smoothVy = existing.velocityY * (1f - velAlpha) + dy * velAlpha
 
@@ -463,7 +466,7 @@ class SharedMotionTracker(
                         lastSeenElapsedMs = nowElapsedMs,
                         prevBounds = anchorPrev,
                         lastUpdateElapsedMs = nowElapsedMs,
-                        interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 42f),
+                        interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 95f),
                         velocityPerSecX = smoothVxPerSec.coerceIn(-2.4f, 2.4f),
                         velocityPerSecY = smoothVyPerSec.coerceIn(-2.0f, 2.0f)
                     )
@@ -848,7 +851,7 @@ class SharedSceneChangeDetector(
             centeredChangedCells >= (bgCells * 0.78f) &&
             meanCombinedDiff >= (sceneCutThreshold * 0.78f)
 
-        val newEntryDetected = bgHighEntryCells >= 3 || (bgHighEntryCells >= 2 && bgMaxCellDelta >= 26f)
+        val newEntryDetected = bgHighEntryCells >= 2 || (bgHighEntryCells >= 1 && bgMaxCellDelta >= 16f)
 
         val changeType = when {
             centeredMeanLumaDiff >= sceneCutThreshold ||
@@ -869,20 +872,20 @@ class SharedSceneChangeDetector(
             var rChanged = 0
             for (row in 0 until g) {
                 val cy = (row + 0.5f) / g.toFloat()
-                if (cy < region.top - 0.03f || cy > region.bottom + 0.03f) continue
+                if (cy < region.top - 0.04f || cy > region.bottom + 0.04f) continue
                 for (col in 0 until g) {
                     val cx = (col + 0.5f) / g.toFloat()
-                    if (cx < region.left - 0.03f || cx > region.right + 0.03f) continue
+                    if (cx < region.left - 0.04f || cx > region.right + 0.04f) continue
                     val d = cellCombinedDiff[row * g + col]
                     rSum += d
                     rCount++
-                    if (d >= 16f) rChanged++
+                    if (d >= 10f) rChanged++
                 }
             }
             if (rCount == 0) {
-                meanCombinedDiff >= 14f
+                meanCombinedDiff >= 10f
             } else {
-                (rSum / rCount) >= 14f || rChanged >= max(1, (rCount * 0.45f).toInt())
+                (rSum / rCount) >= 7.5f || rChanged >= max(1, (rCount * 0.35f).toInt())
             }
         }
 
@@ -956,7 +959,7 @@ object SharedBlurGeometryPlanner {
                 dist * 0.36f,
                 max(face.eyeHeight * 1.48f, face.bounds.height * 0.145f)
             )
-            val angle = if (abs(dx) > 4f) {
+            val angle = if (abs(dx) > 2f) {
                 (atan2(dy.toDouble(), dx.toDouble()) * (180.0 / kotlin.math.PI)).toFloat()
                     .coerceIn(-35f, 35f)
             } else {

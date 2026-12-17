@@ -328,4 +328,72 @@ class SharedCrossPlatformCoreTest {
         assertTrue("Expected immediate negative velocityX on reversal, got ${reversedAndBExited.first().velocityX}", reversedAndBExited.first().velocityX < -0.05f)
         assertEquals(0.12f, reversedAndBExited.first().bounds.left, 0.001f)
     }
+
+    @Test
+    fun sharedMotionTrackerChasesSmallDistantTargetMonotonicallyWithoutStalling() {
+        val tracker = SharedMotionTracker(
+            maxMissedFrames = 14,
+            holdGracePeriodMs = 1800L,
+            strictExpirationTtlMs = 1800L
+        )
+        // Distant small target (width = 0.038f, height = 0.055f) shifting monotonically right by 0.012f per 24ms
+        val t0 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(NormRect(0.200f, 0.300f, 0.238f, 0.355f)),
+            nowElapsedMs = 1000L
+        ).tracks.first()
+
+        val t1 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(NormRect(0.212f, 0.300f, 0.250f, 0.355f)),
+            nowElapsedMs = 1024L
+        ).tracks.first()
+
+        val t2 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(NormRect(0.224f, 0.300f, 0.262f, 0.355f)),
+            nowElapsedMs = 1048L
+        ).tracks.first()
+
+        assertEquals(t0.trackId, t1.trackId)
+        assertEquals(t0.trackId, t2.trackId)
+        assertTrue(
+            "Expected scale-relative chasing gain >= 0.78 on small target, got ${t1.bounds.left}",
+            t1.bounds.left >= 0.200f + 0.012f * 0.75f
+        )
+        assertTrue("Expected monotonic chasing right (${t2.bounds.left} > ${t1.bounds.left})", t2.bounds.left > t1.bounds.left + 0.008f)
+        assertTrue("Expected positive velocityPerSecX while chasing distant target, got ${t2.velocityPerSecX}", t2.velocityPerSecX > 0.1f)
+    }
+
+    @Test
+    fun contextualSceneDiffDetectsSingleCellSmallDistantEntryAndTiltedDistantEyes() {
+        val detector = SharedSceneChangeDetector(staticThreshold = 3.5f, sceneCutThreshold = 26.0f)
+        val g = 12
+        val total = g * g
+        val base = com.example.shared.SharedContextualSignature(
+            gridSize = g,
+            luma = IntArray(total) { 128 },
+            chromaRG = IntArray(total) { 0 },
+            chromaBY = IntArray(total) { 0 }
+        )
+        detector.analyzeContextualDiff(base, emptyList())
+
+        // Single distant entry cell (delta = 26 >= 18) triggers MOTION + newEntryDetected
+        val singleEntry = base.copy()
+        singleEntry.luma[2 * g + 9] = 154
+        val res = detector.analyzeContextualDiff(singleEntry, emptyList())
+        assertEquals(SharedSceneChange.MOTION, res.changeType)
+        assertTrue("Single high-delta cell should flag distant new entry", res.newEntryDetected)
+
+        // Distant tilted eyes (dx = 3px > 2f) still resolve non-zero tilt angle
+        val (_, tiltAngle) = SharedBlurGeometryPlanner.computeNormalizedEyeBand(
+            face = SharedFaceCandidate(
+                trackingId = 7,
+                bounds = NormRect(100f, 100f, 112f, 116f),
+                leftEye = NormPoint(104f, 105f),
+                rightEye = NormPoint(107f, 106.5f),
+                eyeHeight = 2f
+            ),
+            frameWidth = 400f,
+            frameHeight = 400f
+        )
+        assertTrue("Distant tilted eye dx=3px must preserve tilt angle > 10deg, got $tiltAngle", tiltAngle > 10f)
+    }
 }

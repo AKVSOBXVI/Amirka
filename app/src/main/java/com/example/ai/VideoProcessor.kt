@@ -228,27 +228,14 @@ object VideoProcessor {
                         diff.regionVisualChanges.any { it }
 
                     val currentVideoTracks = motionTracker.currentTracks()
-                    val hasMovingTrack = currentVideoTracks.any {
-                        abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
-                    }
                     val hasMissedTrack = currentVideoTracks.any { it.framesMissed > 0 }
-                    val shouldSmartSkipForLoad = sceneChange == SceneChangeType.MOTION &&
-                        !settings.immediateClearOnAbsence &&
-                        !hasMovingTrack &&
-                        !hasMissedTrack &&
-                        !regionOrEntryChanged &&
-                        lastDetection != null &&
-                        lastPredictedRects.isNotEmpty() &&
-                        consecutiveEmptyDetectorFrames == 0 &&
-                        lastInferLatencyMs > (frameStepMs * 1.45f) &&
-                        consecutiveHeavySkips < 1
-
-                    val maxStaticHoldWithoutVerifyMs = if (settings.immediateClearOnAbsence) 120L else 180L
+                    val maxStaticHoldWithoutVerifyMs = if (settings.immediateClearOnAbsence) 45L else 85L
                     val canStaticHold = sceneChange == SceneChangeType.STATIC &&
                         !regionOrEntryChanged &&
                         !hasMissedTrack &&
                         lastDetectorRunMs >= 0L &&
-                        (frameTimeMs - lastDetectorRunMs) < maxStaticHoldWithoutVerifyMs
+                        (frameTimeMs - lastDetectorRunMs) < maxStaticHoldWithoutVerifyMs &&
+                        currentVideoTracks.none { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f }
 
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
@@ -256,8 +243,8 @@ object VideoProcessor {
                     val renderTrackedNorms: List<RectF>
                     val renderTrackedAngles: List<Float>
 
-                    if ((canStaticHold || shouldSmartSkipForLoad) && lastDetection != null) {
-                        if (shouldSmartSkipForLoad) consecutiveHeavySkips++ else consecutiveHeavySkips = 0
+                    if (canStaticHold && lastDetection != null) {
+                        consecutiveHeavySkips = 0
                         val padRatio = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.08f else PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
                         val leadScale = if (settings.blurTarget == com.example.domain.model.BlurTarget.EYES_ONLY) 0.84f else 0.82f
                         val held = if (sceneChange == SceneChangeType.STATIC) {

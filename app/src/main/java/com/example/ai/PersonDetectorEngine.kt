@@ -134,7 +134,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.010f)
+            .setMinFaceSize(MIN_DETECTION_SCALE)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -152,7 +152,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.010f)
+            .setMinFaceSize(MIN_DETECTION_SCALE)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -166,7 +166,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.010f)
+            .setMinFaceSize(MIN_DETECTION_SCALE)
             .enableTracking()
             .build()
         FaceDetection.getClient(options)
@@ -180,7 +180,7 @@ class PersonDetectorEngine(
             .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
             .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-            .setMinFaceSize(0.010f)
+            .setMinFaceSize(MIN_DETECTION_SCALE)
             .build()
         FaceDetection.getClient(options)
     }
@@ -366,7 +366,13 @@ class PersonDetectorEngine(
                 )
             }
 
-            if (facialFeaturesOnly) {
+            val enableDistantPass = facialFeaturesOnly ||
+                target == BlurTarget.EYES_ONLY ||
+                target == BlurTarget.FULL_FACE ||
+                target == BlurTarget.PERSONS_AND_FACES ||
+                candidates.isEmpty()
+
+            if (enableDistantPass) {
                 augmentWithDistantMultiScaleFaces(
                     bitmap = bitmap,
                     streamMode = streamMode,
@@ -382,7 +388,7 @@ class PersonDetectorEngine(
                     candidates = candidates
                 )
             }
-            if (facialFeaturesOnly) {
+            if (enableDistantPass) {
                 refineCandidatesWithUpscaledLandmarks(
                     bitmap = bitmap,
                     streamMode = streamMode,
@@ -1342,28 +1348,28 @@ class PersonDetectorEngine(
     ) {
         val bw = bitmap.width
         val bh = bitmap.height
-        if (bw < 240 || bh < 240) return
-        if (streamMode && (observationLevel == AiObservationLevel.FAST_RESPONSE || candidates.isNotEmpty())) return
-        if (!streamMode && observationLevel == AiObservationLevel.FAST_RESPONSE && candidates.isNotEmpty()) return
+        if (bw < 160 || bh < 160) return
+        if (streamMode && candidates.size > 2) return
+        if (streamMode && powerProfile == PowerProfile.BATTERY_SAVER && candidates.isNotEmpty()) return
 
         val tileNormRects = if (streamMode) {
-            listOf(RectF(0.12f, 0.04f, 0.88f, 0.68f))
-        } else if (observationLevel == AiObservationLevel.HUMAN_PRECISION || candidates.isEmpty()) {
+            listOf(RectF(0.06f, 0.04f, 0.94f, 0.72f))
+        } else if (observationLevel == AiObservationLevel.HUMAN_PRECISION || candidates.size <= 2) {
             listOf(
-                RectF(0.14f, 0.04f, 0.86f, 0.64f),
+                RectF(0.10f, 0.04f, 0.90f, 0.68f),
                 RectF(0.00f, 0.00f, 0.56f, 0.58f),
                 RectF(0.44f, 0.00f, 1.00f, 0.58f),
                 RectF(0.00f, 0.42f, 0.56f, 1.00f),
                 RectF(0.44f, 0.42f, 1.00f, 1.00f)
             )
         } else {
-            listOf(RectF(0.14f, 0.04f, 0.86f, 0.64f))
+            listOf(RectF(0.10f, 0.04f, 0.90f, 0.68f))
         }
 
         val minTileInferSide = when {
-            streamMode -> 720
-            powerProfile == PowerProfile.HIGH_PRECISION -> 960
-            else -> 800
+            streamMode -> 920
+            powerProfile == PowerProfile.HIGH_PRECISION -> 1120
+            else -> 960
         }
         val frameW = bw.toFloat()
         val frameH = bh.toFloat()
@@ -1454,7 +1460,7 @@ class PersonDetectorEngine(
                 c.region.facialFeaturesBounds == null ||
                 c.region.leftEyeCenter == null ||
                 c.region.rightEyeCenter == null
-            val isSmallDistantFace = c.inferFaceWidthPx < 115f
+            val isSmallDistantFace = c.inferFaceWidthPx < 145f
             if (!missingFineLandmarks && !isSmallDistantFace) continue
             if (streamMode && powerProfile == PowerProfile.BATTERY_SAVER && !missingFineLandmarks) continue
 
@@ -1532,14 +1538,14 @@ class PersonDetectorEngine(
 
         var rescuedCount = 0
         for (occ in occludedNormalizedRegions) {
-            if (rescuedCount >= 2) break
+            if (rescuedCount >= 4) break
             val occPx = RectF(
                 (occ.left * bw).coerceIn(0f, bw),
                 (occ.top * bh).coerceIn(0f, bh),
                 (occ.right * bw).coerceIn(0f, bw),
                 (occ.bottom * bh).coerceIn(0f, bh)
             )
-            if (occPx.width() < 12f || occPx.height() < 12f) continue
+            if (occPx.width() < 6f || occPx.height() < 6f) continue
             val alreadyMatched = candidates.any { c ->
                 RectF.intersects(c.region.bounds, occPx) || rectIoU(c.region.bounds, occPx) >= 0.15f
             }
@@ -1648,7 +1654,7 @@ class PersonDetectorEngine(
                 (minY - padY * 1.1f).coerceIn(0f, bitmap.height.toFloat()),
                 (maxX + padX).coerceIn(0f, bitmap.width.toFloat()),
                 (maxY + padY).coerceIn(0f, bitmap.height.toFloat())
-            ).takeIf { it.width() >= 20f && it.height() >= 20f }
+            ).takeIf { it.width() >= 8f && it.height() >= 8f }
         } finally {
             if (poseInput !== cropped && !poseInput.isRecycled) poseInput.recycle()
             if (!cropped.isRecycled) cropped.recycle()
@@ -1668,7 +1674,7 @@ class PersonDetectorEngine(
             pixelBlob.left.coerceIn(0f, bw),
             pixelBlob.top.coerceIn(0f, bh),
             pixelBlob.right.coerceIn(0f, bw),
-            (pixelBlob.top + headHeight).coerceIn(pixelBlob.top + 16f, pixelBlob.bottom).coerceIn(0f, bh)
+            (pixelBlob.top + headHeight).coerceIn(min(bh, pixelBlob.top + 8f), pixelBlob.bottom).coerceIn(0f, bh)
         )
         return extractRectCrop(bitmap, headRect)
     }
@@ -1808,11 +1814,11 @@ class PersonDetectorEngine(
     private fun extractAlignedFaceCrop(bitmap: Bitmap, region: DetectedFaceRegion): Bitmap? {
         val bw = bitmap.width
         val bh = bitmap.height
-        if (bw < 16 || bh < 16) return null
+        if (bw < 12 || bh < 12) return null
         val faceSize = max(region.bounds.width(), region.bounds.height())
-        if (faceSize < 12f) return null
+        if (faceSize < MIN_FACE_CROP_SIZE_PX) return null
 
-        val cropSize = (faceSize * 1.28f).roundToInt().coerceIn(32, max(bw, bh))
+        val cropSize = (faceSize * 1.28f).roundToInt().coerceIn(24, max(bw, bh))
         val outSize = cropSize.coerceIn(64, 256)
         val out = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
@@ -1835,8 +1841,8 @@ class PersonDetectorEngine(
         val bw = bitmap.width.toFloat()
         val bh = bitmap.height.toFloat()
         val b = region.bounds
-        val fw = b.width().coerceAtLeast(16f)
-        val fh = b.height().coerceAtLeast(16f)
+        val fw = b.width().coerceAtLeast(8f)
+        val fh = b.height().coerceAtLeast(8f)
         val bodyRect = RectF(
             (b.centerX() - fw * 1.25f).coerceIn(0f, bw),
             (b.top - fh * 0.55f).coerceIn(0f, bh),
@@ -1853,7 +1859,7 @@ class PersonDetectorEngine(
         val bottom = rect.bottom.roundToInt().coerceIn(top + 1, bitmap.height)
         val w = right - left
         val h = bottom - top
-        if (w < 16 || h < 16) return null
+        if (w < MIN_RECT_CROP_PX || h < MIN_RECT_CROP_PX) return null
         return runCatching { Bitmap.createBitmap(bitmap, left, top, w, h) }.getOrNull()
     }
 
@@ -2083,6 +2089,10 @@ class PersonDetectorEngine(
     }
 
     companion object {
+        const val MIN_DETECTION_SCALE = 0.004f
+        const val MIN_TARGET_SIZE = MIN_DETECTION_SCALE
+        const val MIN_FACE_CROP_SIZE_PX = 6f
+        const val MIN_RECT_CROP_PX = 8
         const val STREAM_MIN_FEMALE_CONFIDENCE = 0.70f
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
@@ -2439,13 +2449,13 @@ class PersonDetectorEngine(
             if (!streamMode) {
                 if (facialFeaturesOnly) {
                     val targetMinSide = when (powerProfile) {
-                        PowerProfile.HIGH_PRECISION -> 1280
-                        PowerProfile.BALANCED -> 1080
-                        PowerProfile.BATTERY_SAVER -> 860
+                        PowerProfile.HIGH_PRECISION -> 1440
+                        PowerProfile.BALANCED -> 1200
+                        PowerProfile.BATTERY_SAVER -> 960
                     }
                     val srcMax = max(safeW, safeH)
                     if (srcMax in 64 until targetMinSide) {
-                        val upScale = (targetMinSide.toFloat() / srcMax.toFloat()).coerceAtMost(2.2f)
+                        val upScale = (targetMinSide.toFloat() / srcMax.toFloat()).coerceAtMost(2.4f)
                         return max(64, (safeW * upScale).roundToInt()) to max(64, (safeH * upScale).roundToInt())
                     }
                 }
@@ -2455,8 +2465,8 @@ class PersonDetectorEngine(
             val maxInferSide = if (facialFeaturesOnly) {
                 when (powerProfile) {
                     PowerProfile.HIGH_PRECISION -> 960
-                    PowerProfile.BALANCED -> 768
-                    PowerProfile.BATTERY_SAVER -> 560
+                    PowerProfile.BALANCED -> 880
+                    PowerProfile.BATTERY_SAVER -> 720
                 }
             } else {
                 when (powerProfile) {

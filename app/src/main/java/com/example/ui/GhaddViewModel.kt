@@ -554,7 +554,7 @@ class GhaddViewModel(
                     immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
                     blurLimbHandsArms = activeSettings.blurImageHands,
                     blurLimbLegsFeet = activeSettings.blurImageLegs,
-                    facialFeaturesOnly = false
+                    facialFeaturesOnly = true
                 )
 
                 val blurred = withContext(Dispatchers.Default) {
@@ -1050,11 +1050,15 @@ class GhaddViewModel(
 
                 val currentCameraTracks = liveCameraTracker.currentTracks()
                 val hasMissedCameraTrack = currentCameraTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 650L
+                val hasMovingCameraTrack = currentCameraTracks.any {
+                    abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
+                }
+                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
                 val isStaticHold = !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedCameraTrack &&
+                    !hasMovingCameraTrack &&
                     _liveCameraOverlayBitmap.value != null &&
                     lastLiveCameraDetectorRunMs > 0L &&
                     (nowMs - lastLiveCameraDetectorRunMs) < maxStaticHoldMs
@@ -1243,16 +1247,17 @@ class GhaddViewModel(
                     !regionOrEntryChanged &&
                     hadOverlay &&
                     predicted.isNotEmpty() &&
+                    tracked.none { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f } &&
                     previousCameraRegions.size == predicted.size &&
                     previousCameraRegions.zip(predicted).all { (prev, next) ->
-                        abs(prev.centerX() - next.centerX()) < 0.004f &&
-                            abs(prev.centerY() - next.centerY()) < 0.004f &&
-                            abs(prev.width() - next.width()) < 0.008f &&
-                            abs(prev.height() - next.height()) < 0.008f
+                        abs(prev.centerX() - next.centerX()) < 0.002f &&
+                            abs(prev.centerY() - next.centerY()) < 0.002f &&
+                            abs(prev.width() - next.width()) < 0.004f &&
+                            abs(prev.height() - next.height()) < 0.004f
                     } &&
                     (activeSettings.blurTarget != BlurTarget.EYES_ONLY ||
                         (previousCameraAngles.size == predictedAngles.size &&
-                            previousCameraAngles.zip(predictedAngles).all { (a, b) -> abs(a - b) < 2.0f }))
+                            previousCameraAngles.zip(predictedAngles).all { (a, b) -> abs(a - b) < 1.5f }))
 
                 if (reuseStaticCameraOverlay) {
                     result.maskBitmap?.recycle()
@@ -1406,11 +1411,15 @@ class GhaddViewModel(
 
                 val currentLiveTracks = liveVideoTracker.currentTracks()
                 val hasMissedLiveTrack = currentLiveTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 650L
+                val hasMovingLiveTrack = currentLiveTracks.any {
+                    abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
+                }
+                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
                 val isStaticHold = !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedLiveTrack &&
+                    !hasMovingLiveTrack &&
                     _liveVideoOverlayBitmap.value != null &&
                     lastLiveDetectorRunMs > 0L &&
                     (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
@@ -1596,16 +1605,17 @@ class GhaddViewModel(
                     !regionOrEntryChanged &&
                     hadOverlay &&
                     predicted.isNotEmpty() &&
+                    tracked.none { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f } &&
                     previousLiveRegions.size == predicted.size &&
                     previousLiveRegions.zip(predicted).all { (prev, next) ->
-                        abs(prev.centerX() - next.centerX()) < 0.004f &&
-                            abs(prev.centerY() - next.centerY()) < 0.004f &&
-                            abs(prev.width() - next.width()) < 0.008f &&
-                            abs(prev.height() - next.height()) < 0.008f
+                        abs(prev.centerX() - next.centerX()) < 0.002f &&
+                            abs(prev.centerY() - next.centerY()) < 0.002f &&
+                            abs(prev.width() - next.width()) < 0.004f &&
+                            abs(prev.height() - next.height()) < 0.004f
                     } &&
                     (activeSettings.blurTarget != BlurTarget.EYES_ONLY ||
                         (previousLiveAngles.size == predictedLiveAngles.size &&
-                            previousLiveAngles.zip(predictedLiveAngles).all { (a, b) -> abs(a - b) < 2.0f }))
+                            previousLiveAngles.zip(predictedLiveAngles).all { (a, b) -> abs(a - b) < 1.5f }))
 
                 if (reuseStaticVideoOverlay) {
                     result.maskBitmap?.recycle()
@@ -1709,10 +1719,14 @@ class GhaddViewModel(
 
                 val currentBrowserTracks = browserTracker.currentTracks()
                 val hasMissedBrowserTrack = currentBrowserTracks.any { it.framesMissed > 0 }
-                val browserStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 450L
+                val hasMovingBrowserTrack = currentBrowserTracks.any {
+                    abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
+                }
+                val browserStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 60L else 110L
                 val isStaticHold = sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedBrowserTrack &&
+                    !hasMovingBrowserTrack &&
                     _browserOverlayBitmap.value != null &&
                     lastBrowserDetectorRunMs > 0L &&
                     (nowMs - lastBrowserDetectorRunMs) < browserStaticHoldMs
@@ -1736,7 +1750,8 @@ class GhaddViewModel(
                     occludedNormalizedRegions = lastBrowserNormalizedRegions,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence
+                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                    facialFeaturesOnly = true
                 )
                 lastBrowserInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
 

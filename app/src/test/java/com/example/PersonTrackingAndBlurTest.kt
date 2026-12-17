@@ -4307,4 +4307,125 @@ class PersonTrackingAndBlurTest {
         assertEquals(0, Color.alpha(outBmp.getPixel(120, 148)))
         assertEquals(0, Color.alpha(outBmp.getPixel(16, 85)))
     }
+
+    @Test
+    fun distantSmallTargetSensitivityThresholdsDimensionsAndChasingWorkTogether() {
+        assertTrue(PersonDetectorEngine.MIN_DETECTION_SCALE <= 0.005f)
+        assertTrue(PersonDetectorEngine.MIN_TARGET_SIZE <= 0.005f)
+        assertTrue(PersonDetectorEngine.MIN_FACE_CROP_SIZE_PX <= 6f)
+        assertTrue(PersonDetectorEngine.MIN_RECT_CROP_PX <= 8)
+
+        // Elevated high-detail stream caps in facialFeaturesOnly mode for BALANCED & BATTERY_SAVER
+        val (balW, balH) = PersonDetectorEngine.computeInferenceDimensions(
+            srcW = 1920,
+            srcH = 1080,
+            powerProfile = PowerProfile.BALANCED,
+            streamMode = true,
+            facialFeaturesOnly = true
+        )
+        assertEquals(880, balW)
+        assertEquals(495, balH)
+
+        val (batW, batH) = PersonDetectorEngine.computeInferenceDimensions(
+            srcW = 1920,
+            srcH = 1080,
+            powerProfile = PowerProfile.BATTERY_SAVER,
+            streamMode = true,
+            facialFeaturesOnly = true
+        )
+        assertEquals(720, batW)
+        assertEquals(405, batH)
+
+        // Still-photo facialFeaturesOnly upscales small 640x480 input up to 1440px on HIGH_PRECISION
+        val (stillHpW, stillHpH) = PersonDetectorEngine.computeInferenceDimensions(
+            srcW = 640,
+            srcH = 480,
+            powerProfile = PowerProfile.HIGH_PRECISION,
+            streamMode = false,
+            facialFeaturesOnly = true
+        )
+        assertEquals(1440, stillHpW)
+        assertEquals(1080, stillHpH)
+
+        // Narrow distant person silhouette (5px wide x 14px tall in 192x144 mask) is retained (192/64=3, 144/48=3)
+        val mask = Bitmap.createBitmap(192, 144, Bitmap.Config.ARGB_8888)
+        Canvas(mask).drawRect(88f, 40f, 93f, 54f, Paint().apply { color = Color.WHITE })
+        val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBitmap = mask, padRatio = 0.08f)
+        assertEquals("Narrow distant silhouette must be extracted", 1, blobs.size)
+
+        // Distant tilted eyes (dx = 3px > 2f) extract tilted eye band accurately
+        val distantRegion = DetectedFaceRegion(
+            trackingId = 303,
+            bounds = RectF(200f, 120f, 212f, 136f),
+            leftEyeCenter = PointF(207.5f, 126.5f),
+            rightEyeCenter = PointF(204.5f, 125.0f),
+            rightEyeOuterCorner = PointF(203.0f, 124.5f),
+            leftEyeOuterCorner = PointF(209.0f, 127.0f),
+            eyeWidth = 3f,
+            eyeHeight = 1.5f,
+            headEulerAngleZ = 0f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.94f
+        )
+        val distantExtraction = PersonMotionTracker.extractTargetBounds(
+            result = DetectionMaskResult(
+                maskBitmap = null,
+                faceBounds = listOf(distantRegion.bounds),
+                personCoveragePercent = 0,
+                detectedFacesCount = 1,
+                processingTimeMs = 1L,
+                faceRegions = listOf(distantRegion)
+            ),
+            target = BlurTarget.EYES_ONLY,
+            frameWidth = 400,
+            frameHeight = 400,
+            allowSilhouetteFallback = false
+        )
+        assertEquals(1, distantExtraction.normalizedBounds.size)
+        assertTrue(
+            "Expected non-zero tilt angle for distant eyes, got ${distantExtraction.eyeAnglesDeg.first()}",
+            distantExtraction.eyeAnglesDeg.first() > 12f
+        )
+
+        // VideoTrackFaceCache follows slowly walking small/distant face without reverse jitter pull
+        val cache = com.example.ai.VideoTrackFaceCache()
+        val tracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1800L)
+        val step1Raw = DetectedFaceRegion(
+            trackingId = 404,
+            bounds = RectF(200f, 180f, 238f, 224f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.95f
+        )
+        val norm1 = RectF(0.200f, 0.300f, 0.238f, 0.373f)
+        val tr1 = tracker.update(listOf(norm1), nowElapsedMs = 1000L)
+        cache.stabilizeDetectionForTracks(
+            rawDetection = DetectionMaskResult(null, listOf(step1Raw.bounds), 0, 1, 1L, listOf(step1Raw)),
+            rawExtractedBounds = listOf(norm1),
+            tracked = tr1,
+            predictedBounds = listOf(norm1),
+            predictedAngles = listOf(0f),
+            frameWidth = 1000,
+            frameHeight = 600,
+            leadScale = 0.65f
+        )
+
+        val step2Raw = step1Raw.copy(bounds = RectF(206f, 180f, 244f, 224f))
+        val norm2 = RectF(0.206f, 0.300f, 0.244f, 0.373f)
+        val tr2 = tracker.update(listOf(norm2), nowElapsedMs = 1030L)
+        val stabilized2 = cache.stabilizeDetectionForTracks(
+            rawDetection = DetectionMaskResult(null, listOf(step2Raw.bounds), 0, 1, 1L, listOf(step2Raw)),
+            rawExtractedBounds = listOf(norm2),
+            tracked = tr2,
+            predictedBounds = listOf(norm2),
+            predictedAngles = listOf(0f),
+            frameWidth = 1000,
+            frameHeight = 600,
+            leadScale = 0.65f
+        )
+        val alignedCenterX = stabilized2.detection.faceRegions.first().bounds.centerX()
+        assertTrue(
+            "Slowly moving distant face must chase forward cleanly without backward pull ($alignedCenterX >= ${step2Raw.bounds.centerX() - 0.1f})",
+            alignedCenterX >= step2Raw.bounds.centerX() - 0.1f
+        )
+    }
 }

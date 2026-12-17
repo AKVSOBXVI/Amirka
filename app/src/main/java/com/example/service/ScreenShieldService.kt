@@ -368,9 +368,9 @@ class ScreenShieldService : Service() {
         screenDensity = metrics.densityDpi
 
         val maxSide = max(screenWidth, screenHeight).toFloat()
-        val scale = (540f / maxSide).coerceAtMost(1f)
-        captureWidth = ((screenWidth * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
-        captureHeight = ((screenHeight * scale).roundToInt() / 2 * 2).coerceAtLeast(240)
+        val scale = (960f / maxSide).coerceAtMost(1f)
+        captureWidth = ((screenWidth * scale).roundToInt() / 2 * 2).coerceAtLeast(360)
+        captureHeight = ((screenHeight * scale).roundToInt() / 2 * 2).coerceAtLeast(360)
     }
 
     private fun attachOverlayWindow() {
@@ -506,7 +506,8 @@ class ScreenShieldService : Service() {
                         occludedNormalizedRegions = pending.activeRegionsSnapshot,
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
-                        immediateClearOnAbsence = activeSettings.immediateClearOnAbsence
+                        immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                        facialFeaturesOnly = true
                     )
 
                     if (isPaused || !isActive) {
@@ -684,10 +685,12 @@ class ScreenShieldService : Service() {
                         activeSettings.grayscaleBlur != lastRenderedGrayscale
 
                     val maxDisp = computeMaxDisplacement(previousPredictedNorm, predictedNorm)
+                    val hasAnyVelocity = tracked.any { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f }
                     val reuseStaticLayer = hasLockedOverlayBitmap &&
                         !styleChanged &&
                         pending.sceneChange == SceneChangeType.STATIC &&
-                        maxDisp < 0.015f &&
+                        maxDisp < 0.003f &&
+                        !hasAnyVelocity &&
                         predictedNorm.isNotEmpty()
 
                     val shouldRenderBlurLayer = predictedNorm.isNotEmpty() && !reuseStaticLayer
@@ -800,6 +803,7 @@ class ScreenShieldService : Service() {
             var lastImmediateClear = initSettings.immediateClearOnAbsence
             var lastStyleSig = buildStyleSignature(initSettings)
             var lastUiPushMs = 0L
+            var lastUiPushedNorm: List<RectF> = emptyList()
 
             try {
                 while (isActive) {
@@ -883,7 +887,7 @@ class ScreenShieldService : Service() {
 
                         val currentTracks = motionTracker.currentTracks()
                         val hasMissedTrack = currentTracks.any { it.framesMissed > 0 }
-                        val maxStaticHoldWithoutVerifyMs = if (activeSettings.immediateClearOnAbsence) 280L else 1200L
+                        val maxStaticHoldWithoutVerifyMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
                         val sinceLastDetect = loopStart - lastDetectorRunMsAtomic.get()
                         val holdStaticOnly = dispatchedSceneChange == SceneChangeType.STATIC &&
                             !styleChanged &&
@@ -896,7 +900,12 @@ class ScreenShieldService : Service() {
                         if (holdStaticOnly) {
                             motionTracker.refreshHold(loopStart)
                         } else if (!isMlWorkerBusy.get()) {
-                            dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = 480)
+                            val mlMaxSide = when (activeSettings.powerProfile) {
+                                com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
+                                com.example.domain.model.PowerProfile.BALANCED -> 840
+                                com.example.domain.model.PowerProfile.BATTERY_SAVER -> 680
+                            }
+                            dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
                         }
                     }
 
@@ -950,10 +959,12 @@ class ScreenShieldService : Service() {
                         val predictedNorm = interpolatedTracks.map { it.bounds }
                         activeNormalizedRegions = predictedNorm
                         val hasVelocity = interpolatedTracks.any {
-                            abs(it.velocityPerSecX) > 0.015f || abs(it.velocityPerSecY) > 0.015f
+                            abs(it.velocityPerSecX) > 0.004f || abs(it.velocityPerSecY) > 0.004f
                         }
-                        if (loopStart - lastUiPushMs >= 6L && (hasVelocity || dispatchedSceneChange != SceneChangeType.STATIC)) {
+                        val uiMoved = computeMaxDisplacement(lastUiPushedNorm, predictedNorm) >= 0.0012f
+                        if (loopStart - lastUiPushMs >= 6L && (hasVelocity || uiMoved || dispatchedSceneChange != SceneChangeType.STATIC)) {
                             lastUiPushMs = loopStart
+                            lastUiPushedNorm = predictedNorm
                             val vel = interpolatedTracks.map { it.velocityX to it.velocityY }
                             val velSec = interpolatedTracks.map { it.velocityPerSecX to it.velocityPerSecY }
                             val trackIds = interpolatedTracks.map { it.trackId }
