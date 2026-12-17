@@ -167,9 +167,13 @@ object MediaStorageHelper {
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 
-    fun createVideoCaptureUri(context: Context): Uri {
+    fun createVideoCaptureFile(context: Context): File {
         val dir = File(context.cacheDir, "camera").apply { mkdirs() }
-        val file = File(dir, "capture_video_${System.currentTimeMillis()}.mp4")
+        return File(dir, "capture_video_${System.currentTimeMillis()}.mp4")
+    }
+
+    fun createVideoCaptureUri(context: Context): Uri {
+        val file = createVideoCaptureFile(context)
         return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     }
 

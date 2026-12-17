@@ -62,10 +62,13 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -84,6 +87,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -93,6 +97,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -108,8 +113,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.R
+import com.example.ai.InAppVideoRecorder
 import com.example.ai.PersonMotionTracker
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
@@ -118,6 +125,7 @@ import com.example.domain.model.BlurTarget
 import com.example.domain.model.ImageStudioState
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.VideoStudioState
+import com.example.shared.SharedSubframeMotionDelta
 import com.example.ui.components.BlurControlsCard
 import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.InfoBannerCard
@@ -125,7 +133,9 @@ import com.example.ui.components.PrivacyBadgePill
 import com.example.ui.theme.GhaddTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class StudioMode { PHOTO, VIDEO }
@@ -171,11 +181,22 @@ fun MediaStudioScreen(
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
     onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
+    onScanLiveCameraFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveCameraFrame(bmp) },
+    onScanLiveVideoFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveVideoFrame(bmp) },
+    onSampleLiveCameraSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveCameraSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    },
+    onSampleLiveVideoSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveVideoSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
 
     var isLiveCameraActive by remember { mutableStateOf(false) }
+    var isLiveVideoRecorderActive by remember { mutableStateOf(false) }
     var cameraPermissionDenied by remember { mutableStateOf(false) }
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -245,9 +266,11 @@ fun MediaStudioScreen(
         hasCameraPermission = granted
         if (granted) {
             cameraPermissionDenied = false
-            launchVideoCaptureFlow()
+            onResetLiveCameraTracking()
+            isLiveVideoRecorderActive = true
         } else {
             cameraPermissionDenied = true
+            isLiveVideoRecorderActive = false
         }
     }
 
@@ -274,7 +297,11 @@ fun MediaStudioScreen(
                     label = stringResource(R.string.tab_photo),
                     icon = Icons.Rounded.Image,
                     selected = selectedMode == StudioMode.PHOTO,
-                    onClick = { onModeChange(StudioMode.PHOTO) },
+                    onClick = {
+                        isLiveVideoRecorderActive = false
+                        onResetLiveCameraTracking()
+                        onModeChange(StudioMode.PHOTO)
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .testTag("photo_mode_tab")
@@ -388,7 +415,9 @@ fun MediaStudioScreen(
                         onBlurImageLegsChange = onBlurImageLegsChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
-                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
+                        onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
+                        onSampleLiveCameraSubframeTransform = onSampleLiveCameraSubframeTransform
                     )
 
                     StudioMode.VIDEO -> VideoStudioContent(
@@ -397,8 +426,15 @@ fun MediaStudioScreen(
                         settings = settings,
                         liveVideoRegions = liveVideoRegions,
                         liveVideoOverlayBitmap = liveVideoOverlayBitmap,
+                        isLiveVideoRecorderActive = isLiveVideoRecorderActive,
+                        hasCameraPermission = hasCameraPermission,
+                        cameraPermissionDenied = cameraPermissionDenied,
+                        liveRecorderOverlayBitmap = liveCameraOverlayBitmap,
+                        liveRecorderRegionsCount = liveCameraRegionsCount,
                         isExpandedScreen = isExpandedScreen,
                         onPickVideo = {
+                            isLiveVideoRecorderActive = false
+                            onResetLiveCameraTracking()
                             onResetLiveVideoTracking()
                             runCatching {
                                 videoPicker.launch(
@@ -407,20 +443,55 @@ fun MediaStudioScreen(
                             }
                         },
                         onRecordVideo = {
-                            val grantedNow = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.CAMERA
-                            ) == PackageManager.PERMISSION_GRANTED
-                            hasCameraPermission = grantedNow
-                            if (grantedNow) {
-                                launchVideoCaptureFlow()
+                            if (isLiveVideoRecorderActive) {
+                                isLiveVideoRecorderActive = false
+                                onResetLiveCameraTracking()
                             } else {
-                                runCatching {
-                                    videoCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                val grantedNow = ContextCompat.checkSelfPermission(
+                                    context,
+                                    Manifest.permission.CAMERA
+                                ) == PackageManager.PERMISSION_GRANTED
+                                hasCameraPermission = grantedNow
+                                if (grantedNow) {
+                                    cameraPermissionDenied = false
+                                    onResetLiveCameraTracking()
+                                    isLiveVideoRecorderActive = true
+                                } else {
+                                    runCatching {
+                                        videoCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                    }
                                 }
                             }
                         },
+                        onDismissCameraPermissionWarning = {
+                            cameraPermissionDenied = false
+                        },
+                        onRequestCameraPermission = {
+                            runCatching {
+                                videoCameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                            }
+                        },
+                        onFallbackSystemVideoCapture = {
+                            isLiveVideoRecorderActive = false
+                            onResetLiveCameraTracking()
+                            launchVideoCaptureFlow()
+                        },
+                        onVideoRecordedFile = { file ->
+                            isLiveVideoRecorderActive = false
+                            onResetLiveCameraTracking()
+                            onResetLiveVideoTracking()
+                            onVideoSelected(Uri.fromFile(file))
+                        },
+                        onCloseVideoRecorder = {
+                            isLiveVideoRecorderActive = false
+                            onResetLiveCameraTracking()
+                        },
+                        onScanLiveRecorderFrameSynced = onScanLiveCameraFrameSynced,
+                        canScanLiveRecorderFrame = canScanLiveCameraFrame,
+                        onResetLiveRecorderTracking = onResetLiveCameraTracking,
+                        onSampleLiveRecorderSubframeTransform = onSampleLiveCameraSubframeTransform,
                         onScanLiveVideoFrame = onScanLiveVideoFrame,
+                        onScanLiveVideoFrameSynced = onScanLiveVideoFrameSynced,
                         onResetLiveVideoTracking = onResetLiveVideoTracking,
                         onStartVideoBlur = {
                             if (selectedMode == StudioMode.VIDEO) {
@@ -444,6 +515,7 @@ fun MediaStudioScreen(
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame,
                         onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta,
+                        onSampleLiveVideoSubframeTransform = onSampleLiveVideoSubframeTransform,
                         onReportLiveVideoFrameTimestamp = onReportLiveVideoFrameTimestamp
                     )
                 }
@@ -516,7 +588,12 @@ private fun PhotoStudioContent(
     onBlurImageLegsChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
-    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {}
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
+    onScanLiveCameraFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveCameraFrame(bmp) },
+    onSampleLiveCameraSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveCameraSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    }
 ) {
     if (isExpandedScreen) {
         Row(
@@ -548,7 +625,9 @@ private fun PhotoStudioContent(
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
                         onReopenLiveCamera = onReopenLiveCamera,
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
-                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
+                        onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
+                        onSampleLiveCameraSubframeTransform = onSampleLiveCameraSubframeTransform
                     )
                 }
             }
@@ -623,7 +702,9 @@ private fun PhotoStudioContent(
                         onCaptureCameraPhoto = onCaptureCameraPhoto,
                         onReopenLiveCamera = onReopenLiveCamera,
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
-                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp
+                        onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
+                        onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
+                        onSampleLiveCameraSubframeTransform = onSampleLiveCameraSubframeTransform
                     )
                 }
             item {
@@ -677,7 +758,12 @@ private fun PhotoPreviewPane(
     onCaptureCameraPhoto: (Bitmap) -> Unit,
     onReopenLiveCamera: () -> Unit,
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
-    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {}
+    onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
+    onScanLiveCameraFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveCameraFrame(bmp) },
+    onSampleLiveCameraSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveCameraSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    }
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(
@@ -720,10 +806,12 @@ private fun PhotoPreviewPane(
                 regionsCount = liveCameraRegionsCount,
                 canScanFrame = canScanLiveCameraFrame,
                 onScanFrame = onScanLiveCameraFrame,
+                onScanFrameSynced = onScanLiveCameraFrameSynced,
                 onResetTracking = onResetLiveCameraTracking,
                 onCapturePhoto = onCaptureCameraPhoto,
                 onClose = onToggleLiveCamera,
                 onSampleSubframeDelta = onSampleLiveCameraSubframeDelta,
+                onSampleSubframeTransform = onSampleLiveCameraSubframeTransform,
                 onReportFrameTimestamp = onReportLiveCameraFrameTimestamp
             )
             return@Column
@@ -1075,7 +1163,12 @@ private fun LiveCameraBlurPreviewBox(
     onCapturePhoto: (Bitmap) -> Unit,
     onClose: () -> Unit,
     onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
-    onReportFrameTimestamp: (Long) -> Unit = {}
+    onReportFrameTimestamp: (Long) -> Unit = {},
+    onScanFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanFrame(bmp) },
+    onSampleSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    }
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -1090,34 +1183,35 @@ private fun LiveCameraBlurPreviewBox(
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
     var camWidthPx by remember { mutableIntStateOf(0) }
     var camHeightPx by remember { mutableIntStateOf(0) }
-    var camSubframeDxNorm by remember { mutableFloatStateOf(0f) }
-    var camSubframeDyNorm by remember { mutableFloatStateOf(0f) }
+    var camTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     val latestCameraOverlay by rememberUpdatedState(overlayBitmap)
     val hasActiveCameraOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
     LaunchedEffect(isPaused, hasActiveCameraOverlay) {
-        if (isPaused || !hasActiveCameraOverlay) {
-            camSubframeDxNorm = 0f
-            camSubframeDyNorm = 0f
+        if (!hasActiveCameraOverlay) {
+            camTransform = SharedSubframeMotionDelta()
+            return@LaunchedEffect
+        }
+        if (isPaused) {
             return@LaunchedEffect
         }
         while (isActive) {
             withFrameNanos {
                 val activeOverlay = latestCameraOverlay
                 if (activeOverlay == null || activeOverlay.isRecycled) {
-                    if (camSubframeDxNorm != 0f || camSubframeDyNorm != 0f) {
-                        camSubframeDxNorm = 0f
-                        camSubframeDyNorm = 0f
+                    if (camTransform.dxNorm != 0f || camTransform.dyNorm != 0f) {
+                        camTransform = SharedSubframeMotionDelta()
                     }
                 } else {
-                    val (dx, dy) = onSampleSubframeDelta()
-                    if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
-                        kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
+                    val sampled = onSampleSubframeTransform()
+                    if (abs(sampled.dxNorm - camTransform.dxNorm) > 0.0001f ||
+                        abs(sampled.dyNorm - camTransform.dyNorm) > 0.0001f ||
+                        abs(sampled.scaleX - camTransform.scaleX) > 0.001f ||
+                        abs(sampled.scaleY - camTransform.scaleY) > 0.001f
                     ) {
-                        camSubframeDxNorm = dx
-                        camSubframeDyNorm = dy
+                        camTransform = sampled
                     }
                 }
             }
@@ -1204,14 +1298,16 @@ private fun LiveCameraBlurPreviewBox(
                                     rawBmp
                                 }
                                 if (oriented.width > 0 && oriented.height > 0) {
+                                    val captureWallNanos = System.nanoTime()
+                                    val sensorTsMs = imageProxy.imageInfo.timestamp / 1_000_000L
                                     val ratio = oriented.width.toFloat() / oriented.height.toFloat()
-                                    if (kotlin.math.abs(ratio - previewAspectRatio) > 0.03f) {
+                                    if (abs(ratio - previewAspectRatio) > 0.03f) {
                                         mainExecutor.execute {
                                             if (!disposed) previewAspectRatio = ratio
                                         }
                                     }
-                                    onReportFrameTimestamp(imageProxy.imageInfo.timestamp / 1_000_000L)
-                                    onScanFrame(oriented)
+                                    onReportFrameTimestamp(sensorTsMs)
+                                    onScanFrameSynced(oriented, sensorTsMs, captureWallNanos)
                                 } else {
                                     oriented.recycle()
                                 }
@@ -1383,8 +1479,11 @@ private fun LiveCameraBlurPreviewBox(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
-                                    translationX = camSubframeDxNorm * camWidthPx
-                                    translationY = camSubframeDyNorm * camHeightPx
+                                    transformOrigin = TransformOrigin(camTransform.pivotXNorm, camTransform.pivotYNorm)
+                                    scaleX = camTransform.scaleX
+                                    scaleY = camTransform.scaleY
+                                    translationX = camTransform.dxNorm * camWidthPx
+                                    translationY = camTransform.dyNorm * camHeightPx
                                 }
                         )
                     }
@@ -1502,9 +1601,23 @@ private fun VideoStudioContent(
     settings: AppSettings,
     liveVideoRegions: List<RectF>,
     liveVideoOverlayBitmap: Bitmap?,
+    isLiveVideoRecorderActive: Boolean = false,
+    hasCameraPermission: Boolean = false,
+    cameraPermissionDenied: Boolean = false,
+    liveRecorderOverlayBitmap: Bitmap? = null,
+    liveRecorderRegionsCount: Int = 0,
     isExpandedScreen: Boolean,
     onPickVideo: () -> Unit,
     onRecordVideo: () -> Unit,
+    onDismissCameraPermissionWarning: () -> Unit = {},
+    onRequestCameraPermission: () -> Unit = {},
+    onFallbackSystemVideoCapture: () -> Unit = {},
+    onVideoRecordedFile: (java.io.File) -> Unit = {},
+    onCloseVideoRecorder: () -> Unit = {},
+    onScanLiveRecorderFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> bmp.recycle() },
+    canScanLiveRecorderFrame: () -> Boolean = { true },
+    onResetLiveRecorderTracking: () -> Unit = {},
+    onSampleLiveRecorderSubframeTransform: () -> SharedSubframeMotionDelta = { SharedSubframeMotionDelta() },
     onScanLiveVideoFrame: (Bitmap) -> Unit,
     onResetLiveVideoTracking: () -> Unit,
     onStartVideoBlur: () -> Unit,
@@ -1521,7 +1634,12 @@ private fun VideoStudioContent(
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
     canScanLiveVideoFrame: () -> Boolean = { true },
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
-    onReportLiveVideoFrameTimestamp: (Long) -> Unit = {}
+    onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
+    onScanLiveVideoFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveVideoFrame(bmp) },
+    onSampleLiveVideoSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveVideoSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    }
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1549,13 +1667,73 @@ private fun VideoStudioContent(
                         .minimumInteractiveComponentSize()
                         .testTag("record_video_button")
                 ) {
-                    Icon(Icons.Rounded.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        imageVector = if (isLiveVideoRecorderActive) Icons.Rounded.Close else Icons.Rounded.CameraAlt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("تصوير فيديو")
+                    Text(if (isLiveVideoRecorderActive) "إغلاق التصوير" else "تصوير فيديو")
                 }
             }
 
-            when (videoState) {
+            if (isLiveVideoRecorderActive && hasCameraPermission) {
+                LiveVideoRecorderBox(
+                    overlayBitmap = liveRecorderOverlayBitmap,
+                    regionsCount = liveRecorderRegionsCount,
+                    canScanFrame = canScanLiveRecorderFrame,
+                    onScanFrameSynced = onScanLiveRecorderFrameSynced,
+                    onResetTracking = onResetLiveRecorderTracking,
+                    onSampleSubframeTransform = onSampleLiveRecorderSubframeTransform,
+                    onVideoRecordedFile = onVideoRecordedFile,
+                    onFallbackSystemCapture = onFallbackSystemVideoCapture,
+                    onClose = onCloseVideoRecorder
+                )
+            } else {
+                if (cameraPermissionDenied) {
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("video_camera_permission_denied_card"),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = "إذن الكاميرا مطلوب لتصوير الفيديو بالتمويه الفوري",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "تُعالَج الإطارات محلياً بالذاكرة لتطبيق الضبابية بسلاسة أثناء التصوير وبعده دون حفظ ملفات في المعرض إلا عند التصدير.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = onRequestCameraPermission,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("منح الإذن")
+                                }
+                                OutlinedButton(
+                                    onClick = onDismissCameraPermissionWarning,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("إغلاق")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                when (videoState) {
                 VideoStudioState.Empty -> {
                     EmeraldCardSurface(modifier = Modifier.fillMaxWidth()) {
                         Column(
@@ -1661,14 +1839,16 @@ private fun VideoStudioContent(
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
                                 maxCaptureSide = when (settings.powerProfile) {
-                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
-                                    com.example.domain.model.PowerProfile.BALANCED -> 780
-                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 600
+                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 640
+                                    com.example.domain.model.PowerProfile.BALANCED -> 512
+                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 416
                                 },
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
+                                onScanFrameSynced = onScanLiveVideoFrameSynced,
                                 onResetTracking = onResetLiveVideoTracking,
                                 onSampleSubframeDelta = onSampleLiveVideoSubframeDelta,
+                                onSampleSubframeTransform = onSampleLiveVideoSubframeTransform,
                                 onReportFrameTimestamp = onReportLiveVideoFrameTimestamp
                             )
 
@@ -1827,6 +2007,7 @@ private fun VideoStudioContent(
                     )
                 }
             }
+            }
         }
     }
 
@@ -1904,25 +2085,447 @@ private fun VideoStudioContent(
 }
 
 @Composable
+private fun LiveVideoRecorderBox(
+    overlayBitmap: Bitmap?,
+    regionsCount: Int,
+    canScanFrame: () -> Boolean,
+    onScanFrameSynced: (Bitmap, Long, Long) -> Unit,
+    onResetTracking: () -> Unit,
+    onSampleSubframeTransform: () -> SharedSubframeMotionDelta,
+    onVideoRecordedFile: (java.io.File) -> Unit,
+    onFallbackSystemCapture: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
+    var isRecording by remember { mutableStateOf(false) }
+    var isFinalizing by remember { mutableStateOf(false) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    var previewAspectRatio by remember { mutableFloatStateOf(3f / 4f) }
+    var cameraError by remember { mutableStateOf<String?>(null) }
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var boxWidthPx by remember { mutableIntStateOf(0) }
+    var boxHeightPx by remember { mutableIntStateOf(0) }
+    var recorderTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
+
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val recorder = remember(context) {
+        InAppVideoRecorder(context) {
+            ContextCompat.getMainExecutor(context).execute {
+                isRecording = false
+                isFinalizing = false
+                cameraError = "تعذر بدء مسجل الفيديو الداخلي على هذا الجهاز."
+            }
+        }
+    }
+
+    val latestOverlay by rememberUpdatedState(overlayBitmap)
+    val latestIsRecording by rememberUpdatedState(isRecording)
+    val hasActiveOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
+
+    LaunchedEffect(isRecording) {
+        if (!isRecording) {
+            elapsedSec = 0
+            return@LaunchedEffect
+        }
+        val startedMs = System.nanoTime() / 1_000_000L
+        while (isActive && isRecording) {
+            elapsedSec = (((System.nanoTime() / 1_000_000L) - startedMs) / 1000L).toInt().coerceAtLeast(0)
+            delay(250L)
+        }
+    }
+
+    LaunchedEffect(hasActiveOverlay) {
+        if (!hasActiveOverlay) {
+            recorderTransform = SharedSubframeMotionDelta()
+            return@LaunchedEffect
+        }
+        while (isActive) {
+            withFrameNanos {
+                val activeOverlay = latestOverlay
+                if (activeOverlay == null || activeOverlay.isRecycled) {
+                    if (recorderTransform.dxNorm != 0f || recorderTransform.dyNorm != 0f) {
+                        recorderTransform = SharedSubframeMotionDelta()
+                    }
+                } else {
+                    val sampled = onSampleSubframeTransform()
+                    if (abs(sampled.dxNorm - recorderTransform.dxNorm) > 0.0001f ||
+                        abs(sampled.dyNorm - recorderTransform.dyNorm) > 0.0001f ||
+                        abs(sampled.scaleX - recorderTransform.scaleX) > 0.001f ||
+                        abs(sampled.scaleY - recorderTransform.scaleY) > 0.001f
+                    ) {
+                        recorderTransform = sampled
+                    }
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            recorder.abortAndRelease()
+            analysisExecutor.shutdownNow()
+            onResetTracking()
+        }
+    }
+
+    DisposableEffect(previewViewRef, lensFacing, lifecycleOwner) {
+        val pv = previewViewRef
+        if (pv == null) {
+            onDispose {}
+        } else {
+            var disposed = false
+            var boundProvider: ProcessCameraProvider? = null
+            val providerFuture = runCatching { ProcessCameraProvider.getInstance(context) }.getOrNull()
+            if (providerFuture == null) {
+                cameraError = "تعذر تهيئة الكاميرا لتصوير الفيديو المباشر."
+                onDispose {}
+            } else {
+                val mainExecutor = ContextCompat.getMainExecutor(context)
+                providerFuture.addListener({
+                    if (disposed) return@addListener
+                    try {
+                        val cameraProvider = providerFuture.get()
+                        boundProvider = cameraProvider
+                        cameraProvider.unbindAll()
+
+                        val requestedSelector = CameraSelector.Builder().requireLensFacing(lensFacing).build()
+                        val actualLensFacing = if (cameraProvider.hasCamera(requestedSelector)) {
+                            lensFacing
+                        } else if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                            CameraSelector.LENS_FACING_BACK
+                        } else {
+                            CameraSelector.LENS_FACING_FRONT
+                        }
+                        val selector = CameraSelector.Builder().requireLensFacing(actualLensFacing).build()
+
+                        val resolutionSelector = ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+                            .setResolutionStrategy(
+                                ResolutionStrategy(
+                                    Size(640, 480),
+                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                )
+                            )
+                            .build()
+
+                        val preview = Preview.Builder()
+                            .setResolutionSelector(resolutionSelector)
+                            .build()
+                            .also { it.surfaceProvider = pv.surfaceProvider }
+
+                        val imageAnalysis = ImageAnalysis.Builder()
+                            .setResolutionSelector(resolutionSelector)
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                            .build()
+
+                        imageAnalysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                            try {
+                                if (disposed) return@setAnalyzer
+                                val recordingNow = latestIsRecording
+                                val shouldScan = canScanFrame()
+                                if (!recordingNow && !shouldScan) return@setAnalyzer
+
+                                val captureWallNanos = System.nanoTime()
+                                val sensorTsMs = imageProxy.imageInfo.timestamp / 1_000_000L
+                                val rawBmp = imageProxy.toBitmap()
+                                val rotation = imageProxy.imageInfo.rotationDegrees
+                                val isFront = actualLensFacing == CameraSelector.LENS_FACING_FRONT
+                                val oriented = if (rotation != 0 || isFront) {
+                                    val matrix = Matrix().apply {
+                                        if (rotation != 0) postRotate(rotation.toFloat())
+                                        if (isFront) postScale(-1f, 1f)
+                                    }
+                                    Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
+                                        .also { if (it !== rawBmp) rawBmp.recycle() }
+                                } else {
+                                    rawBmp
+                                }
+                                if (oriented.width > 0 && oriented.height > 0) {
+                                    val ratio = oriented.width.toFloat() / oriented.height.toFloat()
+                                    if (abs(ratio - previewAspectRatio) > 0.03f) {
+                                        mainExecutor.execute {
+                                            if (!disposed) previewAspectRatio = ratio
+                                        }
+                                    }
+                                    if (recordingNow) {
+                                        recorder.submitFrame(oriented)
+                                    }
+                                    if (shouldScan) {
+                                        onScanFrameSynced(oriented, sensorTsMs, captureWallNanos)
+                                    } else {
+                                        oriented.recycle()
+                                    }
+                                } else {
+                                    oriented.recycle()
+                                }
+                            } catch (_: Throwable) {
+                                // Ignore transient conversion failure without breaking capture
+                            } finally {
+                                imageProxy.close()
+                            }
+                        }
+
+                        val group = UseCaseGroup.Builder().apply {
+                            pv.viewPort?.let { setViewPort(it) }
+                            addUseCase(preview)
+                            addUseCase(imageAnalysis)
+                        }.build()
+                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, group)
+                        cameraError = null
+                    } catch (_: Throwable) {
+                        cameraError = "الكاميرا غير متاحة أو قيد الاستخدام حالياً."
+                    }
+                }, mainExecutor)
+
+                onDispose {
+                    disposed = true
+                    runCatching { boundProvider?.unbindAll() }
+                }
+            }
+        }
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("live_video_recorder_card"),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            if (cameraError != null) {
+                InfoBannerCard(
+                    title = "تصوير الفيديو المباشر",
+                    body = cameraError.orEmpty(),
+                    icon = Icons.Rounded.Videocam,
+                    isWarning = true
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onFallbackSystemCapture,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text("استخدام كاميرا النظام")
+                    }
+                    OutlinedButton(
+                        onClick = onClose,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text("إغلاق")
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(previewAspectRatio.coerceIn(0.56f, 1.6f))
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color.Black)
+                        .onSizeChanged {
+                            boxWidthPx = it.width
+                            boxHeightPx = it.height
+                        }
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PreviewView(ctx).apply {
+                                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                scaleType = PreviewView.ScaleType.FIT_CENTER
+                                previewViewRef = this
+                            }
+                        },
+                        update = { pv -> previewViewRef = pv },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    if (overlayBitmap != null && !overlayBitmap.isRecycled) {
+                        Image(
+                            bitmap = overlayBitmap.asImageBitmap(),
+                            contentDescription = "طبقة ضبابية فورية أثناء تصوير الفيديو",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    transformOrigin = TransformOrigin(recorderTransform.pivotXNorm, recorderTransform.pivotYNorm)
+                                    scaleX = recorderTransform.scaleX
+                                    scaleY = recorderTransform.scaleY
+                                    translationX = recorderTransform.dxNorm * boxWidthPx
+                                    translationY = recorderTransform.dyNorm * boxHeightPx
+                                }
+                        )
+                    }
+
+                    val timerFormatted = String.format(
+                        Locale.US,
+                        "%02d:%02d",
+                        elapsedSec / 60,
+                        elapsedSec % 60
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp),
+                        shape = RoundedCornerShape(50),
+                        color = if (isRecording) {
+                            Color(0xFFB71C1C).copy(alpha = 0.85f)
+                        } else {
+                            Color.Black.copy(alpha = 0.65f)
+                        }
+                    ) {
+                        Text(
+                            text = if (isRecording) {
+                                "جارٍ التصوير $timerFormatted • ملامح: $regionsCount"
+                            } else {
+                                "تمويه مباشر للتصوير • ملامح: $regionsCount"
+                            },
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                if (!isRecording && !isFinalizing) {
+                                    onResetTracking()
+                                    lensFacing = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                                        CameraSelector.LENS_FACING_BACK
+                                    } else {
+                                        CameraSelector.LENS_FACING_FRONT
+                                    }
+                                }
+                            },
+                            enabled = !isRecording && !isFinalizing,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("flip_video_camera_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Cameraswitch,
+                                contentDescription = "تبديل الكاميرا"
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                if (isFinalizing) return@Button
+                                if (!isRecording) {
+                                    if (recorder.start()) {
+                                        isRecording = true
+                                    } else {
+                                        onFallbackSystemCapture()
+                                    }
+                                } else {
+                                    isRecording = false
+                                    isFinalizing = true
+                                    val mainExecutor = ContextCompat.getMainExecutor(context)
+                                    recorder.stop { file ->
+                                        mainExecutor.execute {
+                                            isFinalizing = false
+                                            if (file != null) {
+                                                onVideoRecordedFile(file)
+                                            } else {
+                                                cameraError = "لم يتم حفظ لقطة كافية؛ جرّب التصوير لمدة أطول قليلاً."
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            enabled = !isFinalizing,
+                            shape = RoundedCornerShape(50),
+                            colors = if (isRecording) {
+                                ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                            } else {
+                                ButtonDefaults.buttonColors()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("toggle_video_recording_button")
+                        ) {
+                            Icon(
+                                imageVector = if (isRecording) Icons.Rounded.Stop else Icons.Rounded.Videocam,
+                                contentDescription = if (isRecording) "إيقاف التصوير" else "بدء التصوير",
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                when {
+                                    isFinalizing -> "جارٍ التجهيز..."
+                                    isRecording -> "إيقاف وإنهاء"
+                                    else -> "بدء التصوير"
+                                }
+                            )
+                        }
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                recorder.abortAndRelease()
+                                onClose()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("close_video_recorder_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "إغلاق التصوير"
+                            )
+                        }
+                    }
+                }
+            }
+
+            PrivacyBadgePill(
+                text = "تمويه متزامن مع زمن الإطار بالذاكرة • لا يُحفظ في المعرض إلا عند اختيارك التصدير",
+                modifier = Modifier.testTag("in_memory_only_badge")
+            )
+        }
+    }
+}
+
+@Composable
 private fun LiveTrackedVideoPreviewBox(
     uri: Uri,
     liveTrackingEnabled: Boolean,
     overlayBitmap: Bitmap?,
     scanIntervalMs: Long,
-    maxCaptureSide: Int = 680,
+    maxCaptureSide: Int = 512,
     canScanFrame: () -> Boolean,
     onScanFrame: (Bitmap) -> Unit,
     onResetTracking: () -> Unit,
     onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
-    onReportFrameTimestamp: (Long) -> Unit = {}
+    onReportFrameTimestamp: (Long) -> Unit = {},
+    onScanFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanFrame(bmp) },
+    onSampleSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    }
 ) {
     val context = LocalContext.current
     var isPlaying by remember(uri) { mutableStateOf(true) }
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var boxWidthPx by remember { mutableIntStateOf(0) }
     var boxHeightPx by remember { mutableIntStateOf(0) }
-    var subframeDxNorm by remember { mutableFloatStateOf(0f) }
-    var subframeDyNorm by remember { mutableFloatStateOf(0f) }
+    var videoAspectRatio by remember(uri) { mutableFloatStateOf(16f / 10f) }
+    var lastCapturedMediaTsMs by remember(uri) { mutableLongStateOf(-1L) }
+    var subframeTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
 
     LaunchedEffect(uri) {
         onResetTracking()
@@ -1931,26 +2534,29 @@ private fun LiveTrackedVideoPreviewBox(
     val latestVideoOverlay by rememberUpdatedState(overlayBitmap)
     val hasActiveVideoOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
     LaunchedEffect(liveTrackingEnabled, isPlaying, hasActiveVideoOverlay) {
-        if (!liveTrackingEnabled || !isPlaying || !hasActiveVideoOverlay) {
-            subframeDxNorm = 0f
-            subframeDyNorm = 0f
+        if (!liveTrackingEnabled || !hasActiveVideoOverlay) {
+            subframeTransform = SharedSubframeMotionDelta()
+            return@LaunchedEffect
+        }
+        if (!isPlaying) {
+            // Keep paused blur frozen right on the face instead of snapping backward to (0, 0)
             return@LaunchedEffect
         }
         while (isActive) {
             withFrameNanos {
                 val activeOverlay = latestVideoOverlay
                 if (activeOverlay == null || activeOverlay.isRecycled) {
-                    if (subframeDxNorm != 0f || subframeDyNorm != 0f) {
-                        subframeDxNorm = 0f
-                        subframeDyNorm = 0f
+                    if (subframeTransform.dxNorm != 0f || subframeTransform.dyNorm != 0f) {
+                        subframeTransform = SharedSubframeMotionDelta()
                     }
                 } else {
-                    val (dx, dy) = onSampleSubframeDelta()
-                    if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
-                        kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
+                    val sampled = onSampleSubframeTransform()
+                    if (abs(sampled.dxNorm - subframeTransform.dxNorm) > 0.0001f ||
+                        abs(sampled.dyNorm - subframeTransform.dyNorm) > 0.0001f ||
+                        abs(sampled.scaleX - subframeTransform.scaleX) > 0.001f ||
+                        abs(sampled.scaleY - subframeTransform.scaleY) > 0.001f
                     ) {
-                        subframeDxNorm = dx
-                        subframeDyNorm = dy
+                        subframeTransform = sampled
                     }
                 }
             }
@@ -1968,6 +2574,14 @@ private fun LiveTrackedVideoPreviewBox(
 
     DisposableEffect(exoPlayer) {
         val listener = object : androidx.media3.common.Player.Listener {
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val aspect = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) /
+                        videoSize.height.toFloat()
+                    videoAspectRatio = aspect.coerceIn(0.56f, 1.85f)
+                }
+            }
+
             override fun onPositionDiscontinuity(
                 oldPosition: androidx.media3.common.Player.PositionInfo,
                 newPosition: androidx.media3.common.Player.PositionInfo,
@@ -1977,6 +2591,7 @@ private fun LiveTrackedVideoPreviewBox(
                     reason == androidx.media3.common.Player.DISCONTINUITY_REASON_AUTO_TRANSITION ||
                     reason == androidx.media3.common.Player.DISCONTINUITY_REASON_REMOVE
                 ) {
+                    lastCapturedMediaTsMs = -1L
                     onResetTracking()
                 }
             }
@@ -1985,6 +2600,7 @@ private fun LiveTrackedVideoPreviewBox(
                 if (playbackState == androidx.media3.common.Player.STATE_ENDED ||
                     playbackState == androidx.media3.common.Player.STATE_IDLE
                 ) {
+                    lastCapturedMediaTsMs = -1L
                     onResetTracking()
                 }
             }
@@ -2001,34 +2617,38 @@ private fun LiveTrackedVideoPreviewBox(
         val tv = textureViewRef ?: return@LaunchedEffect
         val effectiveScanStepMs = scanIntervalMs.coerceAtLeast(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         while (isActive && liveTrackingEnabled && isPlaying) {
-            val submitted = if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
-                val rawW = tv.width.coerceAtLeast(360)
-                val rawH = tv.height.coerceAtLeast(240)
-                val capScale = (maxCaptureSide.toFloat() / maxOf(rawW, rawH).toFloat()).coerceAtMost(1f)
-                val capW = (rawW * capScale).roundToInt().coerceAtLeast(360)
-                val capH = (rawH * capScale).roundToInt().coerceAtLeast(240)
+            var submitted = false
+            if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
                 val frameTimestampMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(-1L)
-                val frame = runCatching { tv.getBitmap(capW, capH) }.getOrNull()
-                if (frame != null) {
-                    if (frameTimestampMs >= 0L) {
-                        onReportFrameTimestamp(frameTimestampMs)
+                val sameFrameStalled = frameTimestampMs >= 0L &&
+                    frameTimestampMs == lastCapturedMediaTsMs &&
+                    latestVideoOverlay != null
+                if (!sameFrameStalled) {
+                    val rawW = tv.width.coerceAtLeast(360)
+                    val rawH = tv.height.coerceAtLeast(240)
+                    val capScale = (maxCaptureSide.toFloat() / maxOf(rawW, rawH).toFloat()).coerceAtMost(1f)
+                    val capW = (rawW * capScale).roundToInt().coerceAtLeast(288)
+                    val capH = (rawH * capScale).roundToInt().coerceAtLeast(200)
+                    val captureWallNanos = System.nanoTime()
+                    val frame = runCatching { tv.getBitmap(capW, capH) }.getOrNull()
+                    if (frame != null) {
+                        if (frameTimestampMs >= 0L) {
+                            lastCapturedMediaTsMs = frameTimestampMs
+                            onReportFrameTimestamp(frameTimestampMs)
+                        }
+                        onScanFrameSynced(frame, frameTimestampMs, captureWallNanos)
+                        submitted = true
                     }
-                    onScanFrame(frame)
-                    true
-                } else {
-                    false
                 }
-            } else {
-                false
             }
-            delay(if (submitted) effectiveScanStepMs else 6L)
+            delay(if (submitted) effectiveScanStepMs else 4L)
         }
     }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .aspectRatio(16f / 10f)
+            .aspectRatio(videoAspectRatio)
             .clip(RoundedCornerShape(16.dp))
             .background(Color.Black)
             .onSizeChanged {
@@ -2057,8 +2677,11 @@ private fun LiveTrackedVideoPreviewBox(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        translationX = subframeDxNorm * boxWidthPx
-                        translationY = subframeDyNorm * boxHeightPx
+                        transformOrigin = TransformOrigin(subframeTransform.pivotXNorm, subframeTransform.pivotYNorm)
+                        scaleX = subframeTransform.scaleX
+                        scaleY = subframeTransform.scaleY
+                        translationX = subframeTransform.dxNorm * boxWidthPx
+                        translationY = subframeTransform.dyNorm * boxHeightPx
                     }
             )
         }

@@ -47,6 +47,7 @@ import com.example.domain.model.ThemePreference
 import com.example.domain.model.UserAccountProfile
 import com.example.domain.model.VideoStudioState
 import com.example.service.ScreenShieldService
+import com.example.shared.SharedSubframeMotionDelta
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -867,8 +868,7 @@ class GhaddViewModel(
     private val _liveCameraRegionsCount = MutableStateFlow(0)
     val liveCameraRegionsCount: StateFlow<Int> = _liveCameraRegionsCount.asStateFlow()
 
-    @Volatile
-    private var isLiveVideoScanning = false
+    private val isLiveVideoScanning = AtomicBoolean(false)
     private val isLiveCameraScanning = AtomicBoolean(false)
     private var lastLiveNonEmptyMs = 0L
     private var lastLiveDetectorRunMs = 0L
@@ -876,14 +876,15 @@ class GhaddViewModel(
     private var liveConsecutiveSkips = 0
     private var liveConsecutiveEmpty = 0
     @Volatile
-    private var liveVideoOverlayAnchorMs = 0L
+    private var liveVideoOverlayAnchorNanos = 0L
+    private var videoMediaToWallOffsetNanos = Long.MIN_VALUE
     private var lastLiveCameraNonEmptyMs = 0L
     private var lastLiveCameraDetectorRunMs = 0L
     private var lastLiveCameraInferMs = 0L
     private var liveCameraConsecutiveSkips = 0
     private var liveCameraConsecutiveEmpty = 0
     @Volatile
-    private var liveCameraOverlayAnchorMs = 0L
+    private var liveCameraOverlayAnchorNanos = 0L
     @Volatile
     private var pendingLiveCameraTimestampMs = -1L
     private var lastLiveCameraTimestampMs = -1L
@@ -936,20 +937,32 @@ class GhaddViewModel(
     private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 26.0f)
     private var lastBrowserNormalizedRegions: List<RectF> = emptyList()
 
-    fun canScanLiveVideoFrame(): Boolean = !isLiveVideoScanning
+    fun canScanLiveVideoFrame(): Boolean = !isLiveVideoScanning.get()
 
     fun canScanLiveCameraFrame(): Boolean = !isLiveCameraScanning.get()
 
     fun sampleLiveVideoSubframeDelta(): Pair<Float, Float> {
-        val anchor = liveVideoOverlayAnchorMs
-        if (anchor <= 0L || _liveVideoRegions.value.isEmpty()) return 0f to 0f
-        return liveVideoTracker.subframeDeltaSinceNanos(anchor, System.nanoTime())
+        val anchorNanos = liveVideoOverlayAnchorNanos
+        if (anchorNanos <= 0L || _liveVideoRegions.value.isEmpty()) return 0f to 0f
+        return liveVideoTracker.subframeDeltaFromAnchorNanos(anchorNanos, System.nanoTime())
+    }
+
+    fun sampleLiveVideoSubframeTransform(): SharedSubframeMotionDelta {
+        val anchorNanos = liveVideoOverlayAnchorNanos
+        if (anchorNanos <= 0L || _liveVideoRegions.value.isEmpty()) return SharedSubframeMotionDelta()
+        return liveVideoTracker.subframeTransformFromAnchorNanos(anchorNanos, System.nanoTime())
     }
 
     fun sampleLiveCameraSubframeDelta(): Pair<Float, Float> {
-        val anchor = liveCameraOverlayAnchorMs
-        if (anchor <= 0L || _liveCameraRegionsCount.value <= 0) return 0f to 0f
-        return liveCameraTracker.subframeDeltaSinceNanos(anchor, System.nanoTime())
+        val anchorNanos = liveCameraOverlayAnchorNanos
+        if (anchorNanos <= 0L || _liveCameraRegionsCount.value <= 0) return 0f to 0f
+        return liveCameraTracker.subframeDeltaFromAnchorNanos(anchorNanos, System.nanoTime())
+    }
+
+    fun sampleLiveCameraSubframeTransform(): SharedSubframeMotionDelta {
+        val anchorNanos = liveCameraOverlayAnchorNanos
+        if (anchorNanos <= 0L || _liveCameraRegionsCount.value <= 0) return SharedSubframeMotionDelta()
+        return liveCameraTracker.subframeTransformFromAnchorNanos(anchorNanos, System.nanoTime())
     }
 
     fun reportLiveVideoFrameTimestamp(timestampMs: Long) {
@@ -971,7 +984,7 @@ class GhaddViewModel(
         liveCameraSceneAnalyzer.reset()
         liveCameraGenderStabilizer.clear()
         detector.resetTrackingState()
-        liveCameraOverlayAnchorMs = 0L
+        liveCameraOverlayAnchorNanos = 0L
         pendingLiveCameraTimestampMs = -1L
         lastLiveCameraTimestampMs = -1L
         lastLiveCameraNonEmptyMs = 0L
@@ -987,14 +1000,27 @@ class GhaddViewModel(
     }
 
     fun scanLiveCameraFrame(frameBitmap: Bitmap) {
+        scanLiveCameraFrameSynced(
+            frameBitmap = frameBitmap,
+            frameTimestampMs = pendingLiveCameraTimestampMs,
+            captureWallNanos = System.nanoTime()
+        )
+    }
+
+    fun scanLiveCameraFrameSynced(
+        frameBitmap: Bitmap,
+        frameTimestampMs: Long,
+        captureWallNanos: Long = System.nanoTime()
+    ) {
         if (!isLiveCameraScanning.compareAndSet(false, true)) {
             frameBitmap.recycle()
             return
         }
-        val capturedFrameTsMs = pendingLiveCameraTimestampMs
+        val captureNanos = captureWallNanos.takeIf { it > 0L } ?: System.nanoTime()
+        val capturedFrameTsMs = if (frameTimestampMs >= 0L) frameTimestampMs else pendingLiveCameraTimestampMs
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val nowMs = System.nanoTime() / 1_000_000L
+                val nowMs = captureNanos / 1_000_000L
                 if (capturedFrameTsMs >= 0L) {
                     lastLiveCameraTimestampMs = capturedFrameTsMs
                 }
@@ -1066,7 +1092,9 @@ class GhaddViewModel(
                 if (isStaticHold) {
                     liveCameraConsecutiveSkips = 0
                     liveCameraTracker.refreshHold(nowMs)
-                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    if (liveCameraOverlayAnchorNanos <= 0L) {
+                        liveCameraOverlayAnchorNanos = captureNanos
+                    }
                     return@launch
                 }
 
@@ -1211,7 +1239,8 @@ class GhaddViewModel(
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                     antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
                     occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
-                    maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+                    maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+                    nowElapsedNanos = captureNanos
                 )
 
                 val tracked = persistence.tracks
@@ -1276,7 +1305,9 @@ class GhaddViewModel(
 
                 if (reuseStaticCameraOverlay) {
                     result.maskBitmap?.recycle()
-                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    if (liveCameraOverlayAnchorNanos <= 0L) {
+                        liveCameraOverlayAnchorNanos = captureNanos
+                    }
                     _liveCameraRegionsCount.value = predicted.size
                 } else {
                     lastLiveCameraNormalizedRegions = predicted
@@ -1319,7 +1350,7 @@ class GhaddViewModel(
                         }
                     }
                     result.maskBitmap?.recycle()
-                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    liveCameraOverlayAnchorNanos = captureNanos
                     _liveCameraRegionsCount.value = predicted.size
                     _liveCameraOverlayBitmap.value = overlay
                 }
@@ -1337,7 +1368,8 @@ class GhaddViewModel(
         liveVideoSceneAnalyzer.reset()
         liveVideoGenderStabilizer.clear()
         detector.resetTrackingState()
-        liveVideoOverlayAnchorMs = 0L
+        liveVideoOverlayAnchorNanos = 0L
+        videoMediaToWallOffsetNanos = Long.MIN_VALUE
         pendingLiveVideoTimestampMs = -1L
         lastLiveVideoTimestampMs = -1L
         lastLiveNonEmptyMs = 0L
@@ -1351,30 +1383,74 @@ class GhaddViewModel(
     }
 
     fun scanLiveVideoFrame(frameBitmap: Bitmap) {
-        if (isLiveVideoScanning) {
+        scanLiveVideoFrameSynced(
+            frameBitmap = frameBitmap,
+            frameTimestampMs = pendingLiveVideoTimestampMs,
+            captureWallNanos = System.nanoTime()
+        )
+    }
+
+    fun scanLiveVideoFrameSynced(
+        frameBitmap: Bitmap,
+        frameTimestampMs: Long,
+        captureWallNanos: Long = System.nanoTime()
+    ) {
+        if (!isLiveVideoScanning.compareAndSet(false, true)) {
             frameBitmap.recycle()
             return
         }
-        isLiveVideoScanning = true
-        val capturedFrameTsMs = pendingLiveVideoTimestampMs
+        val captureNanos = captureWallNanos.takeIf { it > 0L } ?: System.nanoTime()
+        val capturedFrameTsMs = if (frameTimestampMs >= 0L) frameTimestampMs else pendingLiveVideoTimestampMs
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val nowMs = System.nanoTime() / 1_000_000L
                 val prevTsMs = lastLiveVideoTimestampMs
+                var effectiveCaptureNanos = captureNanos
                 if (capturedFrameTsMs >= 0L) {
-                    if (prevTsMs >= 0L && capturedFrameTsMs + 300L < prevTsMs) {
-                        // Video looped or sought backwards cleanly reset stale tracks
+                    val soughtOrLooped = prevTsMs >= 0L && (
+                        capturedFrameTsMs + 220L < prevTsMs ||
+                            kotlin.math.abs(capturedFrameTsMs - prevTsMs) > 900L
+                        )
+                    if (soughtOrLooped) {
+                        // Video looped or sought: immediately clear stale tracks & re-anchor clock
                         liveVideoTracker.reset()
                         liveVideoFaceCache.reset()
                         liveVideoHaloTracker.reset()
                         liveVideoSceneAnalyzer.reset()
                         liveVideoGenderStabilizer.clear()
                         detector.resetTrackingState()
+                        liveVideoOverlayAnchorNanos = 0L
+                        videoMediaToWallOffsetNanos = Long.MIN_VALUE
+                        lastLiveNonEmptyMs = 0L
+                        lastLiveDetectorRunMs = 0L
                         _liveVideoRegions.value = emptyList()
                         _liveVideoOverlayBitmap.value = null
                     }
+                    if (videoMediaToWallOffsetNanos == Long.MIN_VALUE) {
+                        videoMediaToWallOffsetNanos = captureNanos - capturedFrameTsMs * 1_000_000L
+                    } else {
+                        val mappedNanos = capturedFrameTsMs * 1_000_000L + videoMediaToWallOffsetNanos
+                        val clockDriftNanos = captureNanos - mappedNanos
+                        if (kotlin.math.abs(clockDriftNanos) > 85_000_000L) {
+                            // Re-align gradually after playback pause/stall without losing track momentum
+                            videoMediaToWallOffsetNanos = captureNanos - capturedFrameTsMs * 1_000_000L
+                            effectiveCaptureNanos = captureNanos
+                        } else {
+                            videoMediaToWallOffsetNanos += (clockDriftNanos * 0.25).toLong()
+                            effectiveCaptureNanos = mappedNanos
+                        }
+                    }
+                    if (prevTsMs >= 0L &&
+                        capturedFrameTsMs == prevTsMs &&
+                        _liveVideoOverlayBitmap.value != null &&
+                        _liveVideoRegions.value.isNotEmpty()
+                    ) {
+                        // Same media timestamp (paused / duplicate surface read): hold without drift
+                        liveVideoTracker.refreshHold(effectiveCaptureNanos / 1_000_000L)
+                        return@launch
+                    }
                     lastLiveVideoTimestampMs = capturedFrameTsMs
                 }
+                val nowMs = effectiveCaptureNanos / 1_000_000L
                 val activeSettings = settings.value
                 val absenceFrames = activeSettings.effectiveAbsenceConfirmFrames
                 val ttlMs = activeSettings.effectiveStaleBoxTtlMs
@@ -1442,7 +1518,9 @@ class GhaddViewModel(
                 if (isStaticHold) {
                     liveConsecutiveSkips = 0
                     liveVideoTracker.refreshHold(nowMs)
-                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    if (liveVideoOverlayAnchorNanos <= 0L) {
+                        liveVideoOverlayAnchorNanos = effectiveCaptureNanos
+                    }
                     return@launch
                 }
 
@@ -1582,7 +1660,8 @@ class GhaddViewModel(
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                     antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
                     occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
-                    maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+                    maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+                    nowElapsedNanos = effectiveCaptureNanos
                 )
 
                 val tracked = persistence.tracks
@@ -1649,7 +1728,9 @@ class GhaddViewModel(
 
                 if (reuseStaticVideoOverlay) {
                     result.maskBitmap?.recycle()
-                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    if (liveVideoOverlayAnchorNanos <= 0L) {
+                        liveVideoOverlayAnchorNanos = effectiveCaptureNanos
+                    }
                     _liveVideoRegions.value = predicted
                 } else {
                     val overlay = if (predicted.isEmpty()) {
@@ -1690,13 +1771,13 @@ class GhaddViewModel(
                         }
                     }
                     result.maskBitmap?.recycle()
-                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    liveVideoOverlayAnchorNanos = effectiveCaptureNanos
                     _liveVideoRegions.value = predicted
                     _liveVideoOverlayBitmap.value = overlay
                 }
             } finally {
                 frameBitmap.recycle()
-                isLiveVideoScanning = false
+                isLiveVideoScanning.set(false)
             }
         }
     }

@@ -112,6 +112,15 @@ data class SharedTrackedRegion(
     }
 }
 
+data class SharedSubframeMotionDelta(
+    val dxNorm: Float = 0f,
+    val dyNorm: Float = 0f,
+    val scaleX: Float = 1f,
+    val scaleY: Float = 1f,
+    val pivotXNorm: Float = 0.5f,
+    val pivotYNorm: Float = 0.5f
+)
+
 /**
  * Pure Kotlin continuous motion tracker supporting sudden lateral reversals,
  * distance shrink scaling, hold grace windows, and immediate eviction of rejected gender tracks.
@@ -154,6 +163,64 @@ class SharedMotionTracker(
                 track.copy(bounds = track.interpolateBoundsAtNanos(nowElapsedNanos))
             }
         }
+    }
+
+    /**
+     * Computes timestamp-anchored sub-frame translation & scale offset between [anchorElapsedNanos]
+     * (the exact capture timestamp of the source frame used to render the blur overlay) and
+     * [nowElapsedNanos] (the live VSync display time), compensating both inference latency and
+     * inter-scan target motion without snap-back.
+     */
+    fun subframeTransformSinceNanos(
+        anchorElapsedNanos: Long,
+        nowElapsedNanos: Long = System.nanoTime(),
+        maxHoldMs: Long = PERSISTENCE_MS
+    ): SharedSubframeMotionDelta {
+        if (activeTracks.isEmpty() || anchorElapsedNanos <= 0L) {
+            return SharedSubframeMotionDelta()
+        }
+        val effectiveNowNanos = max(anchorElapsedNanos, nowElapsedNanos)
+        val nowElapsedMs = effectiveNowNanos / 1_000_000L
+        var sumDx = 0f
+        var sumDy = 0f
+        var sumScaleX = 0f
+        var sumScaleY = 0f
+        var sumPivotX = 0f
+        var sumPivotY = 0f
+        var count = 0
+        for (track in activeTracks) {
+            val elapsedSinceSeen = (nowElapsedMs - track.lastSeenElapsedMs).coerceAtLeast(0L)
+            if (elapsedSinceSeen > maxHoldMs) continue
+            val atAnchor = track.interpolateBoundsAtNanos(anchorElapsedNanos)
+            val atNow = track.interpolateBoundsAtNanos(effectiveNowNanos)
+            sumDx += (atNow.centerX - atAnchor.centerX)
+            sumDy += (atNow.centerY - atAnchor.centerY)
+            val sx = if (atAnchor.width > 0.015f) {
+                (atNow.width / atAnchor.width).coerceIn(0.84f, 1.22f)
+            } else {
+                1f
+            }
+            val sy = if (atAnchor.height > 0.015f) {
+                (atNow.height / atAnchor.height).coerceIn(0.84f, 1.22f)
+            } else {
+                1f
+            }
+            sumScaleX += sx
+            sumScaleY += sy
+            sumPivotX += atAnchor.centerX
+            sumPivotY += atAnchor.centerY
+            count++
+        }
+        if (count == 0) return SharedSubframeMotionDelta()
+        val inv = 1f / count.toFloat()
+        return SharedSubframeMotionDelta(
+            dxNorm = (sumDx * inv).coerceIn(-0.26f, 0.26f),
+            dyNorm = (sumDy * inv).coerceIn(-0.22f, 0.22f),
+            scaleX = (sumScaleX * inv).coerceIn(0.84f, 1.22f),
+            scaleY = (sumScaleY * inv).coerceIn(0.84f, 1.22f),
+            pivotXNorm = (sumPivotX * inv).coerceIn(0.05f, 0.95f),
+            pivotYNorm = (sumPivotY * inv).coerceIn(0.05f, 0.95f)
+        )
     }
 
     fun evictTracksOverlapping(
@@ -346,7 +413,8 @@ class SharedMotionTracker(
         backgroundDepartureConfirmed: Boolean = false,
         antiFlickerGraceMs: Long = 320L,
         occlusionGraceMs: Long = 550L,
-        maxHoldMissedFrames: Int = 18
+        maxHoldMissedFrames: Int = 18,
+        nowElapsedNanos: Long = nowElapsedMs * 1_000_000L
     ): SharedPersistenceResult {
         if (sceneCut) {
             reset()
@@ -454,7 +522,7 @@ class SharedMotionTracker(
                 val instVyPerSec = (dy / dtSec).coerceIn(-2.0f, 2.0f)
                 val smoothVxPerSec = existing.velocityPerSecX * (1f - velAlpha) + instVxPerSec * velAlpha
                 val smoothVyPerSec = existing.velocityPerSecY * (1f - velAlpha) + instVyPerSec * velAlpha
-                val anchorPrev = existing.interpolateBoundsAt(nowElapsedMs)
+                val anchorPrev = existing.interpolateBoundsAtNanos(nowElapsedNanos)
 
                 updatedTracks.add(
                     SharedTrackedRegion(
@@ -468,7 +536,8 @@ class SharedMotionTracker(
                         lastUpdateElapsedMs = nowElapsedMs,
                         interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 95f),
                         velocityPerSecX = smoothVxPerSec.coerceIn(-2.4f, 2.4f),
-                        velocityPerSecY = smoothVyPerSec.coerceIn(-2.0f, 2.0f)
+                        velocityPerSecY = smoothVyPerSec.coerceIn(-2.0f, 2.0f),
+                        lastUpdateElapsedNanos = nowElapsedNanos
                     )
                 )
             } else {
@@ -523,7 +592,8 @@ class SharedMotionTracker(
                                 lastUpdateElapsedMs = nowElapsedMs,
                                 interpolationDurationMs = rawMissDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 42f),
                                 velocityPerSecX = dampedVxPerSec,
-                                velocityPerSecY = dampedVyPerSec
+                                velocityPerSecY = dampedVyPerSec,
+                                lastUpdateElapsedNanos = nowElapsedNanos
                             )
                         )
                     }
@@ -542,7 +612,8 @@ class SharedMotionTracker(
                     lastSeenElapsedMs = nowElapsedMs,
                     prevBounds = newRect,
                     lastUpdateElapsedMs = nowElapsedMs,
-                    interpolationDurationMs = TARGET_INTERP_WINDOW_MS
+                    interpolationDurationMs = TARGET_INTERP_WINDOW_MS,
+                    lastUpdateElapsedNanos = nowElapsedNanos
                 )
             )
         }

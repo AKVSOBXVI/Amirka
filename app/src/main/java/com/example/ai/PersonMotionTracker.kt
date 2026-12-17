@@ -10,6 +10,7 @@ import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.toNormRect
 import com.example.domain.model.toRectF
 import com.example.shared.SharedMotionTracker
+import com.example.shared.SharedSubframeMotionDelta
 import com.example.shared.SharedTrackedRegion
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -132,24 +133,31 @@ class PersonMotionTracker(
     fun subframeDeltaSinceNanos(
         anchorElapsedMs: Long,
         nowElapsedNanos: Long = System.nanoTime()
+    ): Pair<Float, Float> = subframeDeltaFromAnchorNanos(
+        anchorElapsedNanos = if (anchorElapsedMs > 0L) anchorElapsedMs * 1_000_000L else 0L,
+        nowElapsedNanos = nowElapsedNanos
+    )
+
+    fun subframeDeltaFromAnchorNanos(
+        anchorElapsedNanos: Long,
+        nowElapsedNanos: Long = System.nanoTime()
     ): Pair<Float, Float> {
-        val raw = synchronized(trackerLock) { sharedTracker.currentTracks() }
-        if (raw.isEmpty() || anchorElapsedMs <= 0L) return 0f to 0f
-        val nowElapsedMs = nowElapsedNanos / 1_000_000L
-        var sumDx = 0f
-        var sumDy = 0f
-        var count = 0
-        for (t in raw) {
-            val elapsedSinceSeen = (nowElapsedMs - t.lastSeenElapsedMs).coerceAtLeast(0L)
-            if (elapsedSinceSeen > VIDEO_OCCLUSION_GRACE_MS) continue
-            val atAnchor = t.interpolateBoundsAt(anchorElapsedMs)
-            val atNow = t.interpolateBoundsAtNanos(nowElapsedNanos)
-            sumDx += (atNow.centerX - atAnchor.centerX)
-            sumDy += (atNow.centerY - atAnchor.centerY)
-            count++
-        }
-        if (count == 0) return 0f to 0f
-        return (sumDx / count).coerceIn(-0.22f, 0.22f) to (sumDy / count).coerceIn(-0.18f, 0.18f)
+        val t = subframeTransformFromAnchorNanos(
+            anchorElapsedNanos = anchorElapsedNanos,
+            nowElapsedNanos = nowElapsedNanos
+        )
+        return t.dxNorm to t.dyNorm
+    }
+
+    fun subframeTransformFromAnchorNanos(
+        anchorElapsedNanos: Long,
+        nowElapsedNanos: Long = System.nanoTime()
+    ): SharedSubframeMotionDelta = synchronized(trackerLock) {
+        sharedTracker.subframeTransformSinceNanos(
+            anchorElapsedNanos = anchorElapsedNanos,
+            nowElapsedNanos = nowElapsedNanos,
+            maxHoldMs = VIDEO_OCCLUSION_GRACE_MS
+        )
     }
 
     /**
@@ -213,7 +221,8 @@ class PersonMotionTracker(
         backgroundDepartureConfirmed: Boolean = false,
         antiFlickerGraceMs: Long = ANTI_FLICKER_GRACE_MS,
         occlusionGraceMs: Long = OCCLUSION_PERSISTENCE_GRACE_MS,
-        maxHoldMissedFrames: Int = 18
+        maxHoldMissedFrames: Int = 18,
+        nowElapsedNanos: Long = nowElapsedMs * 1_000_000L
     ): TrackedPersistenceResult {
         val res = synchronized(trackerLock) {
             sharedTracker.updateWithPersistence(
@@ -224,7 +233,8 @@ class PersonMotionTracker(
                 backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                 antiFlickerGraceMs = antiFlickerGraceMs,
                 occlusionGraceMs = occlusionGraceMs,
-                maxHoldMissedFrames = maxHoldMissedFrames
+                maxHoldMissedFrames = maxHoldMissedFrames,
+                nowElapsedNanos = nowElapsedNanos
             )
         }
         return TrackedPersistenceResult(

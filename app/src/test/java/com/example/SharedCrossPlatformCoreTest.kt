@@ -438,4 +438,45 @@ class SharedCrossPlatformCoreTest {
         )
         assertEquals(SharedGender.MALE, state.latchedGender)
     }
+
+    @Test
+    fun sharedMotionTrackerSubframeTransformCompensatesInferenceLatencyWithoutSnapBack() {
+        val tracker = SharedMotionTracker(
+            maxMissedFrames = 14,
+            holdGracePeriodMs = 1800L,
+            strictExpirationTtlMs = 1800L
+        )
+        // Frame 1 captured at t = 1000ms
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(NormRect(0.20f, 0.25f, 0.30f, 0.45f)),
+            nowElapsedMs = 1000L,
+            nowElapsedNanos = 1_000_000_000L
+        )
+        // Frame 2 captured at t = 1030ms (moving right +0.035 and growing closer in width/height)
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(NormRect(0.23f, 0.25f, 0.34f, 0.47f)),
+            nowElapsedMs = 1030L,
+            nowElapsedNanos = 1_030_000_000L
+        )
+
+        // Overlay renders at t = 1100ms, anchored strictly to capture time T_capture = 1030ms (70ms latency)
+        val atDisplay0 = tracker.subframeTransformSinceNanos(
+            anchorElapsedNanos = 1_030_000_000L,
+            nowElapsedNanos = 1_100_000_000L
+        )
+        assertTrue("Expected positive latency-compensated dxNorm at 70ms, got ${atDisplay0.dxNorm}", atDisplay0.dxNorm > 0.03f)
+        assertTrue("Expected positive zoom scaleX > 1.0, got ${atDisplay0.scaleX}", atDisplay0.scaleX > 1.0f)
+
+        // Subsequent VSync frames at 1120ms and 1140ms advance monotonically with zero snap-back
+        val atDisplay1 = tracker.subframeTransformSinceNanos(
+            anchorElapsedNanos = 1_030_000_000L,
+            nowElapsedNanos = 1_120_000_000L
+        )
+        val atDisplay2 = tracker.subframeTransformSinceNanos(
+            anchorElapsedNanos = 1_030_000_000L,
+            nowElapsedNanos = 1_140_000_000L
+        )
+        assertTrue("Monotonic forward chase expected (${atDisplay1.dxNorm} > ${atDisplay0.dxNorm})", atDisplay1.dxNorm > atDisplay0.dxNorm)
+        assertTrue("Monotonic forward chase expected (${atDisplay2.dxNorm} > ${atDisplay1.dxNorm})", atDisplay2.dxNorm > atDisplay1.dxNorm)
+    }
 }

@@ -109,6 +109,7 @@ import com.example.domain.model.PersonFilter
 import com.example.domain.model.ScreenShieldStatus
 import com.example.domain.model.VideoStudioState
 import com.example.service.ScreenShieldService
+import com.example.shared.SharedSubframeMotionDelta
 import com.example.ui.components.CompactEmeraldCtaButton
 import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.GhaddShieldEyeEmblem
@@ -172,6 +173,16 @@ fun ProtectionShieldScreen(
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
     onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
+    onScanLiveCameraFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveCameraFrame(bmp) },
+    onScanLiveVideoFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveVideoFrame(bmp) },
+    onSampleLiveCameraSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveCameraSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    },
+    onSampleLiveVideoSubframeTransform: () -> SharedSubframeMotionDelta = {
+        val (dx, dy) = onSampleLiveVideoSubframeDelta()
+        SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
+    },
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -276,7 +287,11 @@ fun ProtectionShieldScreen(
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
                         onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta,
                         onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
-                        onReportLiveVideoFrameTimestamp = onReportLiveVideoFrameTimestamp
+                        onReportLiveVideoFrameTimestamp = onReportLiveVideoFrameTimestamp,
+                        onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
+                        onScanLiveVideoFrameSynced = onScanLiveVideoFrameSynced,
+                        onSampleLiveCameraSubframeTransform = onSampleLiveCameraSubframeTransform,
+                        onSampleLiveVideoSubframeTransform = onSampleLiveVideoSubframeTransform
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(

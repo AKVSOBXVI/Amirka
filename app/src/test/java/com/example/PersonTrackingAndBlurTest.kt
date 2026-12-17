@@ -4576,4 +4576,41 @@ class PersonTrackingAndBlurTest {
         assertEquals(0, Color.alpha(overlay.getPixel(15, 96)))
         assertEquals(0, Color.alpha(overlay.getPixel(225, 96)))
     }
+
+    @Test
+    fun personMotionTrackerSubframeTransformTracksMotionAndScaleFromCaptureAnchor() {
+        val tracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1800L)
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.20f, 0.25f, 0.30f, 0.45f)),
+            nowElapsedMs = 2000L,
+            nowElapsedNanos = 2_000_000_000L
+        )
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.24f, 0.25f, 0.35f, 0.48f)),
+            nowElapsedMs = 2030L,
+            nowElapsedNanos = 2_030_000_000L
+        )
+
+        val t70 = tracker.subframeTransformFromAnchorNanos(
+            anchorElapsedNanos = 2_030_000_000L,
+            nowElapsedNanos = 2_100_000_000L
+        )
+        val t95 = tracker.subframeTransformFromAnchorNanos(
+            anchorElapsedNanos = 2_030_000_000L,
+            nowElapsedNanos = 2_125_000_000L
+        )
+        assertTrue("Expected positive horizontal latency compensation, got ${t70.dxNorm}", t70.dxNorm > 0.04f)
+        assertTrue("Expected scaleX >= 1.0 when approaching, got ${t70.scaleX}", t70.scaleX >= 1.0f)
+        assertTrue("Expected continuous monotonic chasing at 95ms", t95.dxNorm > t70.dxNorm)
+        assertTrue("Pivot must lie inside normalized frame [0..1]", t70.pivotXNorm in 0f..1f && t70.pivotYNorm in 0f..1f)
+    }
+
+    @Test
+    fun createVideoCaptureFileUsesAppCacheDirectoryNotPublicGallery() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val cacheVideo = com.example.ai.MediaStorageHelper.createVideoCaptureFile(context)
+        assertTrue("Capture temp video must stay inside app cacheDir", cacheVideo.absolutePath.startsWith(context.cacheDir.absolutePath))
+        assertTrue("Capture temp video must have .mp4 extension", cacheVideo.name.endsWith(".mp4"))
+        cacheVideo.delete()
+    }
 }
