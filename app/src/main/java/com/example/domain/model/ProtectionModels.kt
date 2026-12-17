@@ -270,7 +270,7 @@ enum class PowerProfile(
         maxImageDimension = 1080,
         videoTargetFps = 12,
         maxVideoDimension = 720,
-        shieldIntervalMs = 150L
+        shieldIntervalMs = 60L
     ),
     BALANCED(
         titleAr = "متوازن (موصى به)",
@@ -278,7 +278,7 @@ enum class PowerProfile(
         maxImageDimension = 1440,
         videoTargetFps = 18,
         maxVideoDimension = 960,
-        shieldIntervalMs = 95L
+        shieldIntervalMs = 32L
     ),
     HIGH_PRECISION(
         titleAr = "دقة عالية",
@@ -286,7 +286,7 @@ enum class PowerProfile(
         maxImageDimension = 1920,
         videoTargetFps = 24,
         maxVideoDimension = 1080,
-        shieldIntervalMs = 60L
+        shieldIntervalMs = 16L
     )
 }
 

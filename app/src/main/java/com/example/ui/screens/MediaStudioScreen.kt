@@ -86,6 +86,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -1094,20 +1095,30 @@ private fun LiveCameraBlurPreviewBox(
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
-    LaunchedEffect(isPaused, overlayBitmap) {
-        if (isPaused || overlayBitmap == null || overlayBitmap.isRecycled) {
+    val latestCameraOverlay by rememberUpdatedState(overlayBitmap)
+    val hasActiveCameraOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
+    LaunchedEffect(isPaused, hasActiveCameraOverlay) {
+        if (isPaused || !hasActiveCameraOverlay) {
             camSubframeDxNorm = 0f
             camSubframeDyNorm = 0f
             return@LaunchedEffect
         }
         while (isActive) {
             withFrameNanos {
-                val (dx, dy) = onSampleSubframeDelta()
-                if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
-                    kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
-                ) {
-                    camSubframeDxNorm = dx
-                    camSubframeDyNorm = dy
+                val activeOverlay = latestCameraOverlay
+                if (activeOverlay == null || activeOverlay.isRecycled) {
+                    if (camSubframeDxNorm != 0f || camSubframeDyNorm != 0f) {
+                        camSubframeDxNorm = 0f
+                        camSubframeDyNorm = 0f
+                    }
+                } else {
+                    val (dx, dy) = onSampleSubframeDelta()
+                    if (kotlin.math.abs(dx - camSubframeDxNorm) > 0.0001f ||
+                        kotlin.math.abs(dy - camSubframeDyNorm) > 0.0001f
+                    ) {
+                        camSubframeDxNorm = dx
+                        camSubframeDyNorm = dy
+                    }
                 }
             }
         }
@@ -1917,20 +1928,30 @@ private fun LiveTrackedVideoPreviewBox(
         onResetTracking()
     }
 
-    LaunchedEffect(liveTrackingEnabled, isPlaying, overlayBitmap) {
-        if (!liveTrackingEnabled || !isPlaying || overlayBitmap == null || overlayBitmap.isRecycled) {
+    val latestVideoOverlay by rememberUpdatedState(overlayBitmap)
+    val hasActiveVideoOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
+    LaunchedEffect(liveTrackingEnabled, isPlaying, hasActiveVideoOverlay) {
+        if (!liveTrackingEnabled || !isPlaying || !hasActiveVideoOverlay) {
             subframeDxNorm = 0f
             subframeDyNorm = 0f
             return@LaunchedEffect
         }
         while (isActive) {
             withFrameNanos {
-                val (dx, dy) = onSampleSubframeDelta()
-                if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
-                    kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
-                ) {
-                    subframeDxNorm = dx
-                    subframeDyNorm = dy
+                val activeOverlay = latestVideoOverlay
+                if (activeOverlay == null || activeOverlay.isRecycled) {
+                    if (subframeDxNorm != 0f || subframeDyNorm != 0f) {
+                        subframeDxNorm = 0f
+                        subframeDyNorm = 0f
+                    }
+                } else {
+                    val (dx, dy) = onSampleSubframeDelta()
+                    if (kotlin.math.abs(dx - subframeDxNorm) > 0.0001f ||
+                        kotlin.math.abs(dy - subframeDyNorm) > 0.0001f
+                    ) {
+                        subframeDxNorm = dx
+                        subframeDyNorm = dy
+                    }
                 }
             }
         }
@@ -1980,7 +2001,7 @@ private fun LiveTrackedVideoPreviewBox(
         val tv = textureViewRef ?: return@LaunchedEffect
         val effectiveScanStepMs = scanIntervalMs.coerceAtLeast(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
         while (isActive && liveTrackingEnabled && isPlaying) {
-            if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
+            val submitted = if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
                 val rawW = tv.width.coerceAtLeast(360)
                 val rawH = tv.height.coerceAtLeast(240)
                 val capScale = (maxCaptureSide.toFloat() / maxOf(rawW, rawH).toFloat()).coerceAtMost(1f)
@@ -1993,9 +2014,14 @@ private fun LiveTrackedVideoPreviewBox(
                         onReportFrameTimestamp(frameTimestampMs)
                     }
                     onScanFrame(frame)
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
             }
-            delay(effectiveScanStepMs)
+            delay(if (submitted) effectiveScanStepMs else 6L)
         }
     }
 

@@ -60,6 +60,8 @@ class PersonMotionTracker(
     holdGracePeriodMs: Long = 1200L,
     strictExpirationTtlMs: Long? = null
 ) {
+    private val trackerLock = Any()
+
     private val sharedTracker = SharedMotionTracker(
         maxMissedFrames = maxMissedFrames,
         holdGracePeriodMs = holdGracePeriodMs,
@@ -68,11 +70,15 @@ class PersonMotionTracker(
     )
 
     fun reset() {
-        sharedTracker.reset()
+        synchronized(trackerLock) {
+            sharedTracker.reset()
+        }
     }
 
     fun currentTracks(): List<TrackedPersonRegion> =
-        sharedTracker.currentTracks().map { it.toAndroid() }
+        synchronized(trackerLock) {
+            sharedTracker.currentTracks().map { it.toAndroid() }
+        }
 
     /**
      * Sub-frame 2000 FPS interpolation query returning smoothly interpolated/extrapolated
@@ -93,8 +99,23 @@ class PersonMotionTracker(
         leadScale: Float = 0.76f,
         padRatio: Float = 0.14f
     ): List<RectF> =
-        sharedTracker.interpolateTracksAtNanos(nowElapsedNanos)
-            .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio).toRectF() }
+        synchronized(trackerLock) {
+            sharedTracker.interpolateTracksAtNanos(nowElapsedNanos)
+                .map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio).toRectF() }
+        }
+
+    fun interpolateTrackedRegionsAtNanos(
+        nowElapsedNanos: Long = System.nanoTime(),
+        leadScale: Float = 0.76f,
+        padRatio: Float = 0.14f
+    ): List<TrackedPersonRegion> =
+        synchronized(trackerLock) {
+            sharedTracker.interpolateTracksAtNanos(nowElapsedNanos)
+                .map { region ->
+                    region.copy(bounds = region.predictedBounds(leadScale = leadScale, padRatio = padRatio))
+                        .toAndroid()
+                }
+        }
 
     /**
      * Computes average sub-frame normalized translation offset between [anchorElapsedMs]
@@ -112,7 +133,7 @@ class PersonMotionTracker(
         anchorElapsedMs: Long,
         nowElapsedNanos: Long = System.nanoTime()
     ): Pair<Float, Float> {
-        val raw = sharedTracker.currentTracks()
+        val raw = synchronized(trackerLock) { sharedTracker.currentTracks() }
         if (raw.isEmpty() || anchorElapsedMs <= 0L) return 0f to 0f
         val nowElapsedMs = nowElapsedNanos / 1_000_000L
         var sumDx = 0f
@@ -139,10 +160,12 @@ class PersonMotionTracker(
         rejectedNormalizedBounds: List<RectF>,
         protectedNormalizedBounds: List<RectF> = emptyList()
     ) {
-        sharedTracker.evictTracksOverlapping(
-            rejectedNormalizedBounds = rejectedNormalizedBounds.map { it.toNormRect() },
-            protectedNormalizedBounds = protectedNormalizedBounds.map { it.toNormRect() }
-        )
+        synchronized(trackerLock) {
+            sharedTracker.evictTracksOverlapping(
+                rejectedNormalizedBounds = rejectedNormalizedBounds.map { it.toNormRect() },
+                protectedNormalizedBounds = protectedNormalizedBounds.map { it.toNormRect() }
+            )
+        }
     }
 
     /**
@@ -150,10 +173,14 @@ class PersonMotionTracker(
      * active blur tracks do not expire while the subject remains stationary on screen.
      */
     fun refreshHold(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> =
-        sharedTracker.refreshHold(nowElapsedMs).map { it.toAndroid() }
+        synchronized(trackerLock) {
+            sharedTracker.refreshHold(nowElapsedMs).map { it.toAndroid() }
+        }
 
     fun pruneExpiredTracks(nowElapsedMs: Long = safeElapsedRealtime()): List<TrackedPersonRegion> =
-        sharedTracker.pruneExpiredTracks(nowElapsedMs).map { it.toAndroid() }
+        synchronized(trackerLock) {
+            sharedTracker.pruneExpiredTracks(nowElapsedMs).map { it.toAndroid() }
+        }
 
     /**
      * Updates active tracks with newly detected normalized [0..1] bounding boxes.
@@ -164,10 +191,12 @@ class PersonMotionTracker(
         detectedNormalizedBounds: List<RectF>,
         nowElapsedMs: Long = safeElapsedRealtime()
     ): List<TrackedPersonRegion> =
-        sharedTracker.update(
-            detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
-            nowElapsedMs = nowElapsedMs
-        ).map { it.toAndroid() }
+        synchronized(trackerLock) {
+            sharedTracker.update(
+                detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
+                nowElapsedMs = nowElapsedMs
+            ).map { it.toAndroid() }
+        }
 
     data class TrackedPersistenceResult(
         val tracks: List<TrackedPersonRegion>,
@@ -186,16 +215,18 @@ class PersonMotionTracker(
         occlusionGraceMs: Long = OCCLUSION_PERSISTENCE_GRACE_MS,
         maxHoldMissedFrames: Int = 18
     ): TrackedPersistenceResult {
-        val res = sharedTracker.updateWithPersistence(
-            detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
-            nowElapsedMs = nowElapsedMs,
-            foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
-            sceneCut = sceneCut,
-            backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-            antiFlickerGraceMs = antiFlickerGraceMs,
-            occlusionGraceMs = occlusionGraceMs,
-            maxHoldMissedFrames = maxHoldMissedFrames
-        )
+        val res = synchronized(trackerLock) {
+            sharedTracker.updateWithPersistence(
+                detectedNormalizedBounds = detectedNormalizedBounds.map { it.toNormRect() },
+                nowElapsedMs = nowElapsedMs,
+                foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
+                sceneCut = sceneCut,
+                backgroundDepartureConfirmed = backgroundDepartureConfirmed,
+                antiFlickerGraceMs = antiFlickerGraceMs,
+                occlusionGraceMs = occlusionGraceMs,
+                maxHoldMissedFrames = maxHoldMissedFrames
+            )
+        }
         return TrackedPersistenceResult(
             tracks = res.tracks.map { it.toAndroid() },
             heldByOcclusion = res.heldByOcclusion,

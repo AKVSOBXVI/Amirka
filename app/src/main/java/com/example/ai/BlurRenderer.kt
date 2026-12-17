@@ -54,6 +54,15 @@ enum class FaceMaskShape {
 
 object BlurRenderer {
 
+    private data class EyeBarSpec(
+        val cx: Float,
+        val cy: Float,
+        val coreHalfW: Float,
+        val outerHalfW: Float,
+        val halfH: Float,
+        val angleDeg: Float
+    )
+
     private class FeatheredDrawScratch {
         val clipPath = Path()
         val outerPath = Path()
@@ -68,6 +77,10 @@ object BlurRenderer {
         val dstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+        }
+        val srcAtopPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
         val eyeHorizStops = FloatArray(12)
     }
@@ -463,6 +476,7 @@ object BlurRenderer {
             referenceGaussianStyle = referenceGaussianStyle,
             target = target
         )
+        val eyeBarSpecs = if (target == BlurTarget.EYES_ONLY) mutableListOf<EyeBarSpec>() else null
         val combinedMask = buildSoftAlphaMask(
             width = width,
             height = height,
@@ -471,7 +485,8 @@ object BlurRenderer {
             trackedNormalizedRegions = trackedNormalizedRegions,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             faceMaskShape = faceMaskShape,
-            trackedAnglesDeg = trackedAnglesDeg
+            trackedAnglesDeg = trackedAnglesDeg,
+            outEyeBars = eyeBarSpecs
         )
 
         val pixelCount = width * height
@@ -507,6 +522,21 @@ object BlurRenderer {
 
         val result = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         result.setPixels(srcPixels, 0, width, 0, 0, width, height)
+
+        if (!eyeBarSpecs.isNullOrEmpty() && style == BlurStyle.GAUSSIAN) {
+            val resultCanvas = Canvas(result)
+            val glowScratch = FeatheredDrawScratch()
+            for (spec in eyeBarSpecs) {
+                drawEyeBandLuminousGlow(
+                    canvas = resultCanvas,
+                    spec = spec,
+                    intensity = effectiveIntensity,
+                    grayscale = grayscale,
+                    preserveDstAlphaOnly = false,
+                    scratch = glowScratch
+                )
+            }
+        }
 
         styledLayer.recycle()
         combinedMask.recycle()
@@ -559,6 +589,7 @@ object BlurRenderer {
             target = target
         )
 
+        val eyeBarSpecs = if (target == BlurTarget.EYES_ONLY) mutableListOf<EyeBarSpec>() else null
         val combinedMask = buildSoftAlphaMask(
             width = width,
             height = height,
@@ -567,7 +598,8 @@ object BlurRenderer {
             trackedNormalizedRegions = trackedNormalizedRegions,
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             faceMaskShape = faceMaskShape,
-            trackedAnglesDeg = trackedAnglesDeg
+            trackedAnglesDeg = trackedAnglesDeg,
+            outEyeBars = eyeBarSpecs
         )
 
         val pixelCount = width * height
@@ -591,6 +623,21 @@ object BlurRenderer {
         val overlay = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         overlay.setPixels(styledPixels, 0, width, 0, 0, width, height)
 
+        if (!eyeBarSpecs.isNullOrEmpty() && style == BlurStyle.GAUSSIAN) {
+            val overlayCanvas = Canvas(overlay)
+            val glowScratch = FeatheredDrawScratch()
+            for (spec in eyeBarSpecs) {
+                drawEyeBandLuminousGlow(
+                    canvas = overlayCanvas,
+                    spec = spec,
+                    intensity = effectiveIntensity,
+                    grayscale = grayscale,
+                    preserveDstAlphaOnly = true,
+                    scratch = glowScratch
+                )
+            }
+        }
+
         if (ownStyledLayer) styledLayer.recycle()
         combinedMask.recycle()
 
@@ -609,7 +656,8 @@ object BlurRenderer {
         } else {
             FaceMaskShape.STANDARD_CONTOUR
         },
-        trackedAnglesDeg: List<Float> = emptyList()
+        trackedAnglesDeg: List<Float> = emptyList(),
+        outEyeBars: MutableList<EyeBarSpec>? = null
     ): Bitmap {
         val combinedMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val maskCanvas = Canvas(combinedMask)
@@ -680,7 +728,7 @@ object BlurRenderer {
                             )
                         }
                     } else {
-                        drawEyesOnlyMask(maskCanvas, region, scratch)
+                        drawEyesOnlyMask(maskCanvas, region, scratch, outEyeBars)
                     }
                 }
             }
@@ -803,10 +851,17 @@ object BlurRenderer {
                             outerHalfW = outerHw,
                             halfH = bandHh,
                             angleDeg = angleDeg,
-                            scratch = scratch
+                            scratch = scratch,
+                            outEyeBars = outEyeBars
                         )
                     } else {
-                        drawProportionalEyePairMask(maskCanvas, pixelRect, angleDeg = angleDeg, scratch = scratch)
+                        drawProportionalEyePairMask(
+                            canvas = maskCanvas,
+                            bounds = pixelRect,
+                            angleDeg = angleDeg,
+                            scratch = scratch,
+                            outEyeBars = outEyeBars
+                        )
                     }
                 } else {
                     when (faceMaskShape) {
@@ -868,7 +923,12 @@ object BlurRenderer {
         return combinedMask
     }
 
-    private fun drawEyesOnlyMask(canvas: Canvas, region: DetectedFaceRegion, scratch: FeatheredDrawScratch) {
+    private fun drawEyesOnlyMask(
+        canvas: Canvas,
+        region: DetectedFaceRegion,
+        scratch: FeatheredDrawScratch,
+        outEyeBars: MutableList<EyeBarSpec>? = null
+    ) {
         val outerR = region.rightEyeOuterCorner
         val outerL = region.leftEyeOuterCorner
         val leftEye = region.leftEyeCenter
@@ -906,7 +966,8 @@ object BlurRenderer {
                 outerHalfW = outerHalfW,
                 halfH = halfH,
                 angleDeg = eyeAngleDeg,
-                scratch = scratch
+                scratch = scratch,
+                outEyeBars = outEyeBars
             )
         } else if (leftEye != null && rightEye != null) {
             val screenLeft = if (leftEye.x <= rightEye.x) leftEye else rightEye
@@ -941,7 +1002,8 @@ object BlurRenderer {
                 outerHalfW = outerHalfW,
                 halfH = halfH,
                 angleDeg = eyeAngleDeg,
-                scratch = scratch
+                scratch = scratch,
+                outEyeBars = outEyeBars
             )
         } else if (leftEye != null || rightEye != null) {
             val visibleEye = leftEye ?: rightEye!!
@@ -958,10 +1020,11 @@ object BlurRenderer {
                 outerHalfW = outerHalfW,
                 halfH = halfH,
                 angleDeg = region.headEulerAngleZ.coerceIn(-55f, 55f),
-                scratch = scratch
+                scratch = scratch,
+                outEyeBars = outEyeBars
             )
         } else {
-            drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ, yawScale, scratch)
+            drawProportionalEyePairMask(canvas, region.bounds, region.headEulerAngleZ, yawScale, scratch, outEyeBars)
         }
     }
 
@@ -970,7 +1033,8 @@ object BlurRenderer {
         bounds: RectF,
         angleDeg: Float,
         yawScale: Float = 1f,
-        scratch: FeatheredDrawScratch
+        scratch: FeatheredDrawScratch,
+        outEyeBars: MutableList<EyeBarSpec>? = null
     ) {
         val w = bounds.width().coerceAtLeast(16f)
         val h = bounds.height().coerceAtLeast(12f)
@@ -986,7 +1050,8 @@ object BlurRenderer {
             outerHalfW = outerHalfW,
             halfH = halfH,
             angleDeg = angleDeg.coerceIn(-55f, 55f),
-            scratch = scratch
+            scratch = scratch,
+            outEyeBars = outEyeBars
         )
     }
 
@@ -1003,11 +1068,22 @@ object BlurRenderer {
         outerHalfW: Float,
         halfH: Float,
         angleDeg: Float = 0f,
-        scratch: FeatheredDrawScratch = FeatheredDrawScratch()
+        scratch: FeatheredDrawScratch = FeatheredDrawScratch(),
+        outEyeBars: MutableList<EyeBarSpec>? = null
     ) {
         val safeCoreHw = coreHalfW.coerceAtLeast(8f)
         val safeOuterHw = outerHalfW.coerceAtLeast(safeCoreHw + 8f)
         val safeHh = halfH.coerceAtLeast(5f)
+        outEyeBars?.add(
+            EyeBarSpec(
+                cx = cx,
+                cy = cy,
+                coreHalfW = safeCoreHw,
+                outerHalfW = safeOuterHw,
+                halfH = safeHh,
+                angleDeg = angleDeg
+            )
+        )
         val r = (safeCoreHw / safeOuterHw).coerceIn(0.45f, 0.85f)
         val solidFrac = (r * 0.78f).coerceIn(0.28f, r - 0.04f)
         val wingSpan = (1f - r).coerceAtLeast(0.12f)
@@ -1076,6 +1152,99 @@ object BlurRenderer {
             scratch.dstInPaint.shader = null
         } finally {
             canvas.restoreToCount(layerSave)
+        }
+        canvas.restore()
+    }
+
+    /**
+     * Composites a localized horizontal luminous light streak strictly inside the eye-bar strip
+     * ("الضوء في هذا التمويه فقط للأعيون"): blends soft horizontal frosted luminescence along the
+     * central eye corridor, tapering to zero at the outer wings and vertical edges without leaking
+     * onto the cheeks, chin, body, or background, while preserving warm natural skin tones.
+     */
+    private fun drawEyeBandLuminousGlow(
+        canvas: Canvas,
+        spec: EyeBarSpec,
+        intensity: Float,
+        grayscale: Boolean,
+        preserveDstAlphaOnly: Boolean,
+        scratch: FeatheredDrawScratch
+    ) {
+        val outerHw = spec.outerHalfW
+        val halfH = spec.halfH
+        if (outerHw <= 2f || halfH <= 1f) return
+
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val peakAlpha = (54f + norm * 32f).roundToInt().coerceIn(54, 86)
+        val midAlpha = (peakAlpha * 0.62f).roundToInt()
+        val wingAlpha = (peakAlpha * 0.18f).roundToInt()
+
+        val glowRgbR = if (grayscale) 244 else 255
+        val glowRgbG = if (grayscale) 246 else 248
+        val glowRgbB = if (grayscale) 249 else 234
+
+        val coreFrac = (spec.coreHalfW / outerHw).coerceIn(0.45f, 0.85f)
+        val leftWingMid = (0.5f - 0.5f * (coreFrac + (1f - coreFrac) * 0.55f)).coerceIn(0.04f, 0.42f)
+        val leftCoreEdge = (0.5f - 0.5f * coreFrac * 0.82f).coerceIn(leftWingMid + 0.02f, 0.46f)
+        val hGlowStops = floatArrayOf(
+            0f,
+            leftWingMid,
+            leftCoreEdge,
+            0.5f,
+            1f - leftCoreEdge,
+            1f - leftWingMid,
+            1f
+        )
+        val hGlowColors = intArrayOf(
+            Color.argb(0, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(wingAlpha, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(midAlpha, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(peakAlpha, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(midAlpha, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(wingAlpha, glowRgbR, glowRgbG, glowRgbB),
+            Color.argb(0, glowRgbR, glowRgbG, glowRgbB)
+        )
+        val vGlowMaskColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(90, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(90, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val vGlowMaskStops = floatArrayOf(0f, 0.16f, 0.34f, 0.66f, 0.84f, 1f)
+
+        canvas.save()
+        canvas.translate(spec.cx, spec.cy)
+        if (spec.angleDeg != 0f) {
+            canvas.rotate(spec.angleDeg)
+        }
+
+        if (preserveDstAlphaOnly) {
+            val hShader = LinearGradient(-outerHw, 0f, outerHw, 0f, hGlowColors, hGlowStops, Shader.TileMode.CLAMP)
+            val vShader = LinearGradient(0f, -halfH, 0f, halfH, vGlowMaskColors, vGlowMaskStops, Shader.TileMode.CLAMP)
+            scratch.srcAtopPaint.shader = ComposeShader(hShader, vShader, PorterDuff.Mode.MULTIPLY)
+            canvas.drawRect(-outerHw, -halfH, outerHw, halfH, scratch.srcAtopPaint)
+            scratch.srcAtopPaint.shader = null
+        } else {
+            val layerSave = canvas.saveLayer(-outerHw - 1f, -halfH - 1f, outerHw + 1f, halfH + 1f, null)
+            try {
+                scratch.srcPaint.shader = LinearGradient(
+                    -outerHw, 0f, outerHw, 0f,
+                    hGlowColors, hGlowStops, Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(-outerHw, -halfH, outerHw, halfH, scratch.srcPaint)
+
+                scratch.dstInPaint.shader = LinearGradient(
+                    0f, -halfH, 0f, halfH,
+                    vGlowMaskColors, vGlowMaskStops, Shader.TileMode.CLAMP
+                )
+                canvas.drawRect(-outerHw, -halfH, outerHw, halfH, scratch.dstInPaint)
+                scratch.srcPaint.shader = null
+                scratch.dstInPaint.shader = null
+            } finally {
+                canvas.restoreToCount(layerSave)
+            }
         }
         canvas.restore()
     }
@@ -1550,6 +1719,42 @@ object BlurRenderer {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
         val srcW = source.width.coerceAtLeast(1)
         val srcH = source.height.coerceAtLeast(1)
+        val finalSmall = createBlurredWorkingBitmap(
+            source = source,
+            intensity = intensity,
+            grayscale = grayscale,
+            referenceGaussianStyle = referenceGaussianStyle
+        )
+
+        val upscaled = Bitmap.createScaledBitmap(finalSmall, srcW, srcH, true)
+        if (upscaled !== finalSmall) {
+            finalSmall.recycle()
+        }
+
+        val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
+            upscaled.recycle()
+        }
+        if (!referenceGaussianStyle) {
+            val veilAlpha = (20f + norm * 52f).roundToInt().coerceIn(20, 72)
+            val veilCanvas = Canvas(mutableResult)
+            if (grayscale) {
+                veilCanvas.drawColor(Color.argb(veilAlpha, 34, 34, 34))
+            } else {
+                veilCanvas.drawColor(Color.argb(veilAlpha, 22, 30, 34))
+            }
+        }
+        return mutableResult
+    }
+
+    private fun createBlurredWorkingBitmap(
+        source: Bitmap,
+        intensity: Float,
+        grayscale: Boolean,
+        referenceGaussianStyle: Boolean
+    ): Bitmap {
+        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
         val baseMinor = min(srcW, srcH).toFloat()
 
         val downscaleFactor = if (referenceGaussianStyle) {
@@ -1605,51 +1810,48 @@ object BlurRenderer {
         if (grayscale && finalSmall.isMutable) {
             applyGrayscaleInPlace(finalSmall)
         }
-
-        val upscaled = Bitmap.createScaledBitmap(finalSmall, srcW, srcH, true)
-        if (upscaled !== finalSmall) {
-            finalSmall.recycle()
-        }
-
-        val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
-            upscaled.recycle()
-        }
-        if (!referenceGaussianStyle) {
-            val veilAlpha = (20f + norm * 52f).roundToInt().coerceIn(20, 72)
-            val veilCanvas = Canvas(mutableResult)
-            if (grayscale) {
-                veilCanvas.drawColor(Color.argb(veilAlpha, 34, 34, 34))
-            } else {
-                veilCanvas.drawColor(Color.argb(veilAlpha, 22, 30, 34))
-            }
-        }
-        return mutableResult
+        return finalSmall
     }
 
     /**
      * Renders a true optical Gaussian + Directional Horizontal Motion Blur layer for eye blurring:
-     * preserves natural skin/surrounding colors without any flat solid or gray color tint,
-     * applying deep multi-pass Gaussian smoothing and 9-tap horizontal motion convolution.
+     * runs the 9-tap directional smear at compact working resolution before bilinear upscaling so
+     * real-time eye tracking stays zero-stutter while preserving warm natural skin tones.
      */
     private fun createEyeBarSmudgeLayer(
         source: Bitmap,
         intensity: Float,
         grayscale: Boolean = false
     ): Bitmap {
-        val base = createHeavyGaussianBlur(
+        val srcW = source.width.coerceAtLeast(1)
+        val srcH = source.height.coerceAtLeast(1)
+        val clampedIntensity = intensity.coerceAtLeast(0.84f)
+        val norm = ((clampedIntensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+
+        val smallWork = createBlurredWorkingBitmap(
             source = source,
-            intensity = intensity.coerceAtLeast(0.84f),
+            intensity = clampedIntensity,
             grayscale = grayscale,
             referenceGaussianStyle = true
         )
-        val w = base.width.coerceAtLeast(1)
-        val h = base.height.coerceAtLeast(1)
-        val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
+        val workTargetW = if (max(srcW, srcH) <= 260) srcW else max(smallWork.width, min(srcW, (srcW * 0.45f).roundToInt()))
+        val workTargetH = if (max(srcW, srcH) <= 260) srcH else max(smallWork.height, min(srcH, (srcH * 0.45f).roundToInt()))
+        val work = if (smallWork.width == workTargetW && smallWork.height == workTargetH) {
+            if (smallWork.isMutable) smallWork else smallWork.copy(Bitmap.Config.ARGB_8888, true).also { smallWork.recycle() }
+        } else {
+            Bitmap.createScaledBitmap(smallWork, workTargetW, workTargetH, true).also {
+                if (it !== smallWork) smallWork.recycle()
+            }.let { scaled ->
+                if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
+            }
+        }
 
+        val w = work.width.coerceAtLeast(1)
+        val h = work.height.coerceAtLeast(1)
         val pixels = IntArray(w * h)
-        base.getPixels(pixels, 0, w, 0, 0, w, h)
+        work.getPixels(pixels, 0, w, 0, 0, w, h)
         val blurred = IntArray(w * h)
-        val maxStepPx = (w * (0.024f + norm * 0.028f)).roundToInt().coerceIn(3, 30)
+        val maxStepPx = (w * (0.028f + norm * 0.032f)).roundToInt().coerceIn(3, 28)
         val step1 = (maxStepPx * 0.25f).roundToInt().coerceAtLeast(1)
         val step2 = (maxStepPx * 0.50f).roundToInt().coerceAtLeast(step1 + 1)
         val step3 = (maxStepPx * 0.75f).roundToInt().coerceAtLeast(step2 + 1)
@@ -1672,7 +1874,6 @@ object BlurRenderer {
                 val yu = pixels[rowAbove + x]
                 val yd = pixels[rowBelow + x]
 
-                // Pure Gaussian + Motion blur preserving true blurred skin/image colors (no solid gray veil)
                 val r = (((c0 ushr 16) and 0xFF) * 18 +
                     ((xm1 ushr 16) and 0xFF) * 14 + ((xp1 ushr 16) and 0xFF) * 14 +
                     ((xm2 ushr 16) and 0xFF) * 11 + ((xp2 ushr 16) and 0xFF) * 11 +
@@ -1698,8 +1899,11 @@ object BlurRenderer {
                     b.coerceIn(0, 255)
             }
         }
-        base.setPixels(blurred, 0, w, 0, 0, w, h)
-        return base
+        work.setPixels(blurred, 0, w, 0, 0, w, h)
+        if (w == srcW && h == srcH) return work
+        return Bitmap.createScaledBitmap(work, srcW, srcH, true).also {
+            if (it !== work) work.recycle()
+        }
     }
 
     private fun createPixelatedBitmap(source: Bitmap, intensity: Float, grayscale: Boolean = false): Bitmap {

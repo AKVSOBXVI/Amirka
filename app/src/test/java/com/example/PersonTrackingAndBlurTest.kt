@@ -4186,4 +4186,125 @@ class PersonTrackingAndBlurTest {
         assertEquals("Track must remain alive inside 1800ms PERSISTENCE_MS window", 1, missedRes.tracks.size)
         assertTrue(missedRes.heldByAntiFlicker)
     }
+
+    @Test
+    fun eyeOnlyBlur_keepsSoftLuminousGlowStrictlyInsideEyeStripWithoutLeakingToRestOfFace() {
+        val w = 260
+        val h = 220
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(source)
+        val skinColor = Color.rgb(195, 148, 118)
+        canvas.drawColor(skinColor)
+        // Dark iris circles across both eyes
+        val darkEye = Paint().apply { color = Color.rgb(24, 22, 22) }
+        canvas.drawCircle(104f, 92f, 7f, darkEye)
+        canvas.drawCircle(156f, 92f, 7f, darkEye)
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 202,
+            bounds = RectF(80f, 36f, 180f, 186f),
+            leftEyeCenter = PointF(156f, 92f),
+            rightEyeCenter = PointF(104f, 92f),
+            rightEyeOuterCorner = PointF(88f, 92f),
+            leftEyeOuterCorner = PointF(172f, 92f),
+            eyeWidth = 28f,
+            eyeHeight = 12f,
+            headEulerAngleZ = 0f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.97f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val fullBlurred = BlurRenderer.renderBlurredBitmap(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.92f
+        )
+
+        // Eye bridge/center must gain soft luminous frosted light (red > source skin red & warm R-B >= 25)
+        val blurredBridgePx = fullBlurred.getPixel(130, 92)
+        val bridgeLuma = (Color.red(blurredBridgePx) * 299 + Color.green(blurredBridgePx) * 587 + Color.blue(blurredBridgePx) * 114) / 1000
+        val skinLuma = (Color.red(skinColor) * 299 + Color.green(skinColor) * 587 + Color.blue(skinColor) * 114) / 1000
+        assertTrue(
+            "Eye band center must carry soft luminous frosted lift ($bridgeLuma > $skinLuma)",
+            bridgeLuma > skinLuma + 8
+        )
+        assertTrue(
+            "Localized glow must preserve warm natural tone (R-B >= 25)",
+            Color.red(blurredBridgePx) - Color.blue(blurredBridgePx) >= 25
+        )
+
+        // Forehead, lower cheeks, chin, and corners outside the eye strip must be 100% untouched (zero glow leak)
+        val untouchedPoints = listOf(130 to 48, 130 to 165, 92 to 145, 168 to 145, 14 to 14)
+        for ((px, py) in untouchedPoints) {
+            assertEquals("No glow or blur leak allowed outside eye band at ($px, $py)", skinColor, fullBlurred.getPixel(px, py))
+        }
+
+        // Overlay-only bitmap also keeps outside face/background strictly transparent (alpha == 0)
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.92f
+        )!!
+        assertTrue(Color.alpha(overlay.getPixel(130, 92)) >= 235)
+        for ((px, py) in untouchedPoints) {
+            assertEquals("Overlay alpha must be 0 outside eye strip at ($px, $py)", 0, Color.alpha(overlay.getPixel(px, py)))
+        }
+    }
+
+    @Test
+    fun shieldOverlayRenderer_eyeHorizontalBandGlowStaysStrictlyInsideFeatheredStrip() {
+        val w = 240
+        val h = 180
+        val blurredSource = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(185, 142, 114))
+        }
+        val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(outBmp)
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
+        val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val srcRect = android.graphics.Rect(0, 0, w, h)
+        val bandRect = RectF(60f, 68f, 180f, 102f)
+
+        com.example.service.ShieldOverlayRenderer.drawBlurredRegion(
+            canvas = canvas,
+            rect = bandRect,
+            viewW = w.toFloat(),
+            viewH = h.toFloat(),
+            blurredBmp = blurredSource,
+            baseColor = Color.rgb(185, 142, 114),
+            centerAlpha = 250,
+            bitmapPaint = bitmapPaint,
+            maskDstInPaint = maskDstInPaint,
+            fallbackPaint = fallbackPaint,
+            srcRect = srcRect,
+            gradMatrix = android.graphics.Matrix(),
+            isHorizontalBand = true,
+            angleDeg = 8f
+        )
+
+        val centerPx = outBmp.getPixel(120, 85)
+        val centerAlpha = Color.alpha(centerPx)
+        assertTrue("Center of Shield eye band should be richly opaque (alpha=$centerAlpha)", centerAlpha >= 210)
+        // Soft frosted luminous highlight raises red/green slightly over base (185,142,114)
+        assertTrue("Shield eye band should integrate soft frosted light (red=${Color.red(centerPx)})", Color.red(centerPx) > 192)
+        // Far forehead and chin stay strictly alpha == 0 (no light spill!)
+        assertEquals(0, Color.alpha(outBmp.getPixel(120, 28)))
+        assertEquals(0, Color.alpha(outBmp.getPixel(120, 148)))
+        assertEquals(0, Color.alpha(outBmp.getPixel(16, 85)))
+    }
 }

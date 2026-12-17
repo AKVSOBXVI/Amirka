@@ -1049,11 +1049,8 @@ class GhaddViewModel(
                     diff.regionVisualChanges.any { it }
 
                 val currentCameraTracks = liveCameraTracker.currentTracks()
-                val hasMovingTrack = currentCameraTracks.any {
-                    abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
-                }
                 val hasMissedCameraTrack = currentCameraTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = 12L
+                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 650L
                 val isStaticHold = !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1061,33 +1058,11 @@ class GhaddViewModel(
                     _liveCameraOverlayBitmap.value != null &&
                     lastLiveCameraDetectorRunMs > 0L &&
                     (nowMs - lastLiveCameraDetectorRunMs) < maxStaticHoldMs
-                val shouldSmartSkip = !settingsChanged &&
-                    sceneChange == SceneChangeType.MOTION &&
-                    activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
-                    !activeSettings.immediateClearOnAbsence &&
-                    !hasMovingTrack &&
-                    !hasMissedCameraTrack &&
-                    !regionOrEntryChanged &&
-                    lastLiveCameraNormalizedRegions.isNotEmpty() &&
-                    liveCameraConsecutiveEmpty == 0 &&
-                    lastLiveCameraInferMs > 180L &&
-                    liveCameraConsecutiveSkips < 1
 
-                if (isStaticHold || shouldSmartSkip) {
-                    if (shouldSmartSkip) {
-                        liveCameraConsecutiveSkips++
-                        val remaining = liveCameraTracker.pruneExpiredTracks(nowMs)
-                        if (remaining.isEmpty()) {
-                            liveCameraFaceCache.reset()
-                            lastLiveCameraNormalizedRegions = emptyList()
-                            lastLiveCameraAnglesDeg = emptyList()
-                            _liveCameraRegionsCount.value = 0
-                            _liveCameraOverlayBitmap.value = null
-                        }
-                    } else {
-                        liveCameraConsecutiveSkips = 0
-                        liveCameraTracker.refreshHold(nowMs)
-                    }
+                if (isStaticHold) {
+                    liveCameraConsecutiveSkips = 0
+                    liveCameraTracker.refreshHold(nowMs)
+                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
                     return@launch
                 }
 
@@ -1263,49 +1238,71 @@ class GhaddViewModel(
                     leadScale = leadScale
                 )
 
-                lastLiveCameraNormalizedRegions = predicted
-                lastLiveCameraAnglesDeg = predictedAngles
-                val overlay = if (predicted.isEmpty()) {
-                    null
+                val reuseStaticCameraOverlay = !settingsChanged &&
+                    sceneChange == SceneChangeType.STATIC &&
+                    !regionOrEntryChanged &&
+                    hadOverlay &&
+                    predicted.isNotEmpty() &&
+                    previousCameraRegions.size == predicted.size &&
+                    previousCameraRegions.zip(predicted).all { (prev, next) ->
+                        abs(prev.centerX() - next.centerX()) < 0.004f &&
+                            abs(prev.centerY() - next.centerY()) < 0.004f &&
+                            abs(prev.width() - next.width()) < 0.008f &&
+                            abs(prev.height() - next.height()) < 0.008f
+                    } &&
+                    (activeSettings.blurTarget != BlurTarget.EYES_ONLY ||
+                        (previousCameraAngles.size == predictedAngles.size &&
+                            previousCameraAngles.zip(predictedAngles).all { (a, b) -> abs(a - b) < 2.0f }))
+
+                if (reuseStaticCameraOverlay) {
+                    result.maskBitmap?.recycle()
+                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    _liveCameraRegionsCount.value = predicted.size
                 } else {
-                    withContext(Dispatchers.Default) {
-                        val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
-                            source = frameBitmap,
-                            detection = stabilized.detection,
-                            target = activeSettings.blurTarget,
-                            baseIntensity = activeSettings.blurIntensity,
-                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms
-                        )
-                        val effectiveCameraIntensity = if (activeSettings.aiAutoBlurStrength) {
-                            val prev = smoothedLiveCameraAiIntensity
-                            val next = if (prev == null) rawCameraIntensity else (prev * 0.72f + rawCameraIntensity * 0.28f)
-                            smoothedLiveCameraAiIntensity = next
-                            next
-                        } else {
-                            smoothedLiveCameraAiIntensity = null
-                            activeSettings.blurIntensity
+                    lastLiveCameraNormalizedRegions = predicted
+                    lastLiveCameraAnglesDeg = predictedAngles
+                    val overlay = if (predicted.isEmpty()) {
+                        null
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                                source = frameBitmap,
+                                detection = stabilized.detection,
+                                target = activeSettings.blurTarget,
+                                baseIntensity = activeSettings.blurIntensity,
+                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms
+                            )
+                            val effectiveCameraIntensity = if (activeSettings.aiAutoBlurStrength) {
+                                val prev = smoothedLiveCameraAiIntensity
+                                val next = if (prev == null) rawCameraIntensity else (prev * 0.72f + rawCameraIntensity * 0.28f)
+                                smoothedLiveCameraAiIntensity = next
+                                next
+                            } else {
+                                smoothedLiveCameraAiIntensity = null
+                                activeSettings.blurIntensity
+                            }
+                            BlurRenderer.renderSelectiveOverlayOnly(
+                                source = frameBitmap,
+                                detection = stabilized.detection,
+                                style = activeSettings.blurStyle,
+                                target = activeSettings.blurTarget,
+                                intensity = effectiveCameraIntensity,
+                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
+                                trackedAnglesDeg = stabilized.fallbackTrackedAngles,
+                                grayscale = activeSettings.grayscaleBlur,
+                                tightFacialFeaturesOnly = false,
+                                referenceGaussianStyle = true,
+                                faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
+                                aiAutoBlurStrength = false
+                            )
                         }
-                        BlurRenderer.renderSelectiveOverlayOnly(
-                            source = frameBitmap,
-                            detection = stabilized.detection,
-                            style = activeSettings.blurStyle,
-                            target = activeSettings.blurTarget,
-                            intensity = effectiveCameraIntensity,
-                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
-                            trackedAnglesDeg = stabilized.fallbackTrackedAngles,
-                            grayscale = activeSettings.grayscaleBlur,
-                            tightFacialFeaturesOnly = false,
-                            referenceGaussianStyle = true,
-                            faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
-                            aiAutoBlurStrength = false
-                        )
                     }
+                    result.maskBitmap?.recycle()
+                    liveCameraOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    _liveCameraRegionsCount.value = predicted.size
+                    _liveCameraOverlayBitmap.value = overlay
                 }
-                result.maskBitmap?.recycle()
-                liveCameraOverlayAnchorMs = nowMs
-                _liveCameraRegionsCount.value = predicted.size
-                _liveCameraOverlayBitmap.value = overlay
             } finally {
                 frameBitmap.recycle()
                 isLiveCameraScanning.set(false)
@@ -1408,11 +1405,8 @@ class GhaddViewModel(
                     diff.regionVisualChanges.any { it }
 
                 val currentLiveTracks = liveVideoTracker.currentTracks()
-                val hasMovingLiveTrack = currentLiveTracks.any {
-                    abs(it.velocityX) > 0.004f || abs(it.velocityY) > 0.004f
-                }
                 val hasMissedLiveTrack = currentLiveTracks.any { it.framesMissed > 0 }
-                val maxStaticHoldMs = 12L
+                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 650L
                 val isStaticHold = !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
@@ -1420,32 +1414,11 @@ class GhaddViewModel(
                     _liveVideoOverlayBitmap.value != null &&
                     lastLiveDetectorRunMs > 0L &&
                     (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
-                val shouldSmartSkip = !liveSettingsChanged &&
-                    sceneChange == SceneChangeType.MOTION &&
-                    activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
-                    !activeSettings.immediateClearOnAbsence &&
-                    !hasMovingLiveTrack &&
-                    !hasMissedLiveTrack &&
-                    !regionOrEntryChanged &&
-                    _liveVideoRegions.value.isNotEmpty() &&
-                    liveConsecutiveEmpty == 0 &&
-                    lastLiveInferMs > 180L &&
-                    liveConsecutiveSkips < 1
 
-                if (isStaticHold || shouldSmartSkip) {
-                    if (shouldSmartSkip) {
-                        liveConsecutiveSkips++
-                        val remaining = liveVideoTracker.pruneExpiredTracks(nowMs)
-                        if (remaining.isEmpty()) {
-                            liveVideoFaceCache.reset()
-                            lastLiveAnglesDeg = emptyList()
-                            _liveVideoRegions.value = emptyList()
-                            _liveVideoOverlayBitmap.value = null
-                        }
-                    } else {
-                        liveConsecutiveSkips = 0
-                        liveVideoTracker.refreshHold(nowMs)
-                    }
+                if (isStaticHold) {
+                    liveConsecutiveSkips = 0
+                    liveVideoTracker.refreshHold(nowMs)
+                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
                     return@launch
                 }
 
@@ -1618,47 +1591,69 @@ class GhaddViewModel(
                     leadScale = leadScale
                 )
 
-                val overlay = if (predicted.isEmpty()) {
-                    null
+                val reuseStaticVideoOverlay = !liveSettingsChanged &&
+                    sceneChange == SceneChangeType.STATIC &&
+                    !regionOrEntryChanged &&
+                    hadOverlay &&
+                    predicted.isNotEmpty() &&
+                    previousLiveRegions.size == predicted.size &&
+                    previousLiveRegions.zip(predicted).all { (prev, next) ->
+                        abs(prev.centerX() - next.centerX()) < 0.004f &&
+                            abs(prev.centerY() - next.centerY()) < 0.004f &&
+                            abs(prev.width() - next.width()) < 0.008f &&
+                            abs(prev.height() - next.height()) < 0.008f
+                    } &&
+                    (activeSettings.blurTarget != BlurTarget.EYES_ONLY ||
+                        (previousLiveAngles.size == predictedLiveAngles.size &&
+                            previousLiveAngles.zip(predictedLiveAngles).all { (a, b) -> abs(a - b) < 2.0f }))
+
+                if (reuseStaticVideoOverlay) {
+                    result.maskBitmap?.recycle()
+                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    _liveVideoRegions.value = predicted
                 } else {
-                    withContext(Dispatchers.Default) {
-                        val rawVideoIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
-                            source = frameBitmap,
-                            detection = stabilized.detection,
-                            target = activeSettings.blurTarget,
-                            baseIntensity = activeSettings.blurIntensity,
-                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms
-                        )
-                        val effectiveVideoIntensity = if (activeSettings.aiAutoBlurStrength) {
-                            val prev = smoothedLiveVideoAiIntensity
-                            val next = if (prev == null) rawVideoIntensity else (prev * 0.72f + rawVideoIntensity * 0.28f)
-                            smoothedLiveVideoAiIntensity = next
-                            next
-                        } else {
-                            smoothedLiveVideoAiIntensity = null
-                            activeSettings.blurIntensity
+                    val overlay = if (predicted.isEmpty()) {
+                        null
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            val rawVideoIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                                source = frameBitmap,
+                                detection = stabilized.detection,
+                                target = activeSettings.blurTarget,
+                                baseIntensity = activeSettings.blurIntensity,
+                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms
+                            )
+                            val effectiveVideoIntensity = if (activeSettings.aiAutoBlurStrength) {
+                                val prev = smoothedLiveVideoAiIntensity
+                                val next = if (prev == null) rawVideoIntensity else (prev * 0.72f + rawVideoIntensity * 0.28f)
+                                smoothedLiveVideoAiIntensity = next
+                                next
+                            } else {
+                                smoothedLiveVideoAiIntensity = null
+                                activeSettings.blurIntensity
+                            }
+                            BlurRenderer.renderSelectiveOverlayOnly(
+                                source = frameBitmap,
+                                detection = stabilized.detection,
+                                style = activeSettings.blurStyle,
+                                target = activeSettings.blurTarget,
+                                intensity = effectiveVideoIntensity,
+                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
+                                trackedAnglesDeg = stabilized.fallbackTrackedAngles,
+                                grayscale = activeSettings.grayscaleBlur,
+                                tightFacialFeaturesOnly = true,
+                                referenceGaussianStyle = true,
+                                faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
+                                aiAutoBlurStrength = false
+                            )
                         }
-                        BlurRenderer.renderSelectiveOverlayOnly(
-                            source = frameBitmap,
-                            detection = stabilized.detection,
-                            style = activeSettings.blurStyle,
-                            target = activeSettings.blurTarget,
-                            intensity = effectiveVideoIntensity,
-                            trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
-                            trackedAnglesDeg = stabilized.fallbackTrackedAngles,
-                            grayscale = activeSettings.grayscaleBlur,
-                            tightFacialFeaturesOnly = true,
-                            referenceGaussianStyle = true,
-                            faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
-                            aiAutoBlurStrength = false
-                        )
                     }
+                    result.maskBitmap?.recycle()
+                    liveVideoOverlayAnchorMs = System.nanoTime() / 1_000_000L
+                    _liveVideoRegions.value = predicted
+                    _liveVideoOverlayBitmap.value = overlay
                 }
-                result.maskBitmap?.recycle()
-                liveVideoOverlayAnchorMs = nowMs
-                _liveVideoRegions.value = predicted
-                _liveVideoOverlayBitmap.value = overlay
             } finally {
                 frameBitmap.recycle()
                 isLiveVideoScanning = false
@@ -1713,39 +1708,18 @@ class GhaddViewModel(
                     diff.regionVisualChanges.any { it }
 
                 val currentBrowserTracks = browserTracker.currentTracks()
-                val hasMovingBrowserTrack = currentBrowserTracks.any {
-                    abs(it.velocityX) > 0.010f || abs(it.velocityY) > 0.010f
-                }
                 val hasMissedBrowserTrack = currentBrowserTracks.any { it.framesMissed > 0 }
+                val browserStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 180L else 450L
                 val isStaticHold = sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedBrowserTrack &&
                     _browserOverlayBitmap.value != null &&
                     lastBrowserDetectorRunMs > 0L &&
-                    (nowMs - lastBrowserDetectorRunMs) < 220L
-                val shouldSmartSkip = sceneChange == SceneChangeType.MOTION &&
-                    !activeSettings.immediateClearOnAbsence &&
-                    !hasMovingBrowserTrack &&
-                    !hasMissedBrowserTrack &&
-                    !regionOrEntryChanged &&
-                    _browserRegions.value.isNotEmpty() &&
-                    browserConsecutiveEmpty == 0 &&
-                    lastBrowserInferMs > 160L &&
-                    browserConsecutiveSkips < 1
+                    (nowMs - lastBrowserDetectorRunMs) < browserStaticHoldMs
 
-                if (isStaticHold || shouldSmartSkip) {
-                    if (shouldSmartSkip) {
-                        browserConsecutiveSkips++
-                        val remaining = browserTracker.pruneExpiredTracks(nowMs)
-                        if (remaining.isEmpty()) {
-                            lastBrowserNormalizedRegions = emptyList()
-                            _browserRegions.value = emptyList()
-                            _browserOverlayBitmap.value = null
-                        }
-                    } else {
-                        browserConsecutiveSkips = 0
-                        browserTracker.refreshHold(nowMs)
-                    }
+                if (isStaticHold) {
+                    browserConsecutiveSkips = 0
+                    browserTracker.refreshHold(nowMs)
                     return@launch
                 }
 
@@ -1816,6 +1790,7 @@ class GhaddViewModel(
                     lastBrowserNonEmptyMs = 0L
                 }
 
+                val previousBrowserNorm = lastBrowserNormalizedRegions
                 lastBrowserNormalizedRegions = finalPredictedNorm
 
                 val rects = finalPredictedNorm.map { pred ->
@@ -1827,26 +1802,43 @@ class GhaddViewModel(
                     )
                 }
 
-                val overlay = if (finalPredictedNorm.isEmpty()) {
-                    null
-                } else {
-                    withContext(Dispatchers.Default) {
-                        BlurRenderer.renderSelectiveOverlayOnly(
-                            source = snapshotBitmap,
-                            detection = result,
-                            style = activeSettings.blurStyle,
-                            target = activeSettings.blurTarget,
-                            intensity = activeSettings.blurIntensity,
-                            trackedNormalizedRegions = finalPredictedNorm,
-                            grayscale = activeSettings.grayscaleBlur,
-                            faceMaskShape = FaceMaskShape.SQUARE_BOX,
-                            aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
-                        )
+                val reuseStaticBrowserOverlay = sceneChange == SceneChangeType.STATIC &&
+                    !regionOrEntryChanged &&
+                    _browserOverlayBitmap.value != null &&
+                    finalPredictedNorm.isNotEmpty() &&
+                    previousBrowserNorm.size == finalPredictedNorm.size &&
+                    previousBrowserNorm.zip(finalPredictedNorm).all { (prev, next) ->
+                        abs(prev.centerX() - next.centerX()) < 0.004f &&
+                            abs(prev.centerY() - next.centerY()) < 0.004f &&
+                            abs(prev.width() - next.width()) < 0.008f &&
+                            abs(prev.height() - next.height()) < 0.008f
                     }
+
+                if (reuseStaticBrowserOverlay) {
+                    result.maskBitmap?.recycle()
+                    _browserRegions.value = rects
+                } else {
+                    val overlay = if (finalPredictedNorm.isEmpty()) {
+                        null
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            BlurRenderer.renderSelectiveOverlayOnly(
+                                source = snapshotBitmap,
+                                detection = result,
+                                style = activeSettings.blurStyle,
+                                target = activeSettings.blurTarget,
+                                intensity = activeSettings.blurIntensity,
+                                trackedNormalizedRegions = finalPredictedNorm,
+                                grayscale = activeSettings.grayscaleBlur,
+                                faceMaskShape = FaceMaskShape.SQUARE_BOX,
+                                aiAutoBlurStrength = activeSettings.aiAutoBlurStrength
+                            )
+                        }
+                    }
+                    result.maskBitmap?.recycle()
+                    _browserRegions.value = rects
+                    _browserOverlayBitmap.value = overlay
                 }
-                result.maskBitmap?.recycle()
-                _browserRegions.value = rects
-                _browserOverlayBitmap.value = overlay
                 if (rects.isNotEmpty()) {
                     settingsRepo.recordBrowserScanProtected(rects.size)
                 }
