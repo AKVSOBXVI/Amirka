@@ -4428,4 +4428,152 @@ class PersonTrackingAndBlurTest {
             alignedCenterX >= step2Raw.bounds.centerX() - 0.1f
         )
     }
+
+    @Test
+    fun menOnlyAndWomenOnlyMaintainContinuousLockAcrossSixSecondsUntilSceneCut() {
+        // MEN_ONLY: confirm lock over 6+ seconds (0ms -> 6800ms) despite momentary noisy/tilted frames
+        var manState: com.example.ai.TrackedGenderState? = null
+        for (step in 0 until 6) {
+            manState = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = manState,
+                prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.12f, hasModelScore = true),
+                nowMs = step * 100L,
+                headYawDeg = 4f
+            )
+        }
+        assertEquals(DetectedGender.MALE, manState!!.latchedGender)
+        assertTrue(manState.confirmedFrames >= 5)
+
+        // Inject noisy/ambiguous/single opposing frame after second 5 without resetting
+        for (sec in 1..6) {
+            val noisyConf = if (sec == 5) 0.88f else 0.48f
+            val noisyPred = GenderPrediction(
+                gender = if (sec == 5) DetectedGender.FEMALE else DetectedGender.UNKNOWN,
+                femaleConfidence = noisyConf,
+                hasModelScore = true,
+                viewsConsistent = sec != 5
+            )
+            manState = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = manState,
+                prediction = noisyPred,
+                nowMs = 600L + sec * 1000L,
+                headYawDeg = if (sec == 5) 22f else 10f
+            )
+            assertEquals(
+                "MEN_ONLY must stay latched at ${sec}s across noisy frames",
+                DetectedGender.MALE,
+                manState.latchedGender
+            )
+            val region = DetectedFaceRegion(
+                trackingId = 901,
+                bounds = RectF(100f, 80f, 180f, 180f),
+                gender = manState.latchedGender,
+                femaleConfidence = manState.emaFemaleConf
+            )
+            assertTrue(
+                "Locked man at ${sec}s must remain accepted under HUMAN_PRECISION",
+                PersonDetectorEngine.shouldAcceptStreamTarget(
+                    region = region,
+                    genderState = manState,
+                    personFilter = PersonFilter.MEN_ONLY,
+                    observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+                )
+            )
+        }
+
+        // WOMEN_ONLY: exact symmetric continuous lock across 6+ seconds
+        var womanState: com.example.ai.TrackedGenderState? = null
+        for (step in 0 until 6) {
+            womanState = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = womanState,
+                prediction = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.89f, hasModelScore = true),
+                nowMs = step * 100L,
+                headYawDeg = 2f
+            )
+        }
+        assertEquals(DetectedGender.FEMALE, womanState!!.latchedGender)
+        for (sec in 1..6) {
+            val noisyPred = GenderPrediction(
+                gender = if (sec == 5) DetectedGender.MALE else DetectedGender.UNKNOWN,
+                femaleConfidence = if (sec == 5) 0.14f else 0.51f,
+                hasModelScore = true,
+                viewsConsistent = sec != 5
+            )
+            womanState = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = womanState,
+                prediction = noisyPred,
+                nowMs = 600L + sec * 1000L,
+                headYawDeg = 12f
+            )
+            assertEquals(
+                "WOMEN_ONLY must stay latched at ${sec}s without mid-video drop",
+                DetectedGender.FEMALE,
+                womanState.latchedGender
+            )
+            val region = DetectedFaceRegion(
+                trackingId = 902,
+                bounds = RectF(100f, 80f, 180f, 180f),
+                gender = womanState.latchedGender,
+                femaleConfidence = womanState.emaFemaleConf
+            )
+            assertTrue(
+                "Locked woman at ${sec}s must remain accepted under HUMAN_PRECISION",
+                PersonDetectorEngine.shouldAcceptStreamTarget(
+                    region = region,
+                    genderState = womanState,
+                    personFilter = PersonFilter.WOMEN_ONLY,
+                    observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+                )
+            )
+        }
+    }
+
+    @Test
+    fun tightAiLandmarkEyesOnlyBlurConfinesToEyeStripWithoutBleedToForeheadOrCheeks() {
+        val w = 240
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(224, 178, 150))
+        }
+        // Face box: (60, 40) to (180, 190) -> w=120, h=150; eyes centered around y=96
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 711,
+            bounds = RectF(60f, 40f, 180f, 190f),
+            leftEyeCenter = PointF(96f, 96f),
+            rightEyeCenter = PointF(144f, 96f),
+            rightEyeOuterCorner = PointF(84f, 96f),
+            leftEyeOuterCorner = PointF(156f, 96f),
+            eyeWidth = 22f,
+            eyeHeight = 10f,
+            headEulerAngleZ = 0f,
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 0,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f
+        )!!
+
+        // Eyes & outer corners covered solidly
+        assertTrue(Color.alpha(overlay.getPixel(84, 96)) >= 200)
+        assertTrue(Color.alpha(overlay.getPixel(120, 96)) >= 235)
+        assertTrue(Color.alpha(overlay.getPixel(156, 96)) >= 200)
+        // Upper forehead (y=58) and mid/lower cheeks & nose bottom (y=130) must stay completely clear
+        assertEquals(0, Color.alpha(overlay.getPixel(120, 58)))
+        assertEquals(0, Color.alpha(overlay.getPixel(120, 130)))
+        assertEquals(0, Color.alpha(overlay.getPixel(15, 96)))
+        assertEquals(0, Color.alpha(overlay.getPixel(225, 96)))
+    }
 }

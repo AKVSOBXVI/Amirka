@@ -156,8 +156,8 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
-    private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 34.0f)
+    private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
+    private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
     private fun reconfigureTrackersForSettings(s: AppSettings) {
         val absenceFrames = maxOf(s.effectiveAbsenceConfirmFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES)
@@ -546,6 +546,21 @@ class ScreenShieldService : Service() {
                     } else {
                         filterSelection.acceptedRegions
                     }
+                    val oppositeShieldGender = when (activeSettings.personFilter) {
+                        PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
+                        PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
+                        PersonFilter.WOMEN_AND_MEN -> com.example.domain.model.DetectedGender.UNKNOWN
+                    }
+                    val oppositeShieldBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                        emptyList()
+                    } else {
+                        stabilizedRegions.filter { it.gender == oppositeShieldGender }.map { it.bounds }
+                    }
+                    val rejectedForShieldEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                        emptyList()
+                    } else {
+                        (rawDetection.rejectedFaceBounds + oppositeShieldBounds).distinct()
+                    }
                     val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                         rawDetection.rejectedFaceBounds
                     } else {
@@ -567,7 +582,7 @@ class ScreenShieldService : Service() {
                         allowSilhouetteFallback = true
                     )
 
-                    val rejectedNormBounds = allRejected.map { rb ->
+                    val rejectedNormBounds = rejectedForShieldEviction.map { rb ->
                         RectF(
                             (rb.left / frameBitmap.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
                             (rb.top / frameBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
@@ -629,11 +644,10 @@ class ScreenShieldService : Service() {
                         foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
                         sceneCut = isFullSceneCut,
                         backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                        antiFlickerGraceMs = if (activeSettings.immediateClearOnAbsence) {
-                            280L
-                        } else {
+                        antiFlickerGraceMs = maxOf(
+                            PERSISTENCE_MS,
                             PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                        },
+                        ),
                         occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
                         maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                     )
@@ -672,11 +686,7 @@ class ScreenShieldService : Service() {
                         emptyList()
                     }
                     val trackIds = tracked.map { it.trackId }
-                    val activeWatchdogMs = if (activeSettings.immediateClearOnAbsence) {
-                        320L
-                    } else {
-                        maxOf(PERSISTENCE_MS + 150L, 1950L)
-                    }
+                    val activeWatchdogMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
 
                     val styleChanged = activeSettings.blurStyle != lastRenderedStyle ||
                         activeSettings.aiAutoBlurStrength != lastRenderedAutoStrength ||
@@ -933,11 +943,7 @@ class ScreenShieldService : Service() {
                     }
                     val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                     val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
-                    val uiWatchdogTtlMs = if (activeSettings.immediateClearOnAbsence) {
-                        320L
-                    } else {
-                        maxOf(PERSISTENCE_MS + 150L, 1950L)
-                    }
+                    val uiWatchdogTtlMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
 
                     val interpolatedTracks = if (hasActiveDetections) {
                         motionTracker.interpolateTrackedRegionsAtNanos(

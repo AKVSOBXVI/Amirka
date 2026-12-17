@@ -96,7 +96,7 @@ object VideoProcessor {
         )
         val trackFaceCache = VideoTrackFaceCache()
         val haloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
-        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+        val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
         detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
@@ -330,6 +330,21 @@ object VideoProcessor {
                         } else {
                             filterSelection.acceptedRegions
                         }
+                        val oppositeGenderForFilter = when (settings.personFilter) {
+                            PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
+                            PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
+                            PersonFilter.WOMEN_AND_MEN -> com.example.domain.model.DetectedGender.UNKNOWN
+                        }
+                        val oppositeFilterBounds = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            emptyList()
+                        } else {
+                            stabilizedFaces.filter { it.gender == oppositeGenderForFilter }.map { it.bounds }
+                        }
+                        val rejectedBoundsForEviction = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            emptyList()
+                        } else {
+                            (rawDetection.rejectedFaceBounds + oppositeFilterBounds).distinct()
+                        }
                         val rejectedBounds = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             rawDetection.rejectedFaceBounds
                         } else {
@@ -352,9 +367,9 @@ object VideoProcessor {
                         )
                         val normalizedDetections = extracted.normalizedBounds
                         val rejectedNorm = if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
-                            strictDetection.rejectedFaceBounds.isNotEmpty()
+                            rejectedBoundsForEviction.isNotEmpty()
                         ) {
-                            strictDetection.rejectedFaceBounds.map { rb ->
+                            rejectedBoundsForEviction.map { rb ->
                                 RectF(
                                     (rb.left / encWidth.toFloat()).coerceIn(0f, 1f),
                                     (rb.top / encHeight.toFloat()).coerceIn(0f, 1f),

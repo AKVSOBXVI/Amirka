@@ -904,7 +904,7 @@ class GhaddViewModel(
     )
     private val liveVideoFaceCache = com.example.ai.VideoTrackFaceCache()
     private val liveVideoHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
-    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+    private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveVideoGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private var lastLiveVideoSettingsSignature: String? = null
     private var lastLiveAnglesDeg: List<Float> = emptyList()
@@ -919,7 +919,7 @@ class GhaddViewModel(
     )
     private val liveCameraFaceCache = com.example.ai.VideoTrackFaceCache()
     private val liveCameraHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
-    private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 34.0f)
+    private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveCameraGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
@@ -1119,6 +1119,21 @@ class GhaddViewModel(
                 } else {
                     filterSelection.acceptedRegions
                 }
+                val oppositeCameraGender = when (activeSettings.personFilter) {
+                    PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
+                    PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
+                    PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+                }
+                val oppositeCameraBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    emptyList()
+                } else {
+                    stabilizedFaces.filter { it.gender == oppositeCameraGender }.map { it.bounds }
+                }
+                val rejectedForCameraEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    emptyList()
+                } else {
+                    (rawResult.rejectedFaceBounds + oppositeCameraBounds).distinct()
+                }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
@@ -1139,10 +1154,10 @@ class GhaddViewModel(
                     allowSilhouetteFallback = true
                 )
                 val normalized = extracted.normalizedBounds
-                val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && result.rejectedFaceBounds.isNotEmpty()) {
+                val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForCameraEviction.isNotEmpty()) {
                     val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
                     val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
-                    result.rejectedFaceBounds.map { rb ->
+                    rejectedForCameraEviction.map { rb ->
                         RectF(
                             (rb.left / fw).coerceIn(0f, 1f),
                             (rb.top / fh).coerceIn(0f, 1f),
@@ -1480,6 +1495,21 @@ class GhaddViewModel(
                 } else {
                     filterSelection.acceptedRegions
                 }
+                val oppositeLiveGender = when (activeSettings.personFilter) {
+                    PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
+                    PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
+                    PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+                }
+                val oppositeLiveBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    emptyList()
+                } else {
+                    stabilizedFaces.filter { it.gender == oppositeLiveGender }.map { it.bounds }
+                }
+                val rejectedForLiveEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    emptyList()
+                } else {
+                    (rawResult.rejectedFaceBounds + oppositeLiveBounds).distinct()
+                }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
@@ -1500,10 +1530,10 @@ class GhaddViewModel(
                     allowSilhouetteFallback = true
                 )
                 val normalized = extracted.normalizedBounds
-                val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && result.rejectedFaceBounds.isNotEmpty()) {
+                val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForLiveEviction.isNotEmpty()) {
                     val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
                     val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
-                    result.rejectedFaceBounds.map { rb ->
+                    rejectedForLiveEviction.map { rb ->
                         RectF((rb.left / fw).coerceIn(0f, 1f), (rb.top / fh).coerceIn(0f, 1f), (rb.right / fw).coerceIn(0f, 1f), (rb.bottom / fh).coerceIn(0f, 1f))
                     }
                 } else {

@@ -840,9 +840,9 @@ object BlurRenderer {
                             cornerRatio = 0.30f
                         )
                     } else if (pixelRect.width() >= pixelRect.height() * 1.15f) {
-                        val coreHw = (pixelRect.width() * 0.52f).coerceAtLeast(16f)
-                        val outerHw = max(coreHw * 1.44f, coreHw + 14f)
-                        val bandHh = (pixelRect.height() * 0.48f).coerceAtLeast(8f)
+                        val coreHw = (pixelRect.width() * 0.48f).coerceAtLeast(8f)
+                        val outerHw = max(coreHw * 1.20f, coreHw + 5f)
+                        val bandHh = (pixelRect.height() * 0.44f).coerceAtLeast(4f)
                         drawHorizontalFeatheredEyeBarMask(
                             canvas = maskCanvas,
                             cx = pixelRect.centerX(),
@@ -942,19 +942,19 @@ object BlurRenderer {
             val midX = (screenLeft.x + screenRight.x) * 0.5f
             val midY = (screenLeft.y + screenRight.y) * 0.5f
             val spanDist = sqrt(dx * dx + dy * dy)
-                .coerceAtLeast(region.bounds.width() * 0.44f)
-            val coreHalfW = (max(spanDist * 0.56f, region.bounds.width() * 0.54f) * yawScale).coerceAtLeast(20f)
-            val outerHalfW = (max(coreHalfW * 1.38f, coreHalfW + spanDist * 0.24f)).coerceAtLeast(coreHalfW + 14f)
-            val halfH = max(spanDist * 0.23f, max(region.eyeHeight * 1.65f, region.bounds.height() * 0.16f))
-                .coerceAtLeast(8f)
-            val eyeAngleDeg = if (abs(dx) > 4f) {
+                .coerceAtLeast(region.bounds.width() * 0.42f)
+            val coreHalfW = (max(spanDist * 0.54f, region.bounds.width() * 0.48f) * yawScale).coerceAtLeast(8f)
+            val outerHalfW = max(coreHalfW * 1.24f, coreHalfW + spanDist * 0.28f).coerceAtLeast(coreHalfW + 5f)
+            val halfH = max(spanDist * 0.135f, max(region.eyeHeight * 1.18f, region.bounds.height() * 0.095f))
+                .coerceAtLeast(3.5f)
+            val eyeAngleDeg = if (abs(dx) > 2f) {
                 Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
                     .coerceIn(-55f, 55f)
             } else {
                 region.headEulerAngleZ.coerceIn(-55f, 55f)
             }
             val rad = Math.toRadians(eyeAngleDeg.toDouble())
-            val upOffset = halfH * 0.05f
+            val upOffset = halfH * 0.04f
             val shiftedCx = midX + (kotlin.math.sin(rad) * upOffset).toFloat()
             val shiftedCy = midY - (kotlin.math.cos(rad) * upOffset).toFloat()
 
@@ -978,19 +978,18 @@ object BlurRenderer {
             val midY = (screenLeft.y + screenRight.y) * 0.5f
             val eyeDist = sqrt(dx * dx + dy * dy)
                 .coerceAtLeast(region.bounds.width() * 0.34f)
-            val coreHalfW = (max(eyeDist * 1.24f, region.bounds.width() * 0.57f) * yawScale).coerceAtLeast(20f)
-            val outerHalfW = (max(coreHalfW * 1.42f, coreHalfW + eyeDist * 0.42f)).coerceAtLeast(coreHalfW + 14f)
-            val halfH = max(eyeDist * 0.38f, max(region.eyeHeight * 1.62f, region.bounds.height() * 0.16f))
-                .coerceAtLeast(8f)
-            val eyeAngleDeg = if (abs(dx) > 4f) {
+            val coreHalfW = (max(eyeDist * 1.16f, region.bounds.width() * 0.50f) * yawScale).coerceAtLeast(8f)
+            val outerHalfW = max(coreHalfW * 1.28f, coreHalfW + eyeDist * 0.28f).coerceAtLeast(coreHalfW + 5f)
+            val halfH = max(eyeDist * 0.24f, max(region.eyeHeight * 1.18f, region.bounds.height() * 0.095f))
+                .coerceAtLeast(3.5f)
+            val eyeAngleDeg = if (abs(dx) > 2f) {
                 Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
                     .coerceIn(-55f, 55f)
             } else {
                 region.headEulerAngleZ.coerceIn(-55f, 55f)
             }
-            // Shift subtly toward brow/eyelid along rotated local -Y while covering upper nose bridge
             val rad = Math.toRadians(eyeAngleDeg.toDouble())
-            val upOffset = halfH * 0.06f
+            val upOffset = halfH * 0.05f
             val shiftedCx = midX + (kotlin.math.sin(rad) * upOffset).toFloat()
             val shiftedCy = midY - (kotlin.math.cos(rad) * upOffset).toFloat()
 
@@ -1007,15 +1006,15 @@ object BlurRenderer {
             )
         } else if (leftEye != null || rightEye != null) {
             val visibleEye = leftEye ?: rightEye!!
-            val coreHalfW = (region.bounds.width() * 0.57f * yawScale).coerceAtLeast(18f)
-            val outerHalfW = max(coreHalfW * 1.42f, coreHalfW + 14f)
-            val halfH = max(region.eyeHeight * 1.62f, region.bounds.height() * 0.16f).coerceAtLeast(8f)
+            val coreHalfW = (region.bounds.width() * 0.44f * yawScale).coerceAtLeast(7f)
+            val outerHalfW = max(coreHalfW * 1.22f, coreHalfW + 5f)
+            val halfH = max(region.eyeHeight * 1.15f, region.bounds.height() * 0.095f).coerceAtLeast(3.5f)
             val shift = if (leftEye != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
             val centerX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
             drawHorizontalFeatheredEyeBarMask(
                 canvas = canvas,
                 cx = centerX,
-                cy = visibleEye.y - halfH * 0.06f,
+                cy = visibleEye.y - halfH * 0.05f,
                 coreHalfW = coreHalfW,
                 outerHalfW = outerHalfW,
                 halfH = halfH,
@@ -1036,12 +1035,12 @@ object BlurRenderer {
         scratch: FeatheredDrawScratch,
         outEyeBars: MutableList<EyeBarSpec>? = null
     ) {
-        val w = bounds.width().coerceAtLeast(16f)
-        val h = bounds.height().coerceAtLeast(12f)
+        val w = bounds.width().coerceAtLeast(12f)
+        val h = bounds.height().coerceAtLeast(10f)
         val eyeY = bounds.top + h * 0.38f
-        val coreHalfW = (w * 0.57f * yawScale).coerceAtLeast(16f)
-        val outerHalfW = max(coreHalfW * 1.44f, coreHalfW + 14f)
-        val halfH = (h * 0.16f).coerceAtLeast(7f)
+        val coreHalfW = (w * 0.46f * yawScale).coerceAtLeast(7f)
+        val outerHalfW = max(coreHalfW * 1.20f, coreHalfW + 5f)
+        val halfH = (h * 0.095f).coerceAtLeast(3.5f)
         drawHorizontalFeatheredEyeBarMask(
             canvas = canvas,
             cx = bounds.centerX(),
@@ -1071,9 +1070,9 @@ object BlurRenderer {
         scratch: FeatheredDrawScratch = FeatheredDrawScratch(),
         outEyeBars: MutableList<EyeBarSpec>? = null
     ) {
-        val safeCoreHw = coreHalfW.coerceAtLeast(8f)
-        val safeOuterHw = outerHalfW.coerceAtLeast(safeCoreHw + 8f)
-        val safeHh = halfH.coerceAtLeast(5f)
+        val safeCoreHw = coreHalfW.coerceAtLeast(6f)
+        val safeOuterHw = outerHalfW.coerceAtLeast(safeCoreHw + 4f)
+        val safeHh = halfH.coerceAtLeast(3.5f)
         outEyeBars?.add(
             EyeBarSpec(
                 cx = cx,

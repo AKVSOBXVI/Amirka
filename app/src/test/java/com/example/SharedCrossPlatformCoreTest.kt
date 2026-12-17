@@ -396,4 +396,46 @@ class SharedCrossPlatformCoreTest {
         )
         assertTrue("Distant tilted eye dx=3px must preserve tilt angle > 10deg, got $tiltAngle", tiltAngle > 10f)
     }
+
+    @Test
+    fun temporalGenderStabilizerAndDeepHysteresisHoldTargetUntilStrongFlip() {
+        val stabilizer = SharedTemporalGenderStabilizer(historySize = 5)
+        val manBounds = NormRect(0.3f, 0.2f, 0.5f, 0.5f)
+        // Confirm male over 3 frames
+        repeat(3) {
+            val out = stabilizer.stabilize(
+                SharedFaceCandidate(12, manBounds, gender = SharedGender.MALE, femaleConfidence = 0.14f),
+                0
+            )
+            assertEquals(SharedGender.MALE, out.gender)
+        }
+        // 3 intermittent UNKNOWN / single noisy opposing frames must NOT break lock
+        val noisySeq = listOf(SharedGender.UNKNOWN, SharedGender.FEMALE, SharedGender.UNKNOWN)
+        for (g in noisySeq) {
+            val out = stabilizer.stabilize(
+                SharedFaceCandidate(12, manBounds, gender = g, femaleConfidence = if (g == SharedGender.FEMALE) 0.78f else 0.5f),
+                0
+            )
+            assertEquals("Stabilizer lock must hold MALE across transient noise ($g)", SharedGender.MALE, out.gender)
+        }
+
+        // Deeply locked hysteresis (confirmedFrames >= 4) resists single opposing strong outlier
+        var state = com.example.shared.SharedGenderTrackState(
+            emaFemaleConf = 0.14f,
+            latchedGender = SharedGender.MALE,
+            hasReliableScore = true,
+            confirmedFrames = 5,
+            lastClassifiedAtMs = 5000L,
+            recentVotes = listOf(SharedGender.MALE, SharedGender.MALE, SharedGender.MALE, SharedGender.MALE, SharedGender.MALE)
+        )
+        state = SharedGenderHysteresis.resolveGenderWithHysteresis(
+            prevState = state,
+            femaleConfidence = 0.90f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            nowMs = 5500L,
+            headYawDeg = 5f
+        )
+        assertEquals(SharedGender.MALE, state.latchedGender)
+    }
 }

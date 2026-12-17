@@ -446,7 +446,14 @@ class PersonDetectorEngine(
                         prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
-                val refreshIntervalMs = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 95L else 115L
+                val refreshIntervalMs = when {
+                    streamMode &&
+                        personFilter != PersonFilter.WOMEN_AND_MEN &&
+                        hasVerifiedLockUnderOverlay &&
+                        (prevGenderState?.confirmedFrames ?: 0) >= 4 -> 450L
+                    aiObservationLevel == AiObservationLevel.HUMAN_PRECISION -> 95L
+                    else -> 115L
+                }
                 val shouldRunHeavyCropAnalysis = !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
                     (cachedHuman == null ||
                         prevGenderState == null ||
@@ -557,11 +564,12 @@ class PersonDetectorEngine(
                                     }
 
                                     nextGenderState = if (hasVerifiedLockUnderOverlay &&
-                                        suppressLowQualitySingleLock &&
-                                        prevGenderState != null
+                                        prevGenderState != null &&
+                                        (suppressLowQualitySingleLock ||
+                                            (prevGenderState.confirmedFrames >= 4 && rawPrediction.isAmbiguous))
                                     ) {
-                                        // Motion blur or transient tilt in stream mode: preserve locked state
-                                        // rather than injecting an UNKNOWN vote that would drop the active blur.
+                                        // Motion blur, ambiguous frame, or transient tilt under active lock:
+                                        // preserve confirmed lock instead of injecting noisy votes.
                                         prevGenderState.copy(lastClassifiedAtMs = nowMs)
                                     } else {
                                         resolveGenderWithHysteresis(
@@ -894,7 +902,7 @@ class PersonDetectorEngine(
                                         )
                                     )
                                     hasAmbiguousFemaleFallback = true
-                                } else {
+                                } else if (!overlapsOccludedTrack || latched == DetectedGender.MALE || combinedBodyBias <= -0.08f) {
                                     rejectedBounds.add(pixelBlob)
                                 }
                             } else {
@@ -927,7 +935,7 @@ class PersonDetectorEngine(
                                             isFullBodyFallback = isFullBodyRegion
                                         )
                                     )
-                                } else {
+                                } else if (!overlapsOccludedTrack || latched == DetectedGender.FEMALE || combinedBodyBias >= 0.08f) {
                                     rejectedBounds.add(pixelBlob)
                                 }
                             }
@@ -1198,7 +1206,7 @@ class PersonDetectorEngine(
             else -> bounds.height() * 0.09f
         }
 
-        val tiltFromEyes = if (leftEye != null && rightEye != null && abs(rightEye.x - leftEye.x) > 4f) {
+        val tiltFromEyes = if (leftEye != null && rightEye != null && abs(rightEye.x - leftEye.x) > 2f) {
             val screenLeftEye = if (leftEye.x <= rightEye.x) leftEye else rightEye
             val screenRightEye = if (leftEye.x <= rightEye.x) rightEye else leftEye
             Math.toDegrees(
@@ -1766,7 +1774,7 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) {
             val iter = recentSpatialStates.iterator()
             var best: SpatialTrackSnapshot? = null
-            var bestDist = 0.38f
+            var bestDist = 0.42f
             while (iter.hasNext()) {
                 val snap = iter.next()
                 if (nowMs - snap.timestampMs > SPATIAL_SNAPSHOT_TTL_MS) {
@@ -1778,9 +1786,19 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                if (dist < bestDist && ratioW > 0.35f) {
+                val matchesFaceRect = dist < bestDist && ratioW > 0.35f
+                val matchesUpperBodyBlob = normRect.height() >= snap.normHeight * 1.40f &&
+                    snap.normCenterX in (normRect.left - normRect.width() * 0.22f)..(normRect.right + normRect.width() * 0.22f) &&
+                    snap.normCenterY in (normRect.top - normRect.height() * 0.12f)..(normRect.top + normRect.height() * 0.65f)
+                if (matchesFaceRect) {
                     bestDist = dist
                     best = snap
+                } else if (matchesUpperBodyBlob) {
+                    val xDist = abs(snap.normCenterX - normRect.centerX())
+                    if (xDist < bestDist) {
+                        bestDist = xDist
+                        best = snap
+                    }
                 }
             }
             return best
@@ -2097,7 +2115,7 @@ class PersonDetectorEngine(
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
-        private const val SPATIAL_SNAPSHOT_TTL_MS = 2200L
+        private const val SPATIAL_SNAPSHOT_TTL_MS = 12_000L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"
@@ -2129,10 +2147,14 @@ class PersonDetectorEngine(
                     if (strictGender != DetectedGender.FEMALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
-                            state.confirmedFrames >= 3 &&
-                                femaleVotes >= 3 &&
-                                maleVotes == 0 &&
-                                state.emaFemaleConf >= minFemConf
+                            val deeplyLocked = state.confirmedFrames >= 4 &&
+                                state.latchedGender == DetectedGender.FEMALE
+                            val consensusMet = if (deeplyLocked) {
+                                femaleVotes >= 1 && (maleVotes <= 1 || femaleVotes >= maleVotes + 2)
+                            } else {
+                                state.confirmedFrames >= 3 && femaleVotes >= 3 && maleVotes == 0
+                            }
+                            consensusMet && state.emaFemaleConf >= minFemConf
                         }
                         AiObservationLevel.BALANCED_AUDIT -> {
                             val multiFrameConsensus = state.confirmedFrames >= 2 &&
@@ -2145,9 +2167,12 @@ class PersonDetectorEngine(
                             multiFrameConsensus || overwhelmingSingleFrame
                         }
                         AiObservationLevel.FAST_RESPONSE -> {
+                            val deeplyLocked = state.confirmedFrames >= 4 &&
+                                state.latchedGender == DetectedGender.FEMALE &&
+                                femaleVotes >= maleVotes + 1
                             state.confirmedFrames >= 1 &&
                                 state.emaFemaleConf >= minFemConf &&
-                                maleVotes == 0
+                                (maleVotes == 0 || deeplyLocked)
                         }
                     }
                 }
@@ -2155,10 +2180,14 @@ class PersonDetectorEngine(
                     if (strictGender != DetectedGender.MALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
-                            state.confirmedFrames >= 3 &&
-                                maleVotes >= 3 &&
-                                femaleVotes == 0 &&
-                                state.emaFemaleConf <= maxFemForMale
+                            val deeplyLocked = state.confirmedFrames >= 4 &&
+                                state.latchedGender == DetectedGender.MALE
+                            val consensusMet = if (deeplyLocked) {
+                                maleVotes >= 1 && (femaleVotes <= 1 || maleVotes >= femaleVotes + 2)
+                            } else {
+                                state.confirmedFrames >= 3 && maleVotes >= 3 && femaleVotes == 0
+                            }
+                            consensusMet && state.emaFemaleConf <= maxFemForMale
                         }
                         AiObservationLevel.BALANCED_AUDIT -> {
                             val multiFrameConsensus = state.confirmedFrames >= 2 &&
@@ -2171,9 +2200,12 @@ class PersonDetectorEngine(
                             multiFrameConsensus || overwhelmingSingleFrame
                         }
                         AiObservationLevel.FAST_RESPONSE -> {
+                            val deeplyLocked = state.confirmedFrames >= 4 &&
+                                state.latchedGender == DetectedGender.MALE &&
+                                maleVotes >= femaleVotes + 1
                             state.confirmedFrames >= 1 &&
                                 state.emaFemaleConf <= maxFemForMale &&
-                                femaleVotes == 0
+                                (femaleVotes == 0 || deeplyLocked)
                         }
                     }
                 }

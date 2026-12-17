@@ -423,10 +423,10 @@ class PersonMotionTracker(
                                     .coerceAtLeast(region.bounds.width() * 0.42f)
                                 val midX = (screenLeft.x + screenRight.x) * 0.5f
                                 val midY = (screenLeft.y + screenRight.y) * 0.5f
-                                val halfW = max(spanDist * 0.58f, region.bounds.width() * 0.54f) * yawScale
+                                val halfW = max(spanDist * 0.54f, region.bounds.width() * 0.48f) * yawScale
                                 val halfH = max(
-                                    spanDist * 0.22f,
-                                    max(region.eyeHeight * 1.60f, region.bounds.height() * 0.155f)
+                                    spanDist * 0.135f,
+                                    max(region.eyeHeight * 1.18f, region.bounds.height() * 0.095f)
                                 )
                                 val angle = if (abs(dx) > 2f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -452,10 +452,10 @@ class PersonMotionTracker(
                                     .coerceAtLeast(region.bounds.width() * 0.34f)
                                 val midX = (screenLeft.x + screenRight.x) * 0.5f
                                 val midY = (screenLeft.y + screenRight.y) * 0.5f
-                                val halfW = max(dist * 1.24f, region.bounds.width() * 0.58f) * yawScale
+                                val halfW = max(dist * 1.16f, region.bounds.width() * 0.50f) * yawScale
                                 val halfH = max(
-                                    dist * 0.36f,
-                                    max(region.eyeHeight * 1.55f, region.bounds.height() * 0.15f)
+                                    dist * 0.24f,
+                                    max(region.eyeHeight * 1.18f, region.bounds.height() * 0.095f)
                                 )
                                 val angle = if (abs(dx) > 2f) {
                                     Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
@@ -474,8 +474,8 @@ class PersonMotionTracker(
                                 detectedAnglesDeg.add(angle)
                             } else if (left != null || right != null) {
                                 val visibleEye = left ?: right!!
-                                val halfW = region.bounds.width() * 0.58f * yawScale
-                                val halfH = max(region.eyeHeight * 1.48f, region.bounds.height() * 0.145f)
+                                val halfW = region.bounds.width() * 0.44f * yawScale
+                                val halfH = max(region.eyeHeight * 1.15f, region.bounds.height() * 0.095f)
                                 val shift = if (left != null) region.bounds.width() * 0.14f else -region.bounds.width() * 0.14f
                                 val midX = (visibleEye.x + shift).coerceIn(region.bounds.left, region.bounds.right)
                                 normalizedDetections.add(
@@ -489,9 +489,9 @@ class PersonMotionTracker(
                                 detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
                             } else {
                                 val b = region.bounds
-                                val eyeY = b.top + b.height() * 0.39f
-                                val halfW = b.width() * 0.58f * yawScale
-                                val halfH = b.height() * 0.145f
+                                val eyeY = b.top + b.height() * 0.38f
+                                val halfW = b.width() * 0.46f * yawScale
+                                val halfH = b.height() * 0.095f
                                 normalizedDetections.add(
                                     RectF(
                                         ((b.centerX() - halfW) / w).coerceIn(0f, 1f),
@@ -512,8 +512,8 @@ class PersonMotionTracker(
                             } else {
                                 min(blob.height() * 0.40f, blob.width() * 1.20f)
                             }
-                            val eyeTop = (blob.top + headHeight * 0.22f).coerceIn(0f, 1f)
-                            val eyeBottom = (blob.top + headHeight * 0.50f).coerceIn(eyeTop + 0.03f, 1f)
+                            val eyeTop = (blob.top + headHeight * 0.26f).coerceIn(0f, 1f)
+                            val eyeBottom = (blob.top + headHeight * 0.43f).coerceIn(eyeTop + 0.025f, 1f)
                             normalizedDetections.add(RectF(blob.left, eyeTop, blob.right, eyeBottom))
                             detectedAnglesDeg.add(0f)
                         }
