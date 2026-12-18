@@ -207,6 +207,13 @@ class HaloMotionTracker(
             candidateOffsets.add(-hw * 0.55f to jawDy1)
             candidateOffsets.add(hw * 0.55f to jawDy1)
             candidateOffsets.add(0f to jawDy2)
+        } else if (target == BlurTarget.FULL_FACE) {
+            // Flanking ear/hairline & collar anchors stay unblurred outside the face mask for tight L/R chasing
+            candidateOffsets.add(-hw * 1.62f to 0f)
+            candidateOffsets.add(hw * 1.62f to 0f)
+            candidateOffsets.add(-hw * 1.56f to -hh * 0.45f)
+            candidateOffsets.add(hw * 1.56f to -hh * 0.45f)
+            candidateOffsets.add(0f to hh * 1.95f)
         }
 
         val ox = mutableListOf<Float>()

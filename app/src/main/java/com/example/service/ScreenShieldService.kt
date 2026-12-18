@@ -2263,10 +2263,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
             val curAng = displayAnglePool[i]
             val angDiff = abs(targetAng - curAng)
             val speedMag = abs(vxSec) + abs(vySec)
-            // Adaptive EMA: high damping when stationary (eliminates jitter), near-instantaneous tracking when moving fast
+            // Adaptive EMA: high damping when stationary (eliminates jitter), near-instantaneous tracking on fast L/R motion
             val adaptiveTauMs = when {
-                speedMag >= 0.30f || delta >= 0.032f -> 4.2
-                speedMag >= 0.10f || delta >= 0.012f -> 10.5
+                abs(vxSec) >= 0.25f || speedMag >= 0.30f || delta >= 0.030f -> 3.5
+                abs(vxSec) >= 0.09f || speedMag >= 0.10f || delta >= 0.012f -> 9.5
                 else -> 22.0
             }
             val posAlpha = (1.0 - kotlin.math.exp(-dtMs / adaptiveTauMs)).toFloat().coerceIn(0.03f, 0.96f)

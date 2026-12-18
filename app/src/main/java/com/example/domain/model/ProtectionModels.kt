@@ -50,6 +50,12 @@ enum class DetectedGender {
     UNKNOWN
 }
 
+enum class TrackMatchState {
+    MATCHED_LOCKED,
+    PENDING_TRIAGE,
+    EXCLUDED
+}
+
 data class DetectedFaceRegion(
     val trackingId: Int?,
     val bounds: RectF,
@@ -66,7 +72,9 @@ data class DetectedFaceRegion(
     val femaleConfidence: Float = 0.5f,
     val facialFeaturesBounds: RectF? = null,
     val facialFeaturesContour: List<PointF> = emptyList(),
-    val isFullBodyFallback: Boolean = false
+    val isFullBodyFallback: Boolean = false,
+    val matchState: TrackMatchState = TrackMatchState.PENDING_TRIAGE,
+    val isEligibleMatch: Boolean = false
 )
 
 /**

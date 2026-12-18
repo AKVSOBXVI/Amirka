@@ -19,6 +19,7 @@ import com.example.domain.model.LimbBlurRegion
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.PowerProfile
 import com.example.domain.model.StrictPersonFilterEngine
+import com.example.domain.model.TrackMatchState
 import com.example.domain.model.toAndroid
 import com.example.domain.model.toShared
 import com.example.shared.SharedGenderHysteresis
@@ -759,7 +760,12 @@ class PersonDetectorEngine(
                 allHumanFaceRegions.add(resolvedRegion)
 
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
-                    acceptedRegions.add(resolvedRegion)
+                    acceptedRegions.add(
+                        resolvedRegion.copy(
+                            matchState = TrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
+                    )
                 } else {
                     val accepted = if (streamMode) {
                         shouldAcceptStreamTarget(
@@ -785,17 +791,21 @@ class PersonDetectorEngine(
                             ) != DetectedGender.UNKNOWN
                     }
                     if (accepted) {
+                        val matchedRegion = resolvedRegion.copy(
+                            matchState = TrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
                         if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
                             (isHardLockedCandidate ||
                                 lockedFilterTrackId == null ||
                                 (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
                         ) {
-                            lockedFilterTrackId = resolvedRegion.trackingId ?: lockedFilterTrackId
+                            lockedFilterTrackId = matchedRegion.trackingId ?: lockedFilterTrackId
                             lockedFilterNormBounds = RectF(normRect)
                             lockedFilterLastSeenMs = nowMs
-                            acceptedRegions.add(0, resolvedRegion)
+                            acceptedRegions.add(0, matchedRegion)
                         } else {
-                            acceptedRegions.add(resolvedRegion)
+                            acceptedRegions.add(matchedRegion)
                         }
                         if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                             hasAmbiguousFemaleFallback = true
@@ -872,7 +882,13 @@ class PersonDetectorEngine(
                                         maxFemForMale
                                     )
                                     DetectedGender.UNKNOWN -> resolvedRegion.femaleConfidence
-                                }
+                                },
+                                matchState = if (matchesTrackMomentum || isHardLockedCandidate) {
+                                    TrackMatchState.MATCHED_LOCKED
+                                } else {
+                                    TrackMatchState.PENDING_TRIAGE
+                                },
+                                isEligibleMatch = true
                             )
                             if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
                                 (isHardLockedCandidate ||
@@ -1025,13 +1041,46 @@ class PersonDetectorEngine(
                             val upperHeadRect = computeUpperHeadBustRect(bitmap, pixelBlob)
                             val wantsHeadOnlyTarget = target == BlurTarget.FULL_FACE || target == BlurTarget.EYES_ONLY
 
-                            val seededHeadBounds = if (streamMode && spatialSeed != null && wantsHeadOnlyTarget) {
-                                RectF(
-                                    (spatialSeed.normCenterX - spatialSeed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
-                                    (spatialSeed.normCenterY - spatialSeed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH,
-                                    (spatialSeed.normCenterX + spatialSeed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
-                                    (spatialSeed.normCenterY + spatialSeed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH
-                                ).also { it.intersect(pixelBlob) }.takeIf { it.width() >= 12f && it.height() >= 12f }
+                            val seededHeadBounds = if (streamMode && wantsHeadOnlyTarget) {
+                                val fromSeed = spatialSeed?.let { seed ->
+                                    val candidateRect = RectF(
+                                        (seed.normCenterX - seed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
+                                        (seed.normCenterY - seed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH,
+                                        (seed.normCenterX + seed.normWidth * 0.5f).coerceIn(0f, 1f) * frameW,
+                                        (seed.normCenterY + seed.normHeight * 0.5f).coerceIn(0f, 1f) * frameH
+                                    )
+                                    // Keep the seeded FACE anchor intact even if body segmentation dropped the head,
+                                    // requiring only horizontal alignment with the auxiliary body blob.
+                                    val alignedX = candidateRect.centerX() in
+                                        (pixelBlob.left - pixelBlob.width() * 0.35f)..(pixelBlob.right + pixelBlob.width() * 0.35f)
+                                    if (alignedX && candidateRect.width() >= 12f && candidateRect.height() >= 12f) {
+                                        if (candidateRect.height() > candidateRect.width() * 1.65f) {
+                                            PersonMotionTracker.deriveHeadBoxFromBody(candidateRect)
+                                        } else {
+                                            candidateRect
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                }
+                                fromSeed ?: occludedNormalizedRegions.firstOrNull { occ ->
+                                    val occPx = RectF(
+                                        occ.left.coerceIn(0f, 1f) * frameW,
+                                        occ.top.coerceIn(0f, 1f) * frameH,
+                                        occ.right.coerceIn(0f, 1f) * frameW,
+                                        occ.bottom.coerceIn(0f, 1f) * frameH
+                                    )
+                                    val alignedX = occPx.centerX() in
+                                        (pixelBlob.left - pixelBlob.width() * 0.35f)..(pixelBlob.right + pixelBlob.width() * 0.35f)
+                                    alignedX && occPx.top <= pixelBlob.bottom && occPx.height() <= occPx.width() * 1.65f
+                                }?.let { occ ->
+                                    RectF(
+                                        occ.left.coerceIn(0f, 1f) * frameW,
+                                        occ.top.coerceIn(0f, 1f) * frameH,
+                                        occ.right.coerceIn(0f, 1f) * frameW,
+                                        occ.bottom.coerceIn(0f, 1f) * frameH
+                                    )
+                                }
                             } else {
                                 null
                             }

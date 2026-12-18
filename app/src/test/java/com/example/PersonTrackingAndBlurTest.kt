@@ -5208,6 +5208,69 @@ class PersonTrackingAndBlurTest {
         assertEquals("EYES_ONLY must never blur forehead/body from fallback rect", 0, Color.alpha(overlay.getPixel(120, 60)))
         assertEquals("EYES_ONLY must never blur torso from fallback rect", 0, Color.alpha(overlay.getPixel(120, 160)))
     }
+
+    @Test
+    fun lockedFaceMatchStateAndLateralHaloChaseStaySynchronized() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.PERSISTENCE_MS,
+            strictExpirationTtlMs = null
+        )
+        val startFace = RectF(0.32f, 0.24f, 0.46f, 0.44f)
+        val firstUpdate = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(startFace),
+            nowElapsedMs = 3000L
+        )
+        val locked = firstUpdate.tracks.first()
+        assertTrue(locked.isLocked)
+        assertTrue(locked.isEligibleMatch)
+        assertEquals(com.example.domain.model.TrackMatchState.MATCHED_LOCKED, locked.matchState)
+
+        // Rapid horizontal shift right (+0.07f in 25ms) keeps locked ID and MATCHED_LOCKED state
+        val movedFace = RectF(0.39f, 0.24f, 0.53f, 0.44f)
+        val secondUpdate = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(movedFace),
+            nowElapsedMs = 3025L
+        )
+        val chased = secondUpdate.tracks.first()
+        assertEquals(locked.trackId, chased.trackId)
+        assertEquals(com.example.domain.model.TrackMatchState.MATCHED_LOCKED, chased.matchState)
+        assertTrue(chased.isEligibleMatch)
+        assertTrue("Expected positive horizontal velocity chasing right, got ${chased.velocityPerSecX}", chased.velocityPerSecX > 1.0f)
+
+        // HaloMotionTracker tracks FULL_FACE lateral shift across frames when detector misses
+        val w = 200
+        val h = 200
+        fun makeFaceScene(centerX: Float): Bitmap {
+            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val c = Canvas(bmp)
+            c.drawColor(Color.rgb(30, 34, 42))
+            val paint = Paint()
+            // Bright flanking hair/ear halo outside the masked face box
+            paint.color = Color.rgb(235, 215, 190)
+            c.drawRect(centerX - 30f, 44f, centerX + 30f, 108f, paint)
+            // Darker collar anchor below chin
+            paint.color = Color.rgb(200, 90, 90)
+            c.drawRect(centerX - 24f, 108f, centerX + 24f, 132f, paint)
+            return bmp
+        }
+
+        val halo = com.example.ai.HaloMotionTracker()
+        val f1 = makeFaceScene(80f)
+        val f2 = makeFaceScene(92f) // shifted right +0.06 normalized
+        val faceNorm = RectF(0.33f, 0.26f, 0.47f, 0.48f) // centered at 80px (0.40)
+        val t1 = tracker.updateWithPersistence(listOf(faceNorm), nowElapsedMs = 3100L).tracks
+        halo.updateSignatures(f1, t1, listOf(faceNorm), BlurTarget.FULL_FACE)
+        val followed = halo.trackViaHalo(f2, listOf(faceNorm), BlurTarget.FULL_FACE, nowElapsedMs = 3133L)
+        assertEquals(1, followed.size)
+        assertTrue(
+            "Expected FULL_FACE halo to follow rightward motion (> 0.42), got ${followed.first().centerX()}",
+            followed.first().centerX() > 0.42f
+        )
+        f1.recycle()
+        f2.recycle()
+    }
 }
+
 
 

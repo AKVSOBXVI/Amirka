@@ -8,6 +8,12 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
+enum class SharedTrackMatchState {
+    MATCHED_LOCKED,
+    PENDING_TRIAGE,
+    EXCLUDED
+}
+
 data class SharedTrackedRegion(
     val trackId: Int,
     val bounds: NormRect,
@@ -23,7 +29,13 @@ data class SharedTrackedRegion(
     val lastUpdateElapsedNanos: Long = lastUpdateElapsedMs * 1_000_000L,
     val accelPerSecX: Float = 0f,
     val accelPerSecY: Float = 0f,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val matchState: SharedTrackMatchState = if (isLocked) {
+        SharedTrackMatchState.MATCHED_LOCKED
+    } else {
+        SharedTrackMatchState.PENDING_TRIAGE
+    },
+    val isEligibleMatch: Boolean = (matchState != SharedTrackMatchState.EXCLUDED)
 ) {
     fun interpolateBoundsAt(nowElapsedMs: Long): NormRect =
         interpolateBoundsAtNanos(nowElapsedMs * 1_000_000L)
@@ -635,7 +647,9 @@ class SharedMotionTracker(
                         lastUpdateElapsedNanos = nowElapsedNanos,
                         accelPerSecX = smoothAxPerSec,
                         accelPerSecY = smoothAyPerSec,
-                        isLocked = isStickyLocked
+                        isLocked = isStickyLocked,
+                        matchState = SharedTrackMatchState.MATCHED_LOCKED,
+                        isEligibleMatch = true
                     )
                 )
             } else {
@@ -699,7 +713,13 @@ class SharedMotionTracker(
                                 lastUpdateElapsedNanos = nowElapsedNanos,
                                 accelPerSecX = dampedAxPerSec,
                                 accelPerSecY = dampedAyPerSec,
-                                isLocked = isStickyLocked
+                                isLocked = isStickyLocked,
+                                matchState = if (isStickyLocked) {
+                                    SharedTrackMatchState.MATCHED_LOCKED
+                                } else {
+                                    existing.matchState
+                                },
+                                isEligibleMatch = true
                             )
                         )
                     }
@@ -725,7 +745,13 @@ class SharedMotionTracker(
                     lastUpdateElapsedMs = nowElapsedMs,
                     interpolationDurationMs = TARGET_INTERP_WINDOW_MS,
                     lastUpdateElapsedNanos = nowElapsedNanos,
-                    isLocked = newId == lockedTrackId
+                    isLocked = newId == lockedTrackId,
+                    matchState = if (newId == lockedTrackId) {
+                        SharedTrackMatchState.MATCHED_LOCKED
+                    } else {
+                        SharedTrackMatchState.PENDING_TRIAGE
+                    },
+                    isEligibleMatch = true
                 )
             )
         }
@@ -734,8 +760,14 @@ class SharedMotionTracker(
             lockedTrackId = updatedTracks.firstOrNull()?.trackId
         }
         val finalLockedId = lockedTrackId
-        val finalizedTracks = updatedTracks.map { it.copy(isLocked = it.trackId == finalLockedId) }
-            .sortedByDescending { it.isLocked }
+        val finalizedTracks = updatedTracks.map {
+            val locked = it.trackId == finalLockedId
+            it.copy(
+                isLocked = locked,
+                matchState = if (locked) SharedTrackMatchState.MATCHED_LOCKED else it.matchState,
+                isEligibleMatch = true
+            )
+        }.sortedByDescending { it.isLocked }
         activeTracks.clear()
         activeTracks.addAll(finalizedTracks)
         return SharedPersistenceResult(

@@ -7,10 +7,12 @@ import android.os.SystemClock
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectionMaskResult
+import com.example.domain.model.TrackMatchState
 import com.example.domain.model.toNormRect
 import com.example.domain.model.toRectF
 import com.example.shared.SharedMotionTracker
 import com.example.shared.SharedSubframeMotionDelta
+import com.example.shared.SharedTrackMatchState
 import com.example.shared.SharedTrackedRegion
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -34,7 +36,9 @@ data class TrackedPersonRegion(
     val velocityPerSecY: Float = 0f,
     val accelPerSecX: Float = 0f,
     val accelPerSecY: Float = 0f,
-    val isLocked: Boolean = false
+    val isLocked: Boolean = false,
+    val matchState: TrackMatchState = if (isLocked) TrackMatchState.MATCHED_LOCKED else TrackMatchState.PENDING_TRIAGE,
+    val isEligibleMatch: Boolean = (matchState != TrackMatchState.EXCLUDED)
 ) {
     fun predictedBounds(leadScale: Float = 0.65f, padRatio: Float = 0.18f): RectF {
         val padW = bounds.width() * padRatio
@@ -264,7 +268,13 @@ class PersonMotionTracker(
         velocityPerSecY = velocityPerSecY,
         accelPerSecX = accelPerSecX,
         accelPerSecY = accelPerSecY,
-        isLocked = isLocked
+        isLocked = isLocked,
+        matchState = when (matchState) {
+            SharedTrackMatchState.MATCHED_LOCKED -> TrackMatchState.MATCHED_LOCKED
+            SharedTrackMatchState.PENDING_TRIAGE -> TrackMatchState.PENDING_TRIAGE
+            SharedTrackMatchState.EXCLUDED -> TrackMatchState.EXCLUDED
+        },
+        isEligibleMatch = isEligibleMatch
     )
 
     companion object {
