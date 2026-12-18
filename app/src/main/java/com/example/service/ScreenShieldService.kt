@@ -496,6 +496,311 @@ class ScreenShieldService : Service() {
                     val isFullSceneCut = pending.sceneChange == SceneChangeType.SCENE_CUT
                     val hadActive = hasActiveDetections && !isFullSceneCut
 
+                    suspend fun processShieldDetection(
+                        rawDetection: com.example.domain.model.DetectionMaskResult,
+                        isProvisional: Boolean
+                    ) {
+                        if (isPaused || !isActive) {
+                            if (!isProvisional) rawDetection.maskBitmap?.recycle()
+                            return
+                        }
+
+                        val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
+                            personFilter = activeSettings.personFilter,
+                            observationLevel = activeSettings.aiObservationLevel,
+                            confidenceThreshold = activeSettings.confidenceThreshold
+                        )
+
+                        val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
+                            val stabilized = genderStabilizer.stabilize(region, idx)
+                            if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
+                                when (stabilized.gender) {
+                                    com.example.domain.model.DetectedGender.FEMALE ->
+                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, minFemConf))
+                                    com.example.domain.model.DetectedGender.MALE ->
+                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, maxFemForMale))
+                                    com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
+                                }
+                            } else {
+                                stabilized
+                            }
+                        }
+                        val filterSelection = StrictPersonFilterEngine.filterRegions(
+                            regions = stabilizedRegions,
+                            personFilter = activeSettings.personFilter,
+                            minFemaleConfidence = minFemConf,
+                            maxFemaleConfidenceForMale = maxFemForMale
+                        )
+                        val filteredRegions = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            stabilizedRegions
+                        } else {
+                            filterSelection.acceptedRegions
+                        }
+                        val oppositeShieldGender = when (activeSettings.personFilter) {
+                            PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
+                            PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
+                            PersonFilter.WOMEN_AND_MEN -> com.example.domain.model.DetectedGender.UNKNOWN
+                        }
+                        val oppositeShieldBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            emptyList()
+                        } else {
+                            stabilizedRegions.filter { it.gender == oppositeShieldGender }.map { it.bounds }
+                        }
+                        val rejectedForShieldEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            emptyList()
+                        } else {
+                            (rawDetection.rejectedFaceBounds + oppositeShieldBounds).distinct()
+                        }
+                        val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                            rawDetection.rejectedFaceBounds
+                        } else {
+                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                        }
+
+                        val result = rawDetection.copy(
+                            faceRegions = filteredRegions,
+                            faceBounds = filteredRegions.map { it.bounds },
+                            detectedFacesCount = filteredRegions.size,
+                            rejectedFaceBounds = allRejected
+                        )
+
+                        val extracted = PersonMotionTracker.extractTargetBounds(
+                            result = result,
+                            target = activeSettings.blurTarget,
+                            frameWidth = frameBitmap.width,
+                            frameHeight = frameBitmap.height,
+                            allowSilhouetteFallback = true
+                        )
+
+                        if (isProvisional && extracted.normalizedBounds.isEmpty()) {
+                            return
+                        }
+
+                        val rejectedNormBounds = rejectedForShieldEviction.map { rb ->
+                            RectF(
+                                (rb.left / frameBitmap.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
+                                (rb.top / frameBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
+                                (rb.right / frameBitmap.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
+                                (rb.bottom / frameBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                            )
+                        }
+
+                        if (!isProvisional &&
+                            activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
+                            rejectedNormBounds.isNotEmpty()
+                        ) {
+                            motionTracker.evictTracksOverlapping(rejectedNormBounds, extracted.normalizedBounds)
+                            haloTracker.evictSignaturesOverlapping(rejectedNormBounds, extracted.normalizedBounds)
+                        }
+
+                        if (!isProvisional) {
+                            if (extracted.normalizedBounds.isNotEmpty()) {
+                                lastNonEmptyDetectionMs = nowMs
+                                consecutiveEmptyDetectorScans = 0
+                            } else {
+                                consecutiveEmptyDetectorScans++
+                            }
+                        }
+
+                        val haloBounds = if (!isProvisional &&
+                            extracted.normalizedBounds.isEmpty() &&
+                            hadActive &&
+                            pending.activeRegionsSnapshot.isNotEmpty() &&
+                            !isFullSceneCut &&
+                            rejectedNormBounds.isEmpty() &&
+                            pending.backgroundScrollDelta < 12f
+                        ) {
+                            haloTracker.trackViaHalo(
+                                bitmap = frameBitmap,
+                                occludedRegions = pending.activeRegionsSnapshot,
+                                target = activeSettings.blurTarget,
+                                nowElapsedMs = nowMs
+                            )
+                        } else {
+                            emptyList()
+                        }
+
+                        val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
+                        val hasRemainingTracks = motionTracker.currentTracks().isNotEmpty()
+                        val backgroundDepartureConfirmed = !isProvisional &&
+                            extracted.normalizedBounds.isEmpty() &&
+                            !foregroundOcclusionConfirmed &&
+                            ((!hasRemainingTracks && pending.backgroundScrollDelta >= 18f) ||
+                                (!hasRemainingTracks && rejectedNormBounds.isNotEmpty()) ||
+                                (!activeSettings.immediateClearOnAbsence &&
+                                    consecutiveEmptyDetectorScans >= 12 &&
+                                    pending.backgroundScrollDelta >= 28f))
+
+                        val trackingInputBounds = if (extracted.normalizedBounds.isNotEmpty()) {
+                            extracted.normalizedBounds
+                        } else {
+                            haloBounds
+                        }
+
+                        val persistence = motionTracker.updateWithPersistence(
+                            detectedNormalizedBounds = trackingInputBounds,
+                            nowElapsedMs = nowMs,
+                            foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
+                            sceneCut = isFullSceneCut,
+                            backgroundDepartureConfirmed = backgroundDepartureConfirmed,
+                            antiFlickerGraceMs = maxOf(
+                                PERSISTENCE_MS,
+                                PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
+                            ),
+                            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+                            maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
+                        )
+
+                        val tracked = persistence.tracks
+                        if (!isProvisional && (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty())) {
+                            haloTracker.reset()
+                            if (persistence.clearedBySceneCutOrDeparture) {
+                                genderStabilizer.clear()
+                            }
+                            previousPredictedNorm = emptyList()
+                        }
+                        if (!isProvisional && tracked.isNotEmpty() && extracted.normalizedBounds.isNotEmpty()) {
+                            haloTracker.updateSignatures(
+                                bitmap = frameBitmap,
+                                tracks = tracked,
+                                occludedRegions = pending.activeRegionsSnapshot,
+                                target = activeSettings.blurTarget
+                            )
+                        }
+
+                        val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) {
+                            0.08f
+                        } else {
+                            PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
+                        }
+                        val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
+                        val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
+                        val predictedNorm = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
+                        val velocities = if (predictedNorm.size == tracked.size) {
+                            tracked.map { it.velocityX to it.velocityY }
+                        } else {
+                            emptyList()
+                        }
+                        val velocitiesPerSec = if (predictedNorm.size == tracked.size) {
+                            tracked.map { it.velocityPerSecX to it.velocityPerSecY }
+                        } else {
+                            emptyList()
+                        }
+                        val trackIds = tracked.map { it.trackId }
+                        val activeWatchdogMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
+
+                        val styleChanged = activeSettings.blurStyle != lastRenderedStyle ||
+                            activeSettings.aiAutoBlurStrength != lastRenderedAutoStrength ||
+                            (!activeSettings.aiAutoBlurStrength &&
+                                abs(activeSettings.blurIntensity - lastRenderedIntensity) > 0.04f) ||
+                            activeSettings.grayscaleBlur != lastRenderedGrayscale
+
+                        val maxDisp = computeMaxDisplacement(previousPredictedNorm, predictedNorm)
+                        val hasAnyVelocity = tracked.any { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f }
+                        val reuseStaticLayer = !isProvisional &&
+                            hasLockedOverlayBitmap &&
+                            !styleChanged &&
+                            pending.sceneChange == SceneChangeType.STATIC &&
+                            maxDisp < 0.003f &&
+                            !hasAnyVelocity &&
+                            predictedNorm.isNotEmpty()
+
+                        val shouldRenderBlurLayer = predictedNorm.isNotEmpty() && !reuseStaticLayer
+                        hasActiveDetections = predictedNorm.isNotEmpty()
+                        activeNormalizedRegions = predictedNorm
+
+                        val rawShieldIntensity = if (shouldRenderBlurLayer) {
+                            BlurRenderer.resolveEffectiveBlurIntensity(
+                                source = frameBitmap,
+                                detection = result,
+                                target = activeSettings.blurTarget,
+                                baseIntensity = activeSettings.blurIntensity,
+                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
+                                trackedNormalizedRegions = predictedNorm
+                            )
+                        } else {
+                            lastRenderedIntensity
+                        }
+                        val effectiveShieldIntensity = if (activeSettings.aiAutoBlurStrength && shouldRenderBlurLayer) {
+                            val prev = smoothedShieldAiIntensity
+                            val next = if (prev == null) rawShieldIntensity else (prev * 0.72f + rawShieldIntensity * 0.28f)
+                            smoothedShieldAiIntensity = next
+                            next
+                        } else {
+                            if (!activeSettings.aiAutoBlurStrength) smoothedShieldAiIntensity = null
+                            if (shouldRenderBlurLayer) activeSettings.blurIntensity else lastRenderedIntensity
+                        }
+
+                        val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
+                        val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle) {
+                            val styleSource = downscaleForShieldBlurLayer(
+                                source = frameBitmap,
+                                maxSide = if (isProvisional) 224 else 320
+                            )
+                            BlurRenderer.createStyledBackgroundLayer(
+                                source = styleSource,
+                                style = activeSettings.blurStyle,
+                                intensity = effectiveShieldIntensity,
+                                grayscale = activeSettings.grayscaleBlur,
+                                referenceGaussianStyle = true,
+                                target = activeSettings.blurTarget
+                            )
+                        } else {
+                            null
+                        }
+                        if (!isProvisional) {
+                            rawDetection.maskBitmap?.recycle()
+                        }
+
+                        val angles = if (isBand && extracted.eyeAnglesDeg.size == predictedNorm.size) {
+                            extracted.eyeAnglesDeg
+                        } else if (isBand && activeEyeAnglesDeg.size == predictedNorm.size) {
+                            activeEyeAnglesDeg
+                        } else {
+                            List(predictedNorm.size) { 0f }
+                        }
+                        activeEyeAnglesDeg = angles
+                        previousPredictedNorm = predictedNorm
+
+                        if (predictedNorm.isEmpty()) {
+                            hasLockedOverlayBitmap = false
+                        } else if (styledLayer != null || isSolidStyle) {
+                            hasLockedOverlayBitmap = true
+                        }
+
+                        lastRenderedStyle = activeSettings.blurStyle
+                        lastRenderedIntensity = effectiveShieldIntensity
+                        lastRenderedGrayscale = activeSettings.grayscaleBlur
+                        lastRenderedAutoStrength = activeSettings.aiAutoBlurStrength
+
+                        mainHandler.post {
+                            val view = overlayView
+                            if (view == null) {
+                                if (styledLayer != null && !styledLayer.isRecycled) {
+                                    styledLayer.recycle()
+                                }
+                            } else {
+                                view.updateTargets(
+                                    normalizedRects = predictedNorm,
+                                    anglesDeg = angles,
+                                    isHorizontalBand = isBand,
+                                    blurStyle = lastRenderedStyle,
+                                    blurIntensity = lastRenderedIntensity,
+                                    grayscaleBlur = lastRenderedGrayscale,
+                                    styledBitmap = styledLayer,
+                                    keepExistingBitmapIfNull = !isSolidStyle && styledLayer == null && predictedNorm.isNotEmpty(),
+                                    normalizedVelocities = velocities,
+                                    normalizedVelocitiesPerSec = velocitiesPerSec,
+                                    trackIds = trackIds,
+                                    watchdogTtlMs = activeWatchdogMs,
+                                    normalizedContours = emptyList(),
+                                    keepExistingContours = !isBand,
+                                    keepExistingAngles = isBand && extracted.eyeAnglesDeg.size != predictedNorm.size
+                                )
+                            }
+                        }
+                    }
+
                     val rawDetection = detector.detect(
                         bitmap = frameBitmap,
                         target = activeSettings.blurTarget,
@@ -507,293 +812,12 @@ class ScreenShieldService : Service() {
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                        facialFeaturesOnly = true
-                    )
-
-                    if (isPaused || !isActive) {
-                        rawDetection.maskBitmap?.recycle()
-                        continue
-                    }
-
-                    val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
-                        personFilter = activeSettings.personFilter,
-                        observationLevel = activeSettings.aiObservationLevel,
-                        confidenceThreshold = activeSettings.confidenceThreshold
-                    )
-
-                    val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
-                        val stabilized = genderStabilizer.stabilize(region, idx)
-                        if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
-                            when (stabilized.gender) {
-                                com.example.domain.model.DetectedGender.FEMALE ->
-                                    stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, minFemConf))
-                                com.example.domain.model.DetectedGender.MALE ->
-                                    stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, maxFemForMale))
-                                com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
-                            }
-                        } else {
-                            stabilized
+                        facialFeaturesOnly = true,
+                        onProvisionalResult = { provisional ->
+                            processShieldDetection(provisional, isProvisional = true)
                         }
-                    }
-                    val filterSelection = StrictPersonFilterEngine.filterRegions(
-                        regions = stabilizedRegions,
-                        personFilter = activeSettings.personFilter,
-                        minFemaleConfidence = minFemConf,
-                        maxFemaleConfidenceForMale = maxFemForMale
                     )
-                    val filteredRegions = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        stabilizedRegions
-                    } else {
-                        filterSelection.acceptedRegions
-                    }
-                    val oppositeShieldGender = when (activeSettings.personFilter) {
-                        PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
-                        PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
-                        PersonFilter.WOMEN_AND_MEN -> com.example.domain.model.DetectedGender.UNKNOWN
-                    }
-                    val oppositeShieldBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        emptyList()
-                    } else {
-                        stabilizedRegions.filter { it.gender == oppositeShieldGender }.map { it.bounds }
-                    }
-                    val rejectedForShieldEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        emptyList()
-                    } else {
-                        (rawDetection.rejectedFaceBounds + oppositeShieldBounds).distinct()
-                    }
-                    val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                        rawDetection.rejectedFaceBounds
-                    } else {
-                        (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
-                    }
-
-                    val result = rawDetection.copy(
-                        faceRegions = filteredRegions,
-                        faceBounds = filteredRegions.map { it.bounds },
-                        detectedFacesCount = filteredRegions.size,
-                        rejectedFaceBounds = allRejected
-                    )
-
-                    val extracted = PersonMotionTracker.extractTargetBounds(
-                        result = result,
-                        target = activeSettings.blurTarget,
-                        frameWidth = frameBitmap.width,
-                        frameHeight = frameBitmap.height,
-                        allowSilhouetteFallback = true
-                    )
-
-                    val rejectedNormBounds = rejectedForShieldEviction.map { rb ->
-                        RectF(
-                            (rb.left / frameBitmap.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
-                            (rb.top / frameBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
-                            (rb.right / frameBitmap.width.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f),
-                            (rb.bottom / frameBitmap.height.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
-                        )
-                    }
-
-                    if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN &&
-                        rejectedNormBounds.isNotEmpty()
-                    ) {
-                        motionTracker.evictTracksOverlapping(rejectedNormBounds, extracted.normalizedBounds)
-                        haloTracker.evictSignaturesOverlapping(rejectedNormBounds, extracted.normalizedBounds)
-                    }
-
-                    if (extracted.normalizedBounds.isNotEmpty()) {
-                        lastNonEmptyDetectionMs = nowMs
-                        consecutiveEmptyDetectorScans = 0
-                    } else {
-                        consecutiveEmptyDetectorScans++
-                    }
-
-                    val haloBounds = if (extracted.normalizedBounds.isEmpty() &&
-                        hadActive &&
-                        pending.activeRegionsSnapshot.isNotEmpty() &&
-                        !isFullSceneCut &&
-                        rejectedNormBounds.isEmpty() &&
-                        pending.backgroundScrollDelta < 12f
-                    ) {
-                        haloTracker.trackViaHalo(
-                            bitmap = frameBitmap,
-                            occludedRegions = pending.activeRegionsSnapshot,
-                            target = activeSettings.blurTarget,
-                            nowElapsedMs = nowMs
-                        )
-                    } else {
-                        emptyList()
-                    }
-
-                    val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
-                    val hasRemainingTracks = motionTracker.currentTracks().isNotEmpty()
-                    val backgroundDepartureConfirmed = extracted.normalizedBounds.isEmpty() &&
-                        !foregroundOcclusionConfirmed &&
-                        ((!hasRemainingTracks && pending.backgroundScrollDelta >= 18f) ||
-                            (!hasRemainingTracks && rejectedNormBounds.isNotEmpty()) ||
-                            (!activeSettings.immediateClearOnAbsence &&
-                                consecutiveEmptyDetectorScans >= 12 &&
-                                pending.backgroundScrollDelta >= 28f))
-
-                    val trackingInputBounds = if (extracted.normalizedBounds.isNotEmpty()) {
-                        extracted.normalizedBounds
-                    } else {
-                        haloBounds
-                    }
-
-                    val persistence = motionTracker.updateWithPersistence(
-                        detectedNormalizedBounds = trackingInputBounds,
-                        nowElapsedMs = nowMs,
-                        foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
-                        sceneCut = isFullSceneCut,
-                        backgroundDepartureConfirmed = backgroundDepartureConfirmed,
-                        antiFlickerGraceMs = maxOf(
-                            PERSISTENCE_MS,
-                            PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS
-                        ),
-                        occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
-                        maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
-                    )
-
-                    val tracked = persistence.tracks
-                    if (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty()) {
-                        haloTracker.reset()
-                        if (persistence.clearedBySceneCutOrDeparture) {
-                            genderStabilizer.clear()
-                        }
-                        previousPredictedNorm = emptyList()
-                    }
-                    if (tracked.isNotEmpty() && extracted.normalizedBounds.isNotEmpty()) {
-                        haloTracker.updateSignatures(
-                            bitmap = frameBitmap,
-                            tracks = tracked,
-                            occludedRegions = pending.activeRegionsSnapshot,
-                            target = activeSettings.blurTarget
-                        )
-                    }
-
-                    val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) {
-                        0.08f
-                    } else {
-                        PersonMotionTracker.DEFAULT_SAFETY_PADDING_RATIO
-                    }
-                    val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
-                    val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
-                    val predictedNorm = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
-                    val velocities = if (predictedNorm.size == tracked.size) {
-                        tracked.map { it.velocityX to it.velocityY }
-                    } else {
-                        emptyList()
-                    }
-                    val velocitiesPerSec = if (predictedNorm.size == tracked.size) {
-                        tracked.map { it.velocityPerSecX to it.velocityPerSecY }
-                    } else {
-                        emptyList()
-                    }
-                    val trackIds = tracked.map { it.trackId }
-                    val activeWatchdogMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
-
-                    val styleChanged = activeSettings.blurStyle != lastRenderedStyle ||
-                        activeSettings.aiAutoBlurStrength != lastRenderedAutoStrength ||
-                        (!activeSettings.aiAutoBlurStrength &&
-                            abs(activeSettings.blurIntensity - lastRenderedIntensity) > 0.04f) ||
-                        activeSettings.grayscaleBlur != lastRenderedGrayscale
-
-                    val maxDisp = computeMaxDisplacement(previousPredictedNorm, predictedNorm)
-                    val hasAnyVelocity = tracked.any { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f }
-                    val reuseStaticLayer = hasLockedOverlayBitmap &&
-                        !styleChanged &&
-                        pending.sceneChange == SceneChangeType.STATIC &&
-                        maxDisp < 0.003f &&
-                        !hasAnyVelocity &&
-                        predictedNorm.isNotEmpty()
-
-                    val shouldRenderBlurLayer = predictedNorm.isNotEmpty() && !reuseStaticLayer
-                    hasActiveDetections = predictedNorm.isNotEmpty()
-                    activeNormalizedRegions = predictedNorm
-
-                    val rawShieldIntensity = if (shouldRenderBlurLayer) {
-                        BlurRenderer.resolveEffectiveBlurIntensity(
-                            source = frameBitmap,
-                            detection = result,
-                            target = activeSettings.blurTarget,
-                            baseIntensity = activeSettings.blurIntensity,
-                            aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                            trackedNormalizedRegions = predictedNorm
-                        )
-                    } else {
-                        lastRenderedIntensity
-                    }
-                    val effectiveShieldIntensity = if (activeSettings.aiAutoBlurStrength && shouldRenderBlurLayer) {
-                        val prev = smoothedShieldAiIntensity
-                        val next = if (prev == null) rawShieldIntensity else (prev * 0.72f + rawShieldIntensity * 0.28f)
-                        smoothedShieldAiIntensity = next
-                        next
-                    } else {
-                        if (!activeSettings.aiAutoBlurStrength) smoothedShieldAiIntensity = null
-                        if (shouldRenderBlurLayer) activeSettings.blurIntensity else lastRenderedIntensity
-                    }
-
-                    val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
-                    val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle) {
-                        val styleSource = downscaleForShieldBlurLayer(frameBitmap, maxSide = 320)
-                        BlurRenderer.createStyledBackgroundLayer(
-                            source = styleSource,
-                            style = activeSettings.blurStyle,
-                            intensity = effectiveShieldIntensity,
-                            grayscale = activeSettings.grayscaleBlur,
-                            referenceGaussianStyle = true,
-                            target = activeSettings.blurTarget
-                        )
-                    } else {
-                        null
-                    }
-                    rawDetection.maskBitmap?.recycle()
-
-                    val angles = if (isBand && extracted.eyeAnglesDeg.size == predictedNorm.size) {
-                        extracted.eyeAnglesDeg
-                    } else if (isBand && activeEyeAnglesDeg.size == predictedNorm.size) {
-                        activeEyeAnglesDeg
-                    } else {
-                        List(predictedNorm.size) { 0f }
-                    }
-                    activeEyeAnglesDeg = angles
-                    previousPredictedNorm = predictedNorm
-
-                    if (predictedNorm.isEmpty()) {
-                        hasLockedOverlayBitmap = false
-                    } else if (styledLayer != null || isSolidStyle) {
-                        hasLockedOverlayBitmap = true
-                    }
-
-                    lastRenderedStyle = activeSettings.blurStyle
-                    lastRenderedIntensity = effectiveShieldIntensity
-                    lastRenderedGrayscale = activeSettings.grayscaleBlur
-                    lastRenderedAutoStrength = activeSettings.aiAutoBlurStrength
-
-                    mainHandler.post {
-                        val view = overlayView
-                        if (view == null) {
-                            if (styledLayer != null && !styledLayer.isRecycled) {
-                                styledLayer.recycle()
-                            }
-                        } else {
-                            view.updateTargets(
-                                normalizedRects = predictedNorm,
-                                anglesDeg = angles,
-                                isHorizontalBand = isBand,
-                                blurStyle = lastRenderedStyle,
-                                blurIntensity = lastRenderedIntensity,
-                                grayscaleBlur = lastRenderedGrayscale,
-                                styledBitmap = styledLayer,
-                                keepExistingBitmapIfNull = !isSolidStyle && styledLayer == null && predictedNorm.isNotEmpty(),
-                                normalizedVelocities = velocities,
-                                normalizedVelocitiesPerSec = velocitiesPerSec,
-                                trackIds = trackIds,
-                                watchdogTtlMs = activeWatchdogMs,
-                                normalizedContours = emptyList(),
-                                keepExistingContours = !isBand,
-                                keepExistingAngles = isBand && extracted.eyeAnglesDeg.size != predictedNorm.size
-                            )
-                        }
-                    }
+                    processShieldDetection(rawDetection, isProvisional = false)
                 } finally {
                     if (!frameBitmap.isRecycled) frameBitmap.recycle()
                     isMlWorkerBusy.set(false)
@@ -813,6 +837,7 @@ class ScreenShieldService : Service() {
             var lastStyleSig = buildStyleSignature(initSettings)
             var lastUiPushMs = 0L
             var lastUiPushedNorm: List<RectF> = emptyList()
+            var lastMlDispatchMs = 0L
 
             try {
                 while (isActive) {
@@ -908,7 +933,8 @@ class ScreenShieldService : Service() {
 
                         if (holdStaticOnly) {
                             motionTracker.refreshHold(loopStart)
-                        } else if (!isMlWorkerBusy.get()) {
+                        } else if (!isMlWorkerBusy.get() || (loopStart - lastMlDispatchMs) >= 4L) {
+                            lastMlDispatchMs = loopStart
                             val mlMaxSide = when (activeSettings.powerProfile) {
                                 com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
                                 com.example.domain.model.PowerProfile.BALANCED -> 840

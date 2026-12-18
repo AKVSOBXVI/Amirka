@@ -2641,7 +2641,8 @@ private fun LiveTrackedVideoPreviewBox(
                     }
                 }
             }
-            delay(if (submitted) effectiveScanStepMs else 4L)
+            val effectiveStep = effectiveScanStepMs.coerceAtLeast(16L)
+            delay(if (submitted) effectiveStep else 8L)
         }
     }
 

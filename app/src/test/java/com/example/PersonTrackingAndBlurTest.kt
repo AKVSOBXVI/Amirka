@@ -4836,5 +4836,98 @@ class PersonTrackingAndBlurTest {
             )
         )
     }
+
+    @Test
+    fun provisionalStreamTargetMatchStartsImmediateMaskWithoutOppositeConfusion() {
+        val earlyFemaleState = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.68f,
+            latchedGender = DetectedGender.UNKNOWN,
+            hasReliableScore = true,
+            confirmedFrames = 0,
+            lastClassifiedAtMs = 1000L,
+            recentVotes = listOf(DetectedGender.UNKNOWN)
+        )
+        assertTrue(
+            "WOMEN_ONLY should trigger immediate provisional mask on early female signal before full lock",
+            PersonDetectorEngine.isProvisionalStreamTargetMatch(
+                genderState = earlyFemaleState,
+                resolvedGender = DetectedGender.UNKNOWN,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                minFemConf = 0.78f,
+                maxFemForMale = 0.22f,
+                confirmedOppositeGender = false
+            )
+        )
+        assertFalse(
+            "WOMEN_ONLY must never trigger provisional mask when male votes exist",
+            PersonDetectorEngine.isProvisionalStreamTargetMatch(
+                genderState = earlyFemaleState.copy(recentVotes = listOf(DetectedGender.MALE)),
+                resolvedGender = DetectedGender.UNKNOWN,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                minFemConf = 0.78f,
+                maxFemForMale = 0.22f,
+                confirmedOppositeGender = false
+            )
+        )
+
+        val earlyMaleState = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.31f,
+            latchedGender = DetectedGender.UNKNOWN,
+            hasReliableScore = true,
+            confirmedFrames = 0,
+            lastClassifiedAtMs = 1000L,
+            recentVotes = listOf(DetectedGender.UNKNOWN)
+        )
+        assertTrue(
+            "MEN_ONLY should trigger immediate provisional mask on early male signal before full lock",
+            PersonDetectorEngine.isProvisionalStreamTargetMatch(
+                genderState = earlyMaleState,
+                resolvedGender = DetectedGender.UNKNOWN,
+                personFilter = PersonFilter.MEN_ONLY,
+                minFemConf = 0.78f,
+                maxFemForMale = 0.22f,
+                confirmedOppositeGender = false
+            )
+        )
+        assertFalse(
+            "MEN_ONLY must never trigger provisional mask if opposite gender is confirmed",
+            PersonDetectorEngine.isProvisionalStreamTargetMatch(
+                genderState = earlyMaleState,
+                resolvedGender = DetectedGender.FEMALE,
+                personFilter = PersonFilter.MEN_ONLY,
+                minFemConf = 0.78f,
+                maxFemForMale = 0.22f,
+                confirmedOppositeGender = true
+            )
+        )
+    }
+
+    @Test
+    fun dropOldestConflatedChannelRetainsOnlyLatestFrameAndRecyclesSupersededBitmaps() {
+        val frame1 = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val frame2 = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val frame3 = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+
+        val channel = kotlinx.coroutines.channels.Channel<Bitmap>(
+            capacity = kotlinx.coroutines.channels.Channel.CONFLATED,
+            onUndeliveredElement = { dropped ->
+                if (!dropped.isRecycled) dropped.recycle()
+            }
+        )
+
+        assertTrue(channel.trySend(frame1).isSuccess)
+        assertTrue(channel.trySend(frame2).isSuccess)
+        assertTrue(channel.trySend(frame3).isSuccess)
+
+        assertTrue("Stale frame1 must be dropped & recycled", frame1.isRecycled)
+        assertTrue("Stale frame2 must be dropped & recycled", frame2.isRecycled)
+        assertFalse("Latest frame3 must remain unrecycled for processing", frame3.isRecycled)
+
+        val delivered = channel.tryReceive().getOrNull()
+        assertEquals("Worker must receive strictly the newest frame3", frame3, delivered)
+        assertTrue("Channel must hold at most capacity 1", channel.tryReceive().getOrNull() == null)
+        channel.close()
+        if (!frame3.isRecycled) frame3.recycle()
+    }
 }
 

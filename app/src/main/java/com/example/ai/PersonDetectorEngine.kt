@@ -257,7 +257,8 @@ class PersonDetectorEngine(
         immediateClearOnAbsence: Boolean = true,
         blurLimbHandsArms: Boolean = false,
         blurLimbLegsFeet: Boolean = false,
-        facialFeaturesOnly: Boolean = false
+        facialFeaturesOnly: Boolean = false,
+        onProvisionalResult: (suspend (DetectionMaskResult) -> Unit)? = null
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
         ensureMlKitAccelerationStoreReady(appContext)
@@ -365,6 +366,25 @@ class PersonDetectorEngine(
                         landmarksCoherent = coherent,
                         featurePointCount = mapped.facialFeaturesContour.size
                     )
+                )
+            }
+
+            if (streamMode && onProvisionalResult != null) {
+                emitFastProvisionalResult(
+                    bitmap = bitmap,
+                    candidates = candidates,
+                    rawMaskBitmap = rawMaskBitmap,
+                    rawCoverage = rawCoverage,
+                    needSegmentation = needSegmentation,
+                    silhouetteFallbackWhenNoFaces = silhouetteFallbackWhenNoFaces,
+                    personFilter = personFilter,
+                    minFemConf = minFemConf,
+                    maxFemForMale = maxFemForMale,
+                    nowMs = nowMs,
+                    frameW = frameW,
+                    frameH = frameH,
+                    startElapsedMs = start,
+                    onProvisionalResult = onProvisionalResult
                 )
             }
 
@@ -775,18 +795,39 @@ class PersonDetectorEngine(
                         val preserveTransientBlurLock = matchesTrackMomentum &&
                             resolvedRegion.gender == DetectedGender.UNKNOWN &&
                             priorLockedTarget
-                        if (matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) {
-                            val acceptedLockedRegion = if (preserveTransientBlurLock) {
-                                resolvedRegion.copy(
-                                    gender = expectedTargetGender,
-                                    femaleConfidence = prevGenderState?.emaFemaleConf
-                                        ?: spatialSeed?.genderState?.emaFemaleConf
-                                        ?: if (expectedTargetGender == DetectedGender.FEMALE) minFemConf else maxFemForMale
-                                )
-                            } else {
-                                resolvedRegion
-                            }
-                            acceptedRegions.add(acceptedLockedRegion)
+
+                        val provisionalNewTargetMatch = streamMode &&
+                            isHuman &&
+                            isProvisionalStreamTargetMatch(
+                                genderState = nextGenderState,
+                                resolvedGender = resolvedRegion.gender,
+                                personFilter = personFilter,
+                                minFemConf = minFemConf,
+                                maxFemForMale = maxFemForMale,
+                                confirmedOppositeGender = confirmedOppositeGender,
+                                usedBodyAttireFallback = usedBodyAttireFallback
+                            )
+
+                        if ((matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) ||
+                            provisionalNewTargetMatch
+                        ) {
+                            val acceptedProvisionalOrLocked = resolvedRegion.copy(
+                                gender = expectedTargetGender,
+                                femaleConfidence = when (expectedTargetGender) {
+                                    DetectedGender.FEMALE -> maxOf(
+                                        resolvedRegion.femaleConfidence,
+                                        prevGenderState?.emaFemaleConf ?: spatialSeed?.genderState?.emaFemaleConf ?: minFemConf,
+                                        minFemConf
+                                    )
+                                    DetectedGender.MALE -> minOf(
+                                        resolvedRegion.femaleConfidence,
+                                        prevGenderState?.emaFemaleConf ?: spatialSeed?.genderState?.emaFemaleConf ?: maxFemForMale,
+                                        maxFemForMale
+                                    )
+                                    DetectedGender.UNKNOWN -> resolvedRegion.femaleConfidence
+                                }
+                            )
+                            acceptedRegions.add(acceptedProvisionalOrLocked)
                             if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                                 hasAmbiguousFemaleFallback = true
                             }
@@ -1231,6 +1272,135 @@ class PersonDetectorEngine(
             if (inferBitmap !== bitmap && !inferBitmap.isRecycled) {
                 inferBitmap.recycle()
             }
+        }
+    }
+
+    private suspend fun emitFastProvisionalResult(
+        bitmap: Bitmap,
+        candidates: List<MappedFaceCandidate>,
+        rawMaskBitmap: Bitmap?,
+        rawCoverage: Int,
+        needSegmentation: Boolean,
+        silhouetteFallbackWhenNoFaces: Boolean,
+        personFilter: PersonFilter,
+        minFemConf: Float,
+        maxFemForMale: Float,
+        nowMs: Long,
+        frameW: Float,
+        frameH: Float,
+        startElapsedMs: Long,
+        onProvisionalResult: suspend (DetectionMaskResult) -> Unit
+    ) {
+        if (candidates.isEmpty()) {
+            if (personFilter == PersonFilter.WOMEN_AND_MEN &&
+                (needSegmentation || silhouetteFallbackWhenNoFaces) &&
+                rawMaskBitmap != null &&
+                rawCoverage >= 2
+            ) {
+                onProvisionalResult(
+                    DetectionMaskResult(
+                        maskBitmap = rawMaskBitmap,
+                        faceBounds = emptyList(),
+                        personCoveragePercent = rawCoverage,
+                        detectedFacesCount = 0,
+                        processingTimeMs = (SystemClock.elapsedRealtime() - startElapsedMs).coerceAtLeast(1L),
+                        faceRegions = emptyList(),
+                        hasForegroundPersonPresence = true
+                    )
+                )
+            }
+            return
+        }
+
+        val provisionalAccepted = ArrayList<DetectedFaceRegion>(candidates.size)
+        val expectedGender = when (personFilter) {
+            PersonFilter.WOMEN_ONLY -> DetectedGender.FEMALE
+            PersonFilter.MEN_ONLY -> DetectedGender.MALE
+            PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+        }
+        val oppositeGender = when (personFilter) {
+            PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
+            PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
+            PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+        }
+
+        for (i in 0 until min(candidates.size, 3)) {
+            val baseRegion = candidates[i].region
+            val tid = baseRegion.trackingId
+            val cachedHuman = tid?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
+            if (cachedHuman == false) continue
+
+            if (personFilter == PersonFilter.WOMEN_AND_MEN) {
+                provisionalAccepted.add(baseRegion)
+                continue
+            }
+
+            val normRect = RectF(
+                (baseRegion.bounds.left / frameW).coerceIn(0f, 1f),
+                (baseRegion.bounds.top / frameH).coerceIn(0f, 1f),
+                (baseRegion.bounds.right / frameW).coerceIn(0f, 1f),
+                (baseRegion.bounds.bottom / frameH).coerceIn(0f, 1f)
+            )
+            val cachedState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+                ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
+
+            if (cachedState != null && cachedState.latchedGender == expectedGender) {
+                provisionalAccepted.add(
+                    baseRegion.copy(
+                        gender = expectedGender,
+                        femaleConfidence = if (expectedGender == DetectedGender.FEMALE) {
+                            maxOf(cachedState.emaFemaleConf, minFemConf)
+                        } else {
+                            minOf(cachedState.emaFemaleConf, maxFemForMale)
+                        }
+                    )
+                )
+                continue
+            }
+            if (cachedState != null && cachedState.latchedGender == oppositeGender && cachedState.confirmedFrames >= 2) {
+                continue
+            }
+
+            val classifier = genderClassifier ?: continue
+            val crop = extractAlignedFaceCrop(bitmap, baseRegion) ?: continue
+            val quickPred = try {
+                classifier.classifyFace(crop, highScrutiny = false)
+            } finally {
+                crop.recycle()
+            }
+            if (!quickPred.hasModelScore) continue
+            val quickConf = quickPred.femaleConfidence
+            val compatible = when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> quickConf >= maxOf(0.62f, minFemConf - 0.14f)
+                PersonFilter.MEN_ONLY -> quickConf <= minOf(0.38f, maxFemForMale + 0.14f)
+                PersonFilter.WOMEN_AND_MEN -> true
+            }
+            if (compatible) {
+                provisionalAccepted.add(
+                    baseRegion.copy(
+                        gender = expectedGender,
+                        femaleConfidence = if (expectedGender == DetectedGender.FEMALE) {
+                            maxOf(quickConf, minFemConf)
+                        } else {
+                            minOf(quickConf, maxFemForMale)
+                        }
+                    )
+                )
+            }
+        }
+
+        if (provisionalAccepted.isNotEmpty()) {
+            onProvisionalResult(
+                DetectionMaskResult(
+                    maskBitmap = if (needSegmentation) rawMaskBitmap else null,
+                    faceBounds = provisionalAccepted.map { it.bounds },
+                    personCoveragePercent = rawCoverage,
+                    detectedFacesCount = provisionalAccepted.size,
+                    processingTimeMs = (SystemClock.elapsedRealtime() - startElapsedMs).coerceAtLeast(1L),
+                    faceRegions = provisionalAccepted,
+                    hasForegroundPersonPresence = true
+                )
+            )
         }
     }
 
@@ -2667,6 +2837,32 @@ class PersonDetectorEngine(
             val iw = max(64, (safeW * inferScale).roundToInt())
             val ih = max(64, (safeH * inferScale).roundToInt())
             return iw to ih
+        }
+
+        internal fun isProvisionalStreamTargetMatch(
+            genderState: TrackedGenderState?,
+            resolvedGender: DetectedGender,
+            personFilter: PersonFilter,
+            minFemConf: Float,
+            maxFemForMale: Float,
+            confirmedOppositeGender: Boolean,
+            usedBodyAttireFallback: Boolean = false
+        ): Boolean {
+            if (genderState == null || confirmedOppositeGender) return false
+            val femaleVotesNow = genderState.recentVotes.count { it == DetectedGender.FEMALE }
+            val maleVotesNow = genderState.recentVotes.count { it == DetectedGender.MALE }
+            return when (personFilter) {
+                PersonFilter.WOMEN_ONLY ->
+                    maleVotesNow == 0 &&
+                        (genderState.emaFemaleConf >= maxOf(0.64f, minFemConf - 0.12f) ||
+                            resolvedGender == DetectedGender.FEMALE ||
+                            (usedBodyAttireFallback && genderState.emaFemaleConf >= 0.56f))
+                PersonFilter.MEN_ONLY ->
+                    femaleVotesNow == 0 &&
+                        (genderState.emaFemaleConf <= minOf(0.36f, maxFemForMale + 0.12f) ||
+                            resolvedGender == DetectedGender.MALE)
+                PersonFilter.WOMEN_AND_MEN -> true
+            }
         }
 
         private fun safeElapsedRealtime(): Long =

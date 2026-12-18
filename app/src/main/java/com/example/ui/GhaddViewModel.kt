@@ -67,6 +67,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 class GhaddViewModel(
@@ -868,8 +870,26 @@ class GhaddViewModel(
     private val _liveCameraRegionsCount = MutableStateFlow(0)
     val liveCameraRegionsCount: StateFlow<Int> = _liveCameraRegionsCount.asStateFlow()
 
+    private data class PendingFrameScan(
+        val frameBitmap: Bitmap,
+        val frameTimestampMs: Long,
+        val captureWallNanos: Long
+    )
+
+    private data class PendingBrowserScan(
+        val snapshotBitmap: Bitmap,
+        val viewWidth: Int,
+        val viewHeight: Int
+    )
+
     private val isLiveVideoScanning = AtomicBoolean(false)
     private val isLiveCameraScanning = AtomicBoolean(false)
+    private val isBrowserScanWorkerRunning = AtomicBoolean(false)
+    private val latestLiveVideoFrame = AtomicReference<PendingFrameScan?>(null)
+    private val latestLiveCameraFrame = AtomicReference<PendingFrameScan?>(null)
+    private val latestBrowserFrame = AtomicReference<PendingBrowserScan?>(null)
+    private val lastLiveVideoQueuedNanos = AtomicLong(0L)
+    private val lastLiveCameraQueuedNanos = AtomicLong(0L)
     private var lastLiveNonEmptyMs = 0L
     private var lastLiveDetectorRunMs = 0L
     private var lastLiveInferMs = 0L
@@ -937,9 +957,11 @@ class GhaddViewModel(
     private val browserSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 2.0f, sceneCutThreshold = 26.0f)
     private var lastBrowserNormalizedRegions: List<RectF> = emptyList()
 
-    fun canScanLiveVideoFrame(): Boolean = !isLiveVideoScanning.get()
+    fun canScanLiveVideoFrame(): Boolean =
+        !isLiveVideoScanning.get() || (System.nanoTime() - lastLiveVideoQueuedNanos.get()) >= 8_000_000L
 
-    fun canScanLiveCameraFrame(): Boolean = !isLiveCameraScanning.get()
+    fun canScanLiveCameraFrame(): Boolean =
+        !isLiveCameraScanning.get() || (System.nanoTime() - lastLiveCameraQueuedNanos.get()) >= 8_000_000L
 
     fun sampleLiveVideoSubframeDelta(): Pair<Float, Float> {
         val anchorNanos = liveVideoOverlayAnchorNanos
@@ -978,6 +1000,9 @@ class GhaddViewModel(
     }
 
     fun resetLiveCameraTracking() {
+        latestLiveCameraFrame.getAndSet(null)?.let { dropped ->
+            if (!dropped.frameBitmap.isRecycled) dropped.frameBitmap.recycle()
+        }
         liveCameraTracker.reset()
         liveCameraFaceCache.reset()
         liveCameraHaloTracker.reset()
@@ -1012,14 +1037,50 @@ class GhaddViewModel(
         frameTimestampMs: Long,
         captureWallNanos: Long = System.nanoTime()
     ) {
-        if (!isLiveCameraScanning.compareAndSet(false, true)) {
-            frameBitmap.recycle()
-            return
-        }
         val captureNanos = captureWallNanos.takeIf { it > 0L } ?: System.nanoTime()
         val capturedFrameTsMs = if (frameTimestampMs >= 0L) frameTimestampMs else pendingLiveCameraTimestampMs
+        lastLiveCameraQueuedNanos.set(System.nanoTime())
+        val superseded = latestLiveCameraFrame.getAndSet(
+            PendingFrameScan(
+                frameBitmap = frameBitmap,
+                frameTimestampMs = capturedFrameTsMs,
+                captureWallNanos = captureNanos
+            )
+        )
+        if (superseded != null && !superseded.frameBitmap.isRecycled) {
+            superseded.frameBitmap.recycle()
+        }
+        if (isLiveCameraScanning.compareAndSet(false, true)) {
+            launchLiveCameraDrainLoop()
+        }
+    }
+
+    private fun launchLiveCameraDrainLoop() {
         viewModelScope.launch(Dispatchers.Default) {
             try {
+                while (true) {
+                    val pending = latestLiveCameraFrame.getAndSet(null) ?: break
+                    processSingleLiveCameraFrame(
+                        frameBitmap = pending.frameBitmap,
+                        capturedFrameTsMs = pending.frameTimestampMs,
+                        captureNanos = pending.captureWallNanos
+                    )
+                }
+            } finally {
+                isLiveCameraScanning.set(false)
+                if (latestLiveCameraFrame.get() != null && isLiveCameraScanning.compareAndSet(false, true)) {
+                    launchLiveCameraDrainLoop()
+                }
+            }
+        }
+    }
+
+    private suspend fun processSingleLiveCameraFrame(
+        frameBitmap: Bitmap,
+        capturedFrameTsMs: Long,
+        captureNanos: Long
+    ) {
+        try {
                 val nowMs = captureNanos / 1_000_000L
                 if (capturedFrameTsMs >= 0L) {
                     lastLiveCameraTimestampMs = capturedFrameTsMs
@@ -1095,27 +1156,17 @@ class GhaddViewModel(
                     if (liveCameraOverlayAnchorNanos <= 0L) {
                         liveCameraOverlayAnchorNanos = captureNanos
                     }
-                    return@launch
+                    return
                 }
 
                 liveCameraConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveCameraOverlayBitmap.value != null
                 lastLiveCameraDetectorRunMs = nowMs
-                val inferStart = System.nanoTime() / 1_000_000L
-                val rawResult = detector.detect(
-                    bitmap = frameBitmap,
-                    target = activeSettings.blurTarget,
-                    powerProfile = activeSettings.powerProfile,
-                    streamMode = true,
-                    personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
-                    occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
-                    aiObservationLevel = activeSettings.aiObservationLevel,
-                    confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                    facialFeaturesOnly = true
-                )
-                lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+
+                suspend fun applyCameraDetection(
+                    rawResult: DetectionMaskResult,
+                    isProvisional: Boolean
+                ) {
 
                 val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
                     personFilter = activeSettings.personFilter,
@@ -1196,19 +1247,25 @@ class GhaddViewModel(
                 } else {
                     emptyList()
                 }
-                if (rejectedNorm.isNotEmpty()) {
+                if (isProvisional && normalized.isEmpty()) {
+                    return
+                }
+                if (!isProvisional && rejectedNorm.isNotEmpty()) {
                     liveCameraTracker.evictTracksOverlapping(rejectedNorm, normalized)
                     liveCameraHaloTracker.evictSignaturesOverlapping(rejectedNorm, normalized)
                 }
 
-                if (normalized.isNotEmpty()) {
-                    lastLiveCameraNonEmptyMs = nowMs
-                    liveCameraConsecutiveEmpty = 0
-                } else {
-                    liveCameraConsecutiveEmpty++
+                if (!isProvisional) {
+                    if (normalized.isNotEmpty()) {
+                        lastLiveCameraNonEmptyMs = nowMs
+                        liveCameraConsecutiveEmpty = 0
+                    } else {
+                        liveCameraConsecutiveEmpty++
+                    }
                 }
 
-                val haloBounds = if (normalized.isEmpty() &&
+                val haloBounds = if (!isProvisional &&
+                    normalized.isEmpty() &&
                     hadOverlay &&
                     lastLiveCameraNormalizedRegions.isNotEmpty() &&
                     sceneChange != SceneChangeType.SCENE_CUT &&
@@ -1226,7 +1283,8 @@ class GhaddViewModel(
                 }
 
                 val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
-                val backgroundDepartureConfirmed = normalized.isEmpty() &&
+                val backgroundDepartureConfirmed = !isProvisional &&
+                    normalized.isEmpty() &&
                     !foregroundOcclusionConfirmed &&
                     rejectedNorm.isNotEmpty() &&
                     liveCameraTracker.currentTracks().isEmpty()
@@ -1244,12 +1302,12 @@ class GhaddViewModel(
                 )
 
                 val tracked = persistence.tracks
-                if (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty()) {
+                if (!isProvisional && (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty())) {
                     liveCameraHaloTracker.reset()
                     liveCameraFaceCache.reset()
                     if (tracked.isEmpty()) lastLiveCameraNonEmptyMs = 0L
                 }
-                if (tracked.isNotEmpty() && normalized.isNotEmpty()) {
+                if (!isProvisional && tracked.isNotEmpty() && normalized.isNotEmpty()) {
                     liveCameraHaloTracker.updateSignatures(
                         bitmap = frameBitmap,
                         tracks = tracked,
@@ -1287,7 +1345,8 @@ class GhaddViewModel(
                     blurTarget = activeSettings.blurTarget
                 )
 
-                val reuseStaticCameraOverlay = !settingsChanged &&
+                val reuseStaticCameraOverlay = !isProvisional &&
+                    !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     hadOverlay &&
@@ -1305,7 +1364,7 @@ class GhaddViewModel(
                             previousCameraAngles.zip(predictedAngles).all { (a, b) -> abs(a - b) < 1.5f }))
 
                 if (reuseStaticCameraOverlay) {
-                    result.maskBitmap?.recycle()
+                    if (!isProvisional) result.maskBitmap?.recycle()
                     if (liveCameraOverlayAnchorNanos <= 0L) {
                         liveCameraOverlayAnchorNanos = captureNanos
                     }
@@ -1350,19 +1409,41 @@ class GhaddViewModel(
                             )
                         }
                     }
-                    result.maskBitmap?.recycle()
+                    if (!isProvisional) result.maskBitmap?.recycle()
                     liveCameraOverlayAnchorNanos = captureNanos
                     _liveCameraRegionsCount.value = predicted.size
                     _liveCameraOverlayBitmap.value = overlay
                 }
+                }
+
+                val inferStart = System.nanoTime() / 1_000_000L
+                val rawResult = detector.detect(
+                    bitmap = frameBitmap,
+                    target = activeSettings.blurTarget,
+                    powerProfile = activeSettings.powerProfile,
+                    streamMode = true,
+                    personFilter = activeSettings.personFilter,
+                    silhouetteFallbackWhenNoFaces = true,
+                    occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
+                    aiObservationLevel = activeSettings.aiObservationLevel,
+                    confidenceThreshold = activeSettings.confidenceThreshold,
+                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                    facialFeaturesOnly = true,
+                    onProvisionalResult = { provisional ->
+                        applyCameraDetection(provisional, isProvisional = true)
+                    }
+                )
+                lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+                applyCameraDetection(rawResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
-                isLiveCameraScanning.set(false)
             }
-        }
     }
 
     fun resetLiveVideoTracking() {
+        latestLiveVideoFrame.getAndSet(null)?.let { dropped ->
+            if (!dropped.frameBitmap.isRecycled) dropped.frameBitmap.recycle()
+        }
         liveVideoTracker.reset()
         liveVideoFaceCache.reset()
         liveVideoHaloTracker.reset()
@@ -1396,14 +1477,50 @@ class GhaddViewModel(
         frameTimestampMs: Long,
         captureWallNanos: Long = System.nanoTime()
     ) {
-        if (!isLiveVideoScanning.compareAndSet(false, true)) {
-            frameBitmap.recycle()
-            return
-        }
         val captureNanos = captureWallNanos.takeIf { it > 0L } ?: System.nanoTime()
         val capturedFrameTsMs = if (frameTimestampMs >= 0L) frameTimestampMs else pendingLiveVideoTimestampMs
+        lastLiveVideoQueuedNanos.set(System.nanoTime())
+        val superseded = latestLiveVideoFrame.getAndSet(
+            PendingFrameScan(
+                frameBitmap = frameBitmap,
+                frameTimestampMs = capturedFrameTsMs,
+                captureWallNanos = captureNanos
+            )
+        )
+        if (superseded != null && !superseded.frameBitmap.isRecycled) {
+            superseded.frameBitmap.recycle()
+        }
+        if (isLiveVideoScanning.compareAndSet(false, true)) {
+            launchLiveVideoDrainLoop()
+        }
+    }
+
+    private fun launchLiveVideoDrainLoop() {
         viewModelScope.launch(Dispatchers.Default) {
             try {
+                while (true) {
+                    val pending = latestLiveVideoFrame.getAndSet(null) ?: break
+                    processSingleLiveVideoFrame(
+                        frameBitmap = pending.frameBitmap,
+                        capturedFrameTsMs = pending.frameTimestampMs,
+                        captureNanos = pending.captureWallNanos
+                    )
+                }
+            } finally {
+                isLiveVideoScanning.set(false)
+                if (latestLiveVideoFrame.get() != null && isLiveVideoScanning.compareAndSet(false, true)) {
+                    launchLiveVideoDrainLoop()
+                }
+            }
+        }
+    }
+
+    private suspend fun processSingleLiveVideoFrame(
+        frameBitmap: Bitmap,
+        capturedFrameTsMs: Long,
+        captureNanos: Long
+    ) {
+        try {
                 val prevTsMs = lastLiveVideoTimestampMs
                 var effectiveCaptureNanos = captureNanos
                 if (capturedFrameTsMs >= 0L) {
@@ -1447,7 +1564,7 @@ class GhaddViewModel(
                     ) {
                         // Same media timestamp (paused / duplicate surface read): hold without drift
                         liveVideoTracker.refreshHold(effectiveCaptureNanos / 1_000_000L)
-                        return@launch
+                        return
                     }
                     lastLiveVideoTimestampMs = capturedFrameTsMs
                 }
@@ -1522,27 +1639,17 @@ class GhaddViewModel(
                     if (liveVideoOverlayAnchorNanos <= 0L) {
                         liveVideoOverlayAnchorNanos = effectiveCaptureNanos
                     }
-                    return@launch
+                    return
                 }
 
                 liveConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveVideoOverlayBitmap.value != null
                 lastLiveDetectorRunMs = nowMs
-                val inferStart = System.nanoTime() / 1_000_000L
-                val rawResult = detector.detect(
-                    bitmap = frameBitmap,
-                    target = activeSettings.blurTarget,
-                    powerProfile = activeSettings.powerProfile,
-                    streamMode = true,
-                    personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
-                    occludedNormalizedRegions = _liveVideoRegions.value,
-                    aiObservationLevel = activeSettings.aiObservationLevel,
-                    confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                    facialFeaturesOnly = true
-                )
-                lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+
+                suspend fun applyVideoDetection(
+                    rawResult: DetectionMaskResult,
+                    isProvisional: Boolean
+                ) {
 
                 val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
                     personFilter = activeSettings.personFilter,
@@ -1618,19 +1725,25 @@ class GhaddViewModel(
                 } else {
                     emptyList()
                 }
-                if (rejectedNorm.isNotEmpty()) {
+                if (isProvisional && normalized.isEmpty()) {
+                    return
+                }
+                if (!isProvisional && rejectedNorm.isNotEmpty()) {
                     liveVideoTracker.evictTracksOverlapping(rejectedNorm, normalized)
                     liveVideoHaloTracker.evictSignaturesOverlapping(rejectedNorm, normalized)
                 }
 
-                if (normalized.isNotEmpty()) {
-                    lastLiveNonEmptyMs = nowMs
-                    liveConsecutiveEmpty = 0
-                } else {
-                    liveConsecutiveEmpty++
+                if (!isProvisional) {
+                    if (normalized.isNotEmpty()) {
+                        lastLiveNonEmptyMs = nowMs
+                        liveConsecutiveEmpty = 0
+                    } else {
+                        liveConsecutiveEmpty++
+                    }
                 }
 
-                val haloBounds = if (normalized.isEmpty() &&
+                val haloBounds = if (!isProvisional &&
+                    normalized.isEmpty() &&
                     hadOverlay &&
                     _liveVideoRegions.value.isNotEmpty() &&
                     sceneChange != SceneChangeType.SCENE_CUT &&
@@ -1648,7 +1761,8 @@ class GhaddViewModel(
                 }
 
                 val foregroundOcclusionConfirmed = result.hasForegroundPersonPresence || haloBounds.isNotEmpty()
-                val backgroundDepartureConfirmed = normalized.isEmpty() &&
+                val backgroundDepartureConfirmed = !isProvisional &&
+                    normalized.isEmpty() &&
                     !foregroundOcclusionConfirmed &&
                     rejectedNorm.isNotEmpty() &&
                     liveVideoTracker.currentTracks().isEmpty()
@@ -1666,12 +1780,12 @@ class GhaddViewModel(
                 )
 
                 val tracked = persistence.tracks
-                if (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty()) {
+                if (!isProvisional && (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty())) {
                     liveVideoHaloTracker.reset()
                     liveVideoFaceCache.reset()
                     if (tracked.isEmpty()) lastLiveNonEmptyMs = 0L
                 }
-                if (tracked.isNotEmpty() && normalized.isNotEmpty()) {
+                if (!isProvisional && tracked.isNotEmpty() && normalized.isNotEmpty()) {
                     liveVideoHaloTracker.updateSignatures(
                         bitmap = frameBitmap,
                         tracks = tracked,
@@ -1711,7 +1825,8 @@ class GhaddViewModel(
                     blurTarget = activeSettings.blurTarget
                 )
 
-                val reuseStaticVideoOverlay = !liveSettingsChanged &&
+                val reuseStaticVideoOverlay = !isProvisional &&
+                    !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     hadOverlay &&
@@ -1729,7 +1844,7 @@ class GhaddViewModel(
                             previousLiveAngles.zip(predictedLiveAngles).all { (a, b) -> abs(a - b) < 1.5f }))
 
                 if (reuseStaticVideoOverlay) {
-                    result.maskBitmap?.recycle()
+                    if (!isProvisional) result.maskBitmap?.recycle()
                     if (liveVideoOverlayAnchorNanos <= 0L) {
                         liveVideoOverlayAnchorNanos = effectiveCaptureNanos
                     }
@@ -1772,26 +1887,80 @@ class GhaddViewModel(
                             )
                         }
                     }
-                    result.maskBitmap?.recycle()
+                    if (!isProvisional) result.maskBitmap?.recycle()
                     liveVideoOverlayAnchorNanos = effectiveCaptureNanos
                     _liveVideoRegions.value = predicted
                     _liveVideoOverlayBitmap.value = overlay
                 }
+                }
+
+                val inferStart = System.nanoTime() / 1_000_000L
+                val rawResult = detector.detect(
+                    bitmap = frameBitmap,
+                    target = activeSettings.blurTarget,
+                    powerProfile = activeSettings.powerProfile,
+                    streamMode = true,
+                    personFilter = activeSettings.personFilter,
+                    silhouetteFallbackWhenNoFaces = true,
+                    occludedNormalizedRegions = _liveVideoRegions.value,
+                    aiObservationLevel = activeSettings.aiObservationLevel,
+                    confidenceThreshold = activeSettings.confidenceThreshold,
+                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                    facialFeaturesOnly = true,
+                    onProvisionalResult = { provisional ->
+                        applyVideoDetection(provisional, isProvisional = true)
+                    }
+                )
+                lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+                applyVideoDetection(rawResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
-                isLiveVideoScanning.set(false)
+            }
+    }
+
+    fun scanBrowserSnapshot(snapshotBitmap: Bitmap, viewWidth: Int, viewHeight: Int) {
+        val superseded = latestBrowserFrame.getAndSet(
+            PendingBrowserScan(
+                snapshotBitmap = snapshotBitmap,
+                viewWidth = viewWidth,
+                viewHeight = viewHeight
+            )
+        )
+        if (superseded != null && !superseded.snapshotBitmap.isRecycled) {
+            superseded.snapshotBitmap.recycle()
+        }
+        if (isBrowserScanWorkerRunning.compareAndSet(false, true)) {
+            launchBrowserScanDrainLoop()
+        }
+    }
+
+    private fun launchBrowserScanDrainLoop() {
+        currentBrowserScanJob = viewModelScope.launch(Dispatchers.Default) {
+            _browserIsScanning.value = true
+            try {
+                while (true) {
+                    val pending = latestBrowserFrame.getAndSet(null) ?: break
+                    processSingleBrowserSnapshot(
+                        snapshotBitmap = pending.snapshotBitmap,
+                        viewWidth = pending.viewWidth,
+                        viewHeight = pending.viewHeight
+                    )
+                }
+            } finally {
+                _browserIsScanning.value = false
+                isBrowserScanWorkerRunning.set(false)
+                if (latestBrowserFrame.get() != null && isBrowserScanWorkerRunning.compareAndSet(false, true)) {
+                    launchBrowserScanDrainLoop()
+                }
             }
         }
     }
 
-    fun scanBrowserSnapshot(snapshotBitmap: Bitmap, viewWidth: Int, viewHeight: Int) {
-        if (_browserIsScanning.value) {
-            snapshotBitmap.recycle()
-            return
-        }
-        currentBrowserScanJob?.cancel()
-        currentBrowserScanJob = viewModelScope.launch(Dispatchers.Default) {
-            _browserIsScanning.value = true
+    private suspend fun processSingleBrowserSnapshot(
+        snapshotBitmap: Bitmap,
+        viewWidth: Int,
+        viewHeight: Int
+    ) {
             try {
                 val nowMs = System.nanoTime() / 1_000_000L
                 val activeSettings = settings.value
@@ -1847,7 +2016,7 @@ class GhaddViewModel(
                 if (isStaticHold) {
                     browserConsecutiveSkips = 0
                     browserTracker.refreshHold(nowMs)
-                    return@launch
+                    return
                 }
 
                 browserConsecutiveSkips = 0
@@ -1977,12 +2146,13 @@ class GhaddViewModel(
                 }
             } finally {
                 snapshotBitmap.recycle()
-                _browserIsScanning.value = false
             }
-        }
     }
 
     fun clearBrowserOverlays() {
+        latestBrowserFrame.getAndSet(null)?.let { dropped ->
+            if (!dropped.snapshotBitmap.isRecycled) dropped.snapshotBitmap.recycle()
+        }
         browserTracker.reset()
         browserSceneAnalyzer.reset()
         detector.resetTrackingState()
@@ -1998,6 +2168,15 @@ class GhaddViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        latestLiveVideoFrame.getAndSet(null)?.let {
+            if (!it.frameBitmap.isRecycled) it.frameBitmap.recycle()
+        }
+        latestLiveCameraFrame.getAndSet(null)?.let {
+            if (!it.frameBitmap.isRecycled) it.frameBitmap.recycle()
+        }
+        latestBrowserFrame.getAndSet(null)?.let {
+            if (!it.snapshotBitmap.isRecycled) it.snapshotBitmap.recycle()
+        }
         detector.close()
     }
 
