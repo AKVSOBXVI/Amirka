@@ -109,10 +109,47 @@ class SharedTemporalGenderStabilizer(
 ) {
     private val historyByKey = HashMap<String, ArrayDeque<SharedGender>>()
     private val lockedGenderByKey = HashMap<String, SharedGender>()
+    private val lastBoundsByKey = HashMap<String, NormRect>()
+    private var nextSpatialSeq = 0
+
+    private fun resolveStabilizerKey(region: SharedFaceCandidate, indexFallback: Int): String {
+        region.trackingId?.let { tid ->
+            val key = "id_$tid"
+            lastBoundsByKey[key] = region.bounds
+            return key
+        }
+        val b = region.bounds
+        val sizeRef = maxOf(b.width, b.height, 0.08f)
+        val maxDist = maxOf(sizeRef * 1.45f, if (b.right <= 1.05f && b.bottom <= 1.05f) 0.22f else 95f)
+        var bestKey: String? = null
+        var bestScore = Float.MAX_VALUE
+        for ((k, prev) in lastBoundsByKey) {
+            if (!k.startsWith("sp_")) continue
+            val dx = b.centerX - prev.centerX
+            val dy = b.centerY - prev.centerY
+            val dist = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            val maxPrevRef = maxOf(prev.width, prev.height, 0.08f)
+            val sizeRatio = kotlin.math.min(sizeRef, maxPrevRef) / maxOf(sizeRef, maxPrevRef, 1e-4f)
+            if (dist <= maxDist && sizeRatio >= 0.38f && dist < bestScore) {
+                bestScore = dist
+                bestKey = k
+            }
+        }
+        val resolvedKey = bestKey ?: "sp_${nextSpatialSeq++}_$indexFallback"
+        lastBoundsByKey[resolvedKey] = b
+        if (lastBoundsByKey.size > 48) {
+            val staleKey = lastBoundsByKey.keys.firstOrNull { it != resolvedKey }
+            if (staleKey != null) {
+                lastBoundsByKey.remove(staleKey)
+                historyByKey.remove(staleKey)
+                lockedGenderByKey.remove(staleKey)
+            }
+        }
+        return resolvedKey
+    }
 
     fun stabilize(region: SharedFaceCandidate, indexFallback: Int): SharedFaceCandidate {
-        val key = region.trackingId?.let { "id_$it" }
-            ?: "pos_${(region.bounds.centerX / 60f).toInt()}_${(region.bounds.centerY / 60f).toInt()}_$indexFallback"
+        val key = resolveStabilizerKey(region, indexFallback)
 
         val queue = historyByKey.getOrPut(key) { ArrayDeque(historySize) }
         if (queue.size >= historySize) {
@@ -159,6 +196,8 @@ class SharedTemporalGenderStabilizer(
     fun clear() {
         historyByKey.clear()
         lockedGenderByKey.clear()
+        lastBoundsByKey.clear()
+        nextSpatialSeq = 0
     }
 }
 

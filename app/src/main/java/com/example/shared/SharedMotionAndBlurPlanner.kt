@@ -924,10 +924,15 @@ class SharedSceneChangeDetector(
 
         val newEntryDetected = bgHighEntryCells >= 2 || (bgHighEntryCells >= 1 && bgMaxCellDelta >= 16f)
 
+        val isChromaSceneCut = (meanChromaDiff >= max(sceneCutThreshold * 1.25f, 36.0f)) ||
+            (bgCells >= 16 &&
+                centeredChangedCells >= (bgCells * 0.65f) &&
+                meanChromaDiff >= (sceneCutThreshold * 0.85f))
+
         val changeType = when {
             centeredMeanLumaDiff >= sceneCutThreshold ||
                 meanLumaDiff >= (sceneCutThreshold * 1.65f) ||
-                meanChromaDiff >= (sceneCutThreshold * 0.80f) ||
+                isChromaSceneCut ||
                 isStructuralCut -> SharedSceneChange.SCENE_CUT
             !newEntryDetected &&
                 centeredMeanLumaDiff < staticThreshold &&

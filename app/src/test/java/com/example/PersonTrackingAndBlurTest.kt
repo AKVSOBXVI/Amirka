@@ -4613,4 +4613,228 @@ class PersonTrackingAndBlurTest {
         assertTrue("Capture temp video must have .mp4 extension", cacheVideo.name.endsWith(".mp4"))
         cacheVideo.delete()
     }
+
+    @Test
+    fun fullPersonModeAlwaysUnifiesFaceAndBodyMaskAndPreservesBodyCoasting() {
+        val w = 240
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 170, 145))
+        }
+        // Segmentation mask covers torso/legs (105..225) while dropping the head region (35..95)
+        val bodyMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(bodyMask).drawRect(82f, 105f, 158f, 225f, Paint().apply { color = Color.WHITE })
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 55,
+            bounds = RectF(95f, 35f, 145f, 95f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val rawDetection = DetectionMaskResult(
+            maskBitmap = bodyMask,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 20,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        // 1. Unified extraction merges upper-body face + torso blob into 1 single unified box
+        val extracted = PersonMotionTracker.extractTargetBounds(
+            result = rawDetection,
+            target = BlurTarget.FULL_PERSON,
+            frameWidth = w,
+            frameHeight = h,
+            allowSilhouetteFallback = true
+        )
+        assertEquals("Face + body should unify into 1 tracked target", 1, extracted.normalizedBounds.size)
+        val unified = extracted.normalizedBounds.first()
+        assertTrue("Unified box must include top of face (${unified.top} <= 0.16f)", unified.top <= 0.16f)
+        assertTrue("Unified box must include lower body (${unified.bottom} >= 0.90f)", unified.bottom >= 0.90f)
+
+        // 2. BlurRenderer FULL_PERSON blurs BOTH face AND torso simultaneously without leaving face exposed
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = rawDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_PERSON,
+            intensity = 0.90f
+        )!!
+        assertTrue("Face center must remain blurred in FULL_PERSON even when mask omits head", Color.alpha(overlay.getPixel(120, 65)) >= 210)
+        assertTrue("Torso center must remain blurred in FULL_PERSON", Color.alpha(overlay.getPixel(120, 160)) >= 210)
+        assertEquals("Background must stay transparent", 0, Color.alpha(overlay.getPixel(20, 20)))
+
+        // 3. Coasting when maskBitmap temporarily drops (null) preserves unified full-body height
+        val cache = com.example.ai.VideoTrackFaceCache()
+        val tracker = PersonMotionTracker(maxMissedFrames = 14, holdGracePeriodMs = 1800L)
+        val tr1 = tracker.update(extracted.normalizedBounds, nowElapsedMs = 1000L)
+        cache.stabilizeDetectionForTracks(
+            rawDetection = rawDetection,
+            rawExtractedBounds = extracted.normalizedBounds,
+            tracked = tr1,
+            predictedBounds = extracted.normalizedBounds,
+            predictedAngles = listOf(0f),
+            frameWidth = w,
+            frameHeight = h,
+            leadScale = 0.82f,
+            blurTarget = BlurTarget.FULL_PERSON
+        )
+
+        val missedMaskDetection = rawDetection.copy(maskBitmap = null, personCoveragePercent = 0)
+        val tr2 = tracker.update(emptyList(), nowElapsedMs = 1033L)
+        val coasted = cache.stabilizeDetectionForTracks(
+            rawDetection = missedMaskDetection,
+            rawExtractedBounds = emptyList(),
+            tracked = tr2,
+            predictedBounds = tr2.map { it.predictedBounds(leadScale = 0.82f) },
+            predictedAngles = listOf(0f),
+            frameWidth = w,
+            frameHeight = h,
+            leadScale = 0.82f,
+            blurTarget = BlurTarget.FULL_PERSON
+        )
+        assertTrue(
+            "FULL_PERSON coasting without maskBitmap must retain full-body fallback rect",
+            coasted.fallbackTrackedNorms.any { it.height() >= 0.70f }
+        )
+    }
+
+    @Test
+    fun pooledBlurRendererAndCachedShieldShadersStayConsistentAcrossConsecutiveFrames() {
+        val scratch = com.example.service.ShieldOverlayRenderer.OverlayRenderScratch()
+        val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val maskDstInPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
+        }
+        val fallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val srcRect = android.graphics.Rect()
+        val gradMatrix = android.graphics.Matrix()
+
+        // Repeated sliding ShieldOverlayRenderer calls sharing scratch (exercises cached shaders)
+        for (step in 0..3) {
+            val w = 240
+            val h = 180
+            val blurredSource = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.rgb(185, 142, 114))
+            }
+            val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(outBmp)
+            val dx = step * 12f
+            val bandRect = RectF(40f + dx, 68f, 160f + dx, 102f)
+
+            com.example.service.ShieldOverlayRenderer.drawBlurredRegion(
+                canvas = canvas,
+                rect = bandRect,
+                viewW = w.toFloat(),
+                viewH = h.toFloat(),
+                blurredBmp = blurredSource,
+                baseColor = Color.rgb(185, 142, 114),
+                centerAlpha = 250,
+                bitmapPaint = bitmapPaint,
+                maskDstInPaint = maskDstInPaint,
+                fallbackPaint = fallbackPaint,
+                srcRect = srcRect,
+                gradMatrix = gradMatrix,
+                isHorizontalBand = true,
+                angleDeg = 4f,
+                scratch = scratch
+            )
+            val cx = bandRect.centerX().toInt()
+            val cy = bandRect.centerY().toInt()
+            assertTrue("Step $step eye band center must stay opaque", Color.alpha(outBmp.getPixel(cx, cy)) >= 210)
+            assertEquals("Step $step forehead must stay transparent", 0, Color.alpha(outBmp.getPixel(cx, 20)))
+            blurredSource.recycle()
+            outBmp.recycle()
+        }
+
+        // Consecutive multi-size BlurRenderer passes exercise RenderBufferPool resizing cleanly
+        val sizes = listOf(220 to 180, 280 to 210, 220 to 180)
+        for ((w, h) in sizes) {
+            val src = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                eraseColor(Color.rgb(200, 160, 136))
+            }
+            val face = DetectedFaceRegion(
+                trackingId = 99,
+                bounds = RectF(w * 0.25f, h * 0.20f, w * 0.75f, h * 0.80f),
+                rightEyeOuterCorner = PointF(w * 0.34f, h * 0.42f),
+                leftEyeOuterCorner = PointF(w * 0.66f, h * 0.42f),
+                eyeHeight = 10f,
+                gender = DetectedGender.FEMALE,
+                femaleConfidence = 0.95f
+            )
+            val det = DetectionMaskResult(null, listOf(face.bounds), 0, 1, 1L, listOf(face))
+            val ov = BlurRenderer.renderSelectiveOverlayOnly(
+                source = src,
+                detection = det,
+                style = BlurStyle.GAUSSIAN,
+                target = BlurTarget.EYES_ONLY,
+                intensity = 0.90f
+            )!!
+            assertTrue("Pooled EYES_ONLY overlay center must be covered", Color.alpha(ov.getPixel(w / 2, (h * 0.42f).toInt())) >= 220)
+            assertEquals("Pooled EYES_ONLY corner must be transparent", 0, Color.alpha(ov.getPixel(8, 8)))
+            src.recycle()
+            ov.recycle()
+        }
+    }
+
+    @Test
+    fun shouldSuppressLowQualityLockRetainsConfidentMediumDistanceScores() {
+        val mediumDistantNoisyFemale = GenderPrediction(
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.78f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            detailQualityOk = false,
+            lightingSkewed = true
+        )
+        assertFalse(
+            "Strong medium-distance female prediction must not be stalled to UNKNOWN by lighting/detail noise",
+            PersonDetectorEngine.shouldSuppressLowQualityLock(
+                streamMode = true,
+                aiObservationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                landmarksCoherent = true,
+                rawPrediction = mediumDistantNoisyFemale,
+                calibratedConf = 0.78f
+            )
+        )
+
+        val mediumDistantNoisyMale = GenderPrediction(
+            gender = DetectedGender.MALE,
+            femaleConfidence = 0.22f,
+            hasModelScore = true,
+            viewsConsistent = true,
+            detailQualityOk = false,
+            lightingSkewed = true
+        )
+        assertFalse(
+            "Strong medium-distance male prediction must not be stalled to UNKNOWN by lighting/detail noise",
+            PersonDetectorEngine.shouldSuppressLowQualityLock(
+                streamMode = true,
+                aiObservationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                personFilter = PersonFilter.MEN_ONLY,
+                landmarksCoherent = true,
+                rawPrediction = mediumDistantNoisyMale,
+                calibratedConf = 0.22f
+            )
+        )
+
+        val ambiguousNoisy = mediumDistantNoisyFemale.copy(
+            gender = DetectedGender.UNKNOWN,
+            femaleConfidence = 0.56f
+        )
+        assertTrue(
+            "Geniunely ambiguous noisy score should still be suppressed in HUMAN_PRECISION",
+            PersonDetectorEngine.shouldSuppressLowQualityLock(
+                streamMode = true,
+                aiObservationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                landmarksCoherent = true,
+                rawPrediction = ambiguousNoisy,
+                calibratedConf = 0.56f
+            )
+        )
+    }
 }
+

@@ -209,6 +209,13 @@ class ScreenShieldService : Service() {
     }
     private val tightSrcRect = Rect()
     private val tightDstRect = Rect()
+    private var shieldStyleScratchBitmap: Bitmap? = null
+    private var shieldStyleScratchCanvas: Canvas? = null
+    private val shieldStyleScalePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+    }
+    private val shieldStyleSrcRect = Rect()
+    private val shieldStyleDstRect = Rect()
 
     @Volatile
     private var hasActiveDetections: Boolean = false
@@ -462,13 +469,6 @@ class ScreenShieldService : Service() {
         reconfigureTrackersForSettings(initSettings)
 
         mlWorkerJob = serviceScope.launch(Dispatchers.Default) {
-            runCatching {
-                detector.warmUp(
-                    target = initSettings.blurTarget,
-                    powerProfile = initSettings.powerProfile,
-                    personFilter = initSettings.personFilter
-                )
-            }
             var lastRenderedStyle = initSettings.blurStyle
             var lastRenderedIntensity = initSettings.blurIntensity
             var lastRenderedGrayscale = initSettings.grayscaleBlur
@@ -655,7 +655,9 @@ class ScreenShieldService : Service() {
                     val tracked = persistence.tracks
                     if (persistence.clearedBySceneCutOrDeparture || tracked.isEmpty()) {
                         haloTracker.reset()
-                        genderStabilizer.clear()
+                        if (persistence.clearedBySceneCutOrDeparture) {
+                            genderStabilizer.clear()
+                        }
                         previousPredictedNorm = emptyList()
                     }
                     if (tracked.isNotEmpty() && extracted.normalizedBounds.isNotEmpty()) {
@@ -732,20 +734,14 @@ class ScreenShieldService : Service() {
                     val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
                     val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle) {
                         val styleSource = downscaleForShieldBlurLayer(frameBitmap, maxSide = 320)
-                        try {
-                            BlurRenderer.createStyledBackgroundLayer(
-                                source = styleSource,
-                                style = activeSettings.blurStyle,
-                                intensity = effectiveShieldIntensity,
-                                grayscale = activeSettings.grayscaleBlur,
-                                referenceGaussianStyle = true,
-                                target = activeSettings.blurTarget
-                            )
-                        } finally {
-                            if (styleSource !== frameBitmap && !styleSource.isRecycled) {
-                                styleSource.recycle()
-                            }
-                        }
+                        BlurRenderer.createStyledBackgroundLayer(
+                            source = styleSource,
+                            style = activeSettings.blurStyle,
+                            intensity = effectiveShieldIntensity,
+                            grayscale = activeSettings.grayscaleBlur,
+                            referenceGaussianStyle = true,
+                            target = activeSettings.blurTarget
+                        )
                     } else {
                         null
                     }
@@ -803,6 +799,9 @@ class ScreenShieldService : Service() {
                     isMlWorkerBusy.set(false)
                 }
             }
+            shieldStyleScratchBitmap?.let { if (!it.isRecycled) it.recycle() }
+            shieldStyleScratchBitmap = null
+            shieldStyleScratchCanvas = null
         }
 
         scanJob = serviceScope.launch {
@@ -1062,7 +1061,24 @@ class ScreenShieldService : Service() {
         val scale = maxSide.toFloat() / curMax.toFloat()
         val w = (source.width * scale).roundToInt().coerceAtLeast(64)
         val h = (source.height * scale).roundToInt().coerceAtLeast(64)
-        return runCatching { Bitmap.createScaledBitmap(source, w, h, true) }.getOrDefault(source)
+        return runCatching {
+            var scratch = shieldStyleScratchBitmap
+            var canvas = shieldStyleScratchCanvas
+            if (scratch == null || scratch.isRecycled || scratch.width != w || scratch.height != h) {
+                if (scratch != null && !scratch.isRecycled) scratch.recycle()
+                scratch = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                canvas = Canvas(scratch)
+                shieldStyleScratchBitmap = scratch
+                shieldStyleScratchCanvas = canvas
+            } else if (canvas == null) {
+                canvas = Canvas(scratch)
+                shieldStyleScratchCanvas = canvas
+            }
+            shieldStyleSrcRect.set(0, 0, source.width, source.height)
+            shieldStyleDstRect.set(0, 0, w, h)
+            canvas.drawBitmap(source, shieldStyleSrcRect, shieldStyleDstRect, shieldStyleScalePaint)
+            scratch
+        }.getOrDefault(source)
     }
 
     private fun isSolidOverlayStyle(style: BlurStyle): Boolean =
@@ -1075,6 +1091,9 @@ class ScreenShieldService : Service() {
             reusableTightBitmap?.let { if (!it.isRecycled) it.recycle() }
             reusableTightBitmap = null
             reusableTightCanvas = null
+            shieldStyleScratchBitmap?.let { if (!it.isRecycled) it.recycle() }
+            shieldStyleScratchBitmap = null
+            shieldStyleScratchCanvas = null
         }
     }
 
@@ -1341,6 +1360,110 @@ object ShieldOverlayRenderer {
             Color.argb(14, 255, 248, 234),
             Color.argb(0, 255, 248, 234)
         )
+
+        var cachedEyeOuterHw: Float = -1f
+        var cachedEyeSafeHh: Float = -1f
+        var eyeGlowComposeShader: Shader? = null
+        var eyeHorizMaskShader: Shader? = null
+        var eyeVertMaskShader: Shader? = null
+
+        var cachedRectHw: Float = -1f
+        var cachedRectHh: Float = -1f
+        var rectEdgeTopShader: Shader? = null
+        var rectEdgeBottomShader: Shader? = null
+        var rectEdgeLeftShader: Shader? = null
+        var rectEdgeRightShader: Shader? = null
+        var rectCornerTLShader: Shader? = null
+        var rectCornerTRShader: Shader? = null
+        var rectCornerBLShader: Shader? = null
+        var rectCornerBRShader: Shader? = null
+
+        fun ensureEyeShaders(outerHw: Float, safeHh: Float, hStops: FloatArray) {
+            if (eyeGlowComposeShader != null &&
+                eyeHorizMaskShader != null &&
+                eyeVertMaskShader != null &&
+                abs(outerHw - cachedEyeOuterHw) <= 0.5f &&
+                abs(safeHh - cachedEyeSafeHh) <= 0.5f
+            ) {
+                return
+            }
+            cachedEyeOuterHw = outerHw
+            cachedEyeSafeHh = safeHh
+            val hGlowShader = LinearGradient(
+                -outerHw, 0f, outerHw, 0f,
+                eyeGlowHorizColors, eyeGlowHorizStops, Shader.TileMode.CLAMP
+            )
+            val vGlowShader = LinearGradient(
+                0f, -safeHh, 0f, safeHh,
+                eyeGlowVertMaskColors, eyeGlowVertMaskStops, Shader.TileMode.CLAMP
+            )
+            eyeGlowComposeShader = ComposeShader(hGlowShader, vGlowShader, PorterDuff.Mode.MULTIPLY)
+            eyeHorizMaskShader = LinearGradient(
+                -outerHw, 0f, outerHw, 0f,
+                eyeHorizColors, hStops, Shader.TileMode.CLAMP
+            )
+            eyeVertMaskShader = LinearGradient(
+                0f, -safeHh, 0f, safeHh,
+                eyeVertColors, eyeVertStops, Shader.TileMode.CLAMP
+            )
+        }
+
+        fun ensureRoundedRectShaders(
+            safeHw: Float,
+            safeHh: Float,
+            innerW: Float,
+            innerH: Float,
+            cr: Float,
+            solidRatio: Float,
+            mid1: Float,
+            mid2: Float
+        ) {
+            if (rectCornerTLShader != null &&
+                abs(safeHw - cachedRectHw) <= 0.5f &&
+                abs(safeHh - cachedRectHh) <= 0.5f
+            ) {
+                return
+            }
+            cachedRectHw = safeHw
+            cachedRectHh = safeHh
+            edgeStopsInward[0] = 0f
+            edgeStopsInward[1] = 1f - mid2
+            edgeStopsInward[2] = 1f - mid1
+            edgeStopsInward[3] = 1f - solidRatio
+
+            edgeStopsOutward[0] = solidRatio
+            edgeStopsOutward[1] = mid1
+            edgeStopsOutward[2] = mid2
+            edgeStopsOutward[3] = 1f
+
+            rectEdgeTopShader = LinearGradient(
+                0f, -safeHh, 0f, -innerH,
+                edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
+            )
+            rectEdgeBottomShader = LinearGradient(
+                0f, innerH, 0f, safeHh,
+                edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
+            )
+            rectEdgeLeftShader = LinearGradient(
+                -safeHw, 0f, -innerW, 0f,
+                edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
+            )
+            rectEdgeRightShader = LinearGradient(
+                innerW, 0f, safeHw, 0f,
+                edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
+            )
+
+            cornerStops[0] = 0f
+            cornerStops[1] = solidRatio
+            cornerStops[2] = mid1
+            cornerStops[3] = mid2
+            cornerStops[4] = 1f
+
+            rectCornerTLShader = RadialGradient(-innerW, -innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            rectCornerTRShader = RadialGradient(innerW, -innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            rectCornerBLShader = RadialGradient(-innerW, innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            rectCornerBRShader = RadialGradient(innerW, innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
+        }
     }
 
     private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f)
@@ -1489,28 +1612,15 @@ object ShieldOverlayRenderer {
 
                 // Localized horizontal soft luminous streak strictly inside the eye-band layer
                 // before horizontal+vertical DST_IN masks clip & fade both blur and glow cleanly to zero.
-                val hGlowShader = LinearGradient(
-                    -outerHw, 0f, outerHw, 0f,
-                    s.eyeGlowHorizColors, s.eyeGlowHorizStops, Shader.TileMode.CLAMP
-                )
-                val vGlowShader = LinearGradient(
-                    0f, -safeHh, 0f, safeHh,
-                    s.eyeGlowVertMaskColors, s.eyeGlowVertMaskStops, Shader.TileMode.CLAMP
-                )
-                s.eyeGlowPaint.shader = ComposeShader(hGlowShader, vGlowShader, PorterDuff.Mode.MULTIPLY)
+                s.ensureEyeShaders(outerHw, safeHh, hStops)
+                s.eyeGlowPaint.shader = s.eyeGlowComposeShader
                 canvas.drawRect(-outerHw, -safeHh, outerHw, safeHh, s.eyeGlowPaint)
                 s.eyeGlowPaint.shader = null
 
-                maskDstInPaint.shader = LinearGradient(
-                    -outerHw, 0f, outerHw, 0f,
-                    s.eyeHorizColors, hStops, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.eyeHorizMaskShader
                 canvas.drawRect(-outerHw - 1f, -safeHh - 1f, outerHw + 1f, safeHh + 1f, maskDstInPaint)
 
-                maskDstInPaint.shader = LinearGradient(
-                    0f, -safeHh, 0f, safeHh,
-                    s.eyeVertColors, s.eyeVertStops, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.eyeVertMaskShader
                 canvas.drawRect(-outerHw - 1f, -safeHh - 1f, outerHw + 1f, safeHh + 1f, maskDstInPaint)
                 canvas.restore()
                 canvas.restore()
@@ -1588,62 +1698,42 @@ object ShieldOverlayRenderer {
                 canvas.rotate(effectiveAngle)
             }
 
-            val edgeStopsInward = s.edgeStopsInward
-            edgeStopsInward[0] = 0f
-            edgeStopsInward[1] = 1f - mid2
-            edgeStopsInward[2] = 1f - mid1
-            edgeStopsInward[3] = 1f - solidRatio
-
-            val edgeStopsOutward = s.edgeStopsOutward
-            edgeStopsOutward[0] = solidRatio
-            edgeStopsOutward[1] = mid1
-            edgeStopsOutward[2] = mid2
-            edgeStopsOutward[3] = 1f
+            s.ensureRoundedRectShaders(
+                safeHw = safeHw,
+                safeHh = safeHh,
+                innerW = innerW,
+                innerH = innerH,
+                cr = cr,
+                solidRatio = solidRatio,
+                mid1 = mid1,
+                mid2 = mid2
+            )
 
             if (innerW > 0.2f) {
-                maskDstInPaint.shader = LinearGradient(
-                    0f, -safeHh, 0f, -innerH,
-                    s.edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.rectEdgeTopShader
                 canvas.drawRect(-innerW, -safeHh, innerW, -innerH, maskDstInPaint)
 
-                maskDstInPaint.shader = LinearGradient(
-                    0f, innerH, 0f, safeHh,
-                    s.edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.rectEdgeBottomShader
                 canvas.drawRect(-innerW, innerH, innerW, safeHh, maskDstInPaint)
             }
             if (innerH > 0.2f) {
-                maskDstInPaint.shader = LinearGradient(
-                    -safeHw, 0f, -innerW, 0f,
-                    s.edgeColorsInward, edgeStopsInward, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.rectEdgeLeftShader
                 canvas.drawRect(-safeHw, -innerH, -innerW, innerH, maskDstInPaint)
 
-                maskDstInPaint.shader = LinearGradient(
-                    innerW, 0f, safeHw, 0f,
-                    s.edgeColorsOutward, edgeStopsOutward, Shader.TileMode.CLAMP
-                )
+                maskDstInPaint.shader = s.rectEdgeRightShader
                 canvas.drawRect(innerW, -innerH, safeHw, innerH, maskDstInPaint)
             }
 
-            val cornerStops = s.cornerStops
-            cornerStops[0] = 0f
-            cornerStops[1] = solidRatio
-            cornerStops[2] = mid1
-            cornerStops[3] = mid2
-            cornerStops[4] = 1f
-
-            maskDstInPaint.shader = RadialGradient(-innerW, -innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = s.rectCornerTLShader
             canvas.drawRect(-safeHw, -safeHh, -innerW, -innerH, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(innerW, -innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = s.rectCornerTRShader
             canvas.drawRect(innerW, -safeHh, safeHw, -innerH, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(-innerW, innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = s.rectCornerBLShader
             canvas.drawRect(-safeHw, innerH, -innerW, safeHh, maskDstInPaint)
 
-            maskDstInPaint.shader = RadialGradient(innerW, innerH, cr, s.cornerColors, cornerStops, Shader.TileMode.CLAMP)
+            maskDstInPaint.shader = s.rectCornerBRShader
             canvas.drawRect(innerW, innerH, safeHw, safeHh, maskDstInPaint)
 
             canvas.restore()

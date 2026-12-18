@@ -597,43 +597,66 @@ class PersonMotionTracker(
                 }
 
                 BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> {
-                    if (result.maskBitmap != null) {
-                        val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.20f)
-                        normalizedDetections.addAll(blobs)
-                        repeat(blobs.size) { detectedAnglesDeg.add(0f) }
+                    val blobs = if (result.maskBitmap != null) {
+                        extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.20f)
+                    } else {
+                        emptyList()
                     }
-                    if (target == BlurTarget.PERSONS_AND_FACES || result.maskBitmap == null) {
-                        if (result.faceRegions.isNotEmpty()) {
-                            for (region in result.faceRegions) {
-                                val face = region.bounds
-                                val padW = face.width() * 0.22f
-                                val padTop = face.height() * 0.34f
-                                val padBottom = face.height() * 0.20f
-                                normalizedDetections.add(
-                                    RectF(
-                                        ((face.left - padW) / w).coerceIn(0f, 1f),
-                                        ((face.top - padTop) / h).coerceIn(0f, 1f),
-                                        ((face.right + padW) / w).coerceIn(0f, 1f),
-                                        ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
+                    val faceEntries = ArrayList<Pair<RectF, Float>>()
+                    if (result.faceRegions.isNotEmpty()) {
+                        for (region in result.faceRegions) {
+                            val face = region.bounds
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            faceEntries.add(
+                                RectF(
+                                    ((face.left - padW) / w).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                    ((face.right + padW) / w).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                ) to region.headEulerAngleZ.coerceIn(-55f, 55f)
+                            )
+                        }
+                    } else {
+                        for (face in result.faceBounds) {
+                            val padW = face.width() * 0.22f
+                            val padTop = face.height() * 0.34f
+                            val padBottom = face.height() * 0.20f
+                            faceEntries.add(
+                                RectF(
+                                    ((face.left - padW) / w).coerceIn(0f, 1f),
+                                    ((face.top - padTop) / h).coerceIn(0f, 1f),
+                                    ((face.right + padW) / w).coerceIn(0f, 1f),
+                                    ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
+                                ) to 0f
+                            )
+                        }
+                    }
+
+                    val matchedFaceIndices = BooleanArray(faceEntries.size)
+                    for (blob in blobs) {
+                        val unified = RectF(blob)
+                        var unifiedAngle = 0f
+                        for (fIdx in faceEntries.indices) {
+                            val (fRect, fAngle) = faceEntries[fIdx]
+                            val padReach = max(fRect.width(), 0.04f)
+                            val nearBlob = fRect.centerX() in (blob.left - padReach)..(blob.right + padReach) &&
+                                fRect.centerY() in (blob.top - fRect.height() * 0.7f)..(blob.bottom + fRect.height() * 0.2f)
+                            if (RectF.intersects(blob, fRect) || nearBlob) {
+                                unified.union(fRect)
+                                unifiedAngle = fAngle
+                                matchedFaceIndices[fIdx] = true
                             }
-                        } else {
-                            for (face in result.faceBounds) {
-                                val padW = face.width() * 0.22f
-                                val padTop = face.height() * 0.34f
-                                val padBottom = face.height() * 0.20f
-                                normalizedDetections.add(
-                                    RectF(
-                                        ((face.left - padW) / w).coerceIn(0f, 1f),
-                                        ((face.top - padTop) / h).coerceIn(0f, 1f),
-                                        ((face.right + padW) / w).coerceIn(0f, 1f),
-                                        ((face.bottom + padBottom) / h).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(0f)
-                            }
+                        }
+                        normalizedDetections.add(unified)
+                        detectedAnglesDeg.add(unifiedAngle)
+                    }
+
+                    for (fIdx in faceEntries.indices) {
+                        if (!matchedFaceIndices[fIdx]) {
+                            normalizedDetections.add(faceEntries[fIdx].first)
+                            detectedAnglesDeg.add(faceEntries[fIdx].second)
                         }
                     }
                 }
@@ -751,7 +774,8 @@ class VideoTrackFaceCache {
         predictedAngles: List<Float>,
         frameWidth: Int,
         frameHeight: Int,
-        leadScale: Float
+        leadScale: Float,
+        blurTarget: BlurTarget = BlurTarget.FULL_FACE
     ): StabilizedVideoFrame {
         if (tracked.isEmpty()) {
             cachedByTrackId.clear()
@@ -896,6 +920,18 @@ class VideoTrackFaceCache {
                         overrideAngleDeg = coastAngle
                     )
                     resolvedRegions.add(coasted)
+                    val isBodyTarget = blurTarget == BlurTarget.FULL_PERSON ||
+                        blurTarget == BlurTarget.PERSONS_AND_FACES
+                    val coastNormH = (coasted.bounds.height() / fh).coerceAtLeast(1e-4f)
+                    val coastNormW = (coasted.bounds.width() / fw).coerceAtLeast(1e-4f)
+                    if (isBodyTarget &&
+                        rawDetection.maskBitmap == null &&
+                        !coasted.isFullBodyFallback &&
+                        (predRect.height() > coastNormH * 1.35f || predRect.width() > coastNormW * 1.35f)
+                    ) {
+                        fallbackNorms.add(predRect)
+                        fallbackAngles.add(coastAngle)
+                    }
                 } else {
                     fallbackNorms.add(predRect)
                     fallbackAngles.add(coastAngle)
@@ -922,22 +958,25 @@ class VideoTrackFaceCache {
         )
     }
 
-    private fun normalizedMatchScore(a: RectF, b: RectF): Float {
-        val interL = max(a.left, b.left)
-        val interT = max(a.top, b.top)
-        val interR = min(a.right, b.right)
-        val interB = min(a.bottom, b.bottom)
+    private fun normalizedMatchScore(trackBounds: RectF, candidate: RectF): Float {
+        val interL = max(trackBounds.left, candidate.left)
+        val interT = max(trackBounds.top, candidate.top)
+        val interR = min(trackBounds.right, candidate.right)
+        val interB = min(trackBounds.bottom, candidate.bottom)
         val interW = max(0f, interR - interL)
         val interH = max(0f, interB - interT)
         val interArea = interW * interH
-        val unionArea = (a.width() * a.height()) + (b.width() * b.height()) - interArea
+        val candArea = (candidate.width() * candidate.height()).coerceAtLeast(1e-6f)
+        val trackArea = (trackBounds.width() * trackBounds.height()).coerceAtLeast(1e-6f)
+        val unionArea = trackArea + candArea - interArea
         val iou = if (unionArea > 0f) interArea / unionArea else 0f
-        val dx = a.centerX() - b.centerX()
-        val dy = a.centerY() - b.centerY()
+        val containment = interArea / min(candArea, trackArea)
+        val dx = trackBounds.centerX() - candidate.centerX()
+        val dy = trackBounds.centerY() - candidate.centerY()
         val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-        if (iou <= 0f && dist > 0.36f) return 0f
-        val proximity = (1f - (dist / 0.42f)).coerceIn(0f, 1f)
-        return iou * 0.55f + proximity * 0.45f
+        if (iou <= 0f && containment <= 0.1f && dist > 0.36f) return 0f
+        val proximity = (1f - (dist / 0.44f)).coerceIn(0f, 1f)
+        return max(iou * 0.55f + proximity * 0.45f, containment * 0.78f + proximity * 0.22f)
     }
 
     private fun translateFaceRegion(

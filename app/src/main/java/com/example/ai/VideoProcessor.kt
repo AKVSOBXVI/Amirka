@@ -272,7 +272,8 @@ object VideoProcessor {
                             predictedAngles = predictedAngles,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            leadScale = leadScale
+                            leadScale = leadScale,
+                            blurTarget = settings.blurTarget
                         )
                         detection = stabilizedHold.detection
                         renderTrackedNorms = stabilizedHold.fallbackTrackedNorms
@@ -470,7 +471,8 @@ object VideoProcessor {
                             predictedAngles = predictedAngles,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            leadScale = leadScale
+                            leadScale = leadScale,
+                            blurTarget = settings.blurTarget
                         )
                         detection = stabilized.detection
                         renderTrackedNorms = stabilized.fallbackTrackedNorms

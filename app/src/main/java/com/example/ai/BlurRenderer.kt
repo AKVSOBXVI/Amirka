@@ -13,6 +13,7 @@ import android.graphics.PointF
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import com.example.domain.model.BlurStyle
@@ -70,6 +71,7 @@ object BlurRenderer {
         val deepPath = Path()
         val roundRect = RectF()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val srcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.FILL
             xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
@@ -83,7 +85,262 @@ object BlurRenderer {
             xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC_ATOP)
         }
         val eyeHorizStops = FloatArray(12)
+        val eyeHorizColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(16, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(196, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(196, 255, 255, 255),
+            Color.argb(126, 255, 255, 255),
+            Color.argb(58, 255, 255, 255),
+            Color.argb(16, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val eyeVertColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(62, 255, 255, 255),
+            Color.argb(182, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(182, 255, 255, 255),
+            Color.argb(62, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val eyeVertStops = floatArrayOf(0f, 0.08f, 0.16f, 0.27f, 0.73f, 0.84f, 0.92f, 1f)
+        val eyeGlowHorizStops = FloatArray(7)
+        val eyeGlowHorizColors = IntArray(7)
+        val eyeGlowVertMaskColors = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(90, 255, 255, 255),
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(90, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val eyeGlowVertMaskStops = floatArrayOf(0f, 0.16f, 0.34f, 0.66f, 0.84f, 1f)
+        val edgeColorsInward = intArrayOf(
+            Color.TRANSPARENT,
+            Color.argb(118, 255, 255, 255),
+            Color.argb(228, 255, 255, 255),
+            Color.WHITE
+        )
+        val edgeStopsInward = FloatArray(4)
+        val edgeColorsOutward = intArrayOf(
+            Color.WHITE,
+            Color.argb(228, 255, 255, 255),
+            Color.argb(118, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val edgeStopsOutward = FloatArray(4)
+        val cornerColors = intArrayOf(
+            Color.WHITE,
+            Color.WHITE,
+            Color.argb(228, 255, 255, 255),
+            Color.argb(118, 255, 255, 255),
+            Color.TRANSPARENT
+        )
+        val cornerStops = FloatArray(5)
     }
+
+    private class RenderBufferPool {
+        val featherScratch = FeatheredDrawScratch()
+        var srcPixels = IntArray(0)
+        var styledPixels = IntArray(0)
+        var maskPixels = IntArray(0)
+        var eyePixels = IntArray(0)
+        var eyeBlurredPixels = IntArray(0)
+        var grayPixels = IntArray(0)
+
+        var stackPix = IntArray(0)
+        var stackR = IntArray(0)
+        var stackG = IntArray(0)
+        var stackB = IntArray(0)
+        var stackVmin = IntArray(0)
+        var stackDv = IntArray(0)
+        var lastStackDivSum = -1
+        var stackMatrix = Array(41) { IntArray(3) }
+
+        var maskScratchBitmap: Bitmap? = null
+        var maskScratchCanvas: Canvas? = null
+        var stage1WorkBitmap: Bitmap? = null
+        var stage1WorkCanvas: Canvas? = null
+        var smallWorkBitmap: Bitmap? = null
+        var smallWorkCanvas: Canvas? = null
+        var eyeWorkBitmap: Bitmap? = null
+        var eyeWorkCanvas: Canvas? = null
+
+        val workScalePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+        }
+        val workSrcRect = Rect()
+        val workDstRect = Rect()
+        val maskBlobRects = ArrayList<RectF>(6)
+
+        private fun ensureInt(arr: IntArray, size: Int): IntArray =
+            if (arr.size >= size) arr else IntArray(size)
+
+        fun acquireSrcPixels(size: Int): IntArray {
+            srcPixels = ensureInt(srcPixels, size)
+            return srcPixels
+        }
+
+        fun acquireStyledPixels(size: Int): IntArray {
+            styledPixels = ensureInt(styledPixels, size)
+            return styledPixels
+        }
+
+        fun acquireMaskPixels(size: Int): IntArray {
+            maskPixels = ensureInt(maskPixels, size)
+            return maskPixels
+        }
+
+        fun acquireEyePixels(size: Int): IntArray {
+            eyePixels = ensureInt(eyePixels, size)
+            return eyePixels
+        }
+
+        fun acquireEyeBlurredPixels(size: Int): IntArray {
+            eyeBlurredPixels = ensureInt(eyeBlurredPixels, size)
+            return eyeBlurredPixels
+        }
+
+        fun acquireGrayPixels(size: Int): IntArray {
+            grayPixels = ensureInt(grayPixels, size)
+            return grayPixels
+        }
+
+        fun acquireStackPix(size: Int): IntArray {
+            stackPix = ensureInt(stackPix, size)
+            return stackPix
+        }
+
+        fun acquireStackR(size: Int): IntArray {
+            stackR = ensureInt(stackR, size)
+            return stackR
+        }
+
+        fun acquireStackG(size: Int): IntArray {
+            stackG = ensureInt(stackG, size)
+            return stackG
+        }
+
+        fun acquireStackB(size: Int): IntArray {
+            stackB = ensureInt(stackB, size)
+            return stackB
+        }
+
+        fun acquireStackVmin(size: Int): IntArray {
+            stackVmin = ensureInt(stackVmin, size)
+            return stackVmin
+        }
+
+        fun acquireStackDv(divsum: Int): IntArray {
+            val needed = 256 * divsum
+            val resized = stackDv.size < needed
+            if (resized) {
+                stackDv = IntArray(needed)
+            }
+            if (resized || lastStackDivSum != divsum) {
+                var i = 0
+                while (i < needed) {
+                    stackDv[i] = i / divsum
+                    i++
+                }
+                lastStackDivSum = divsum
+            }
+            return stackDv
+        }
+
+        fun acquireStackMatrix(div: Int): Array<IntArray> {
+            if (stackMatrix.size < div) {
+                stackMatrix = Array(div) { IntArray(3) }
+            }
+            return stackMatrix
+        }
+
+        fun obtainMaskBitmapAndCanvas(width: Int, height: Int): Pair<Bitmap, Canvas> {
+            var bmp = maskScratchBitmap
+            var canvas = maskScratchCanvas
+            if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                canvas = Canvas(bmp)
+                maskScratchBitmap = bmp
+                maskScratchCanvas = canvas
+            } else {
+                bmp.eraseColor(Color.TRANSPARENT)
+                if (canvas == null) {
+                    canvas = Canvas(bmp)
+                    maskScratchCanvas = canvas
+                }
+            }
+            return bmp to canvas
+        }
+
+        fun obtainStage1Scaled(source: Bitmap, width: Int, height: Int): Bitmap {
+            var bmp = stage1WorkBitmap
+            var canvas = stage1WorkCanvas
+            if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                canvas = Canvas(bmp)
+                stage1WorkBitmap = bmp
+                stage1WorkCanvas = canvas
+            } else if (canvas == null) {
+                canvas = Canvas(bmp)
+                stage1WorkCanvas = canvas
+            }
+            workSrcRect.set(0, 0, source.width, source.height)
+            workDstRect.set(0, 0, width, height)
+            canvas.drawBitmap(source, workSrcRect, workDstRect, workScalePaint)
+            return bmp
+        }
+
+        fun obtainSmallScaled(source: Bitmap, width: Int, height: Int): Bitmap {
+            var bmp = smallWorkBitmap
+            var canvas = smallWorkCanvas
+            if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                canvas = Canvas(bmp)
+                smallWorkBitmap = bmp
+                smallWorkCanvas = canvas
+            } else if (canvas == null) {
+                canvas = Canvas(bmp)
+                smallWorkCanvas = canvas
+            }
+            workSrcRect.set(0, 0, source.width, source.height)
+            workDstRect.set(0, 0, width, height)
+            canvas.drawBitmap(source, workSrcRect, workDstRect, workScalePaint)
+            return bmp
+        }
+
+        fun obtainEyeWorkScaled(source: Bitmap, width: Int, height: Int): Bitmap {
+            var bmp = eyeWorkBitmap
+            var canvas = eyeWorkCanvas
+            if (bmp == null || bmp.isRecycled || bmp.width != width || bmp.height != height) {
+                if (bmp != null && !bmp.isRecycled) bmp.recycle()
+                bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                canvas = Canvas(bmp)
+                eyeWorkBitmap = bmp
+                eyeWorkCanvas = canvas
+            } else if (canvas == null) {
+                canvas = Canvas(bmp)
+                eyeWorkCanvas = canvas
+            }
+            workSrcRect.set(0, 0, source.width, source.height)
+            workDstRect.set(0, 0, width, height)
+            canvas.drawBitmap(source, workSrcRect, workDstRect, workScalePaint)
+            return bmp
+        }
+    }
+
+    private val bufferPoolThreadLocal = ThreadLocal.withInitial { RenderBufferPool() }
+
+    private fun acquirePool(): RenderBufferPool = bufferPoolThreadLocal.get()!!
 
     fun computeBlurRadiusPx(intensity: Float): Float {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
@@ -476,6 +733,7 @@ object BlurRenderer {
             referenceGaussianStyle = referenceGaussianStyle,
             target = target
         )
+        val pool = acquirePool()
         val eyeBarSpecs = if (target == BlurTarget.EYES_ONLY) mutableListOf<EyeBarSpec>() else null
         val combinedMask = buildSoftAlphaMask(
             width = width,
@@ -486,13 +744,14 @@ object BlurRenderer {
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             faceMaskShape = faceMaskShape,
             trackedAnglesDeg = trackedAnglesDeg,
-            outEyeBars = eyeBarSpecs
+            outEyeBars = eyeBarSpecs,
+            pool = pool
         )
 
         val pixelCount = width * height
-        val srcPixels = IntArray(pixelCount)
-        val styledPixels = IntArray(pixelCount)
-        val maskPixels = IntArray(pixelCount)
+        val srcPixels = pool.acquireSrcPixels(pixelCount)
+        val styledPixels = pool.acquireStyledPixels(pixelCount)
+        val maskPixels = pool.acquireMaskPixels(pixelCount)
 
         safeSource.getPixels(srcPixels, 0, width, 0, 0, width, height)
         styledLayer.getPixels(styledPixels, 0, width, 0, 0, width, height)
@@ -525,7 +784,7 @@ object BlurRenderer {
 
         if (!eyeBarSpecs.isNullOrEmpty() && style == BlurStyle.GAUSSIAN) {
             val resultCanvas = Canvas(result)
-            val glowScratch = FeatheredDrawScratch()
+            val glowScratch = pool.featherScratch
             for (spec in eyeBarSpecs) {
                 drawEyeBandLuminousGlow(
                     canvas = resultCanvas,
@@ -539,7 +798,6 @@ object BlurRenderer {
         }
 
         styledLayer.recycle()
-        combinedMask.recycle()
         if (safeSource !== source) safeSource.recycle()
 
         return result
@@ -589,6 +847,7 @@ object BlurRenderer {
             target = target
         )
 
+        val pool = acquirePool()
         val eyeBarSpecs = if (target == BlurTarget.EYES_ONLY) mutableListOf<EyeBarSpec>() else null
         val combinedMask = buildSoftAlphaMask(
             width = width,
@@ -599,12 +858,13 @@ object BlurRenderer {
             tightFacialFeaturesOnly = tightFacialFeaturesOnly,
             faceMaskShape = faceMaskShape,
             trackedAnglesDeg = trackedAnglesDeg,
-            outEyeBars = eyeBarSpecs
+            outEyeBars = eyeBarSpecs,
+            pool = pool
         )
 
         val pixelCount = width * height
-        val styledPixels = IntArray(pixelCount)
-        val maskPixels = IntArray(pixelCount)
+        val styledPixels = pool.acquireStyledPixels(pixelCount)
+        val maskPixels = pool.acquireMaskPixels(pixelCount)
         styledLayer.getPixels(styledPixels, 0, width, 0, 0, width, height)
         combinedMask.getPixels(maskPixels, 0, width, 0, 0, width, height)
 
@@ -625,7 +885,7 @@ object BlurRenderer {
 
         if (!eyeBarSpecs.isNullOrEmpty() && style == BlurStyle.GAUSSIAN) {
             val overlayCanvas = Canvas(overlay)
-            val glowScratch = FeatheredDrawScratch()
+            val glowScratch = pool.featherScratch
             for (spec in eyeBarSpecs) {
                 drawEyeBandLuminousGlow(
                     canvas = overlayCanvas,
@@ -639,7 +899,6 @@ object BlurRenderer {
         }
 
         if (ownStyledLayer) styledLayer.recycle()
-        combinedMask.recycle()
 
         return overlay
     }
@@ -657,12 +916,14 @@ object BlurRenderer {
             FaceMaskShape.STANDARD_CONTOUR
         },
         trackedAnglesDeg: List<Float> = emptyList(),
-        outEyeBars: MutableList<EyeBarSpec>? = null
+        outEyeBars: MutableList<EyeBarSpec>? = null,
+        pool: RenderBufferPool = acquirePool()
     ): Bitmap {
-        val combinedMask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val maskCanvas = Canvas(combinedMask)
-        val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val scratch = FeatheredDrawScratch()
+        val (combinedMask, maskCanvas) = pool.obtainMaskBitmapAndCanvas(width, height)
+        val scratch = pool.featherScratch
+        val maskPaint = scratch.maskPaint
+        val renderedMaskBlobs = pool.maskBlobRects
+        renderedMaskBlobs.clear()
 
         val regionsToRender: List<DetectedFaceRegion> = if (detection.faceRegions.isNotEmpty()) {
             detection.faceRegions
@@ -691,6 +952,7 @@ object BlurRenderer {
                         (normBlob.right * width).coerceIn(0f, width.toFloat()),
                         (normBlob.bottom * height).coerceIn(0f, height.toFloat())
                     )
+                    renderedMaskBlobs.add(pixelBlob)
                     if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
                         drawSquareBoxMask(maskCanvas, pixelBlob, scratch)
                     } else {
@@ -755,9 +1017,10 @@ object BlurRenderer {
                 }
             }
             BlurTarget.FULL_PERSON -> {
-                if (maskBmp == null) {
-                    for (region in regionsToRender) {
-                        if (region.isFullBodyFallback) {
+                // Unified face + body protection: draw detected faces even when maskBmp exists so partial head segmentation never leaves faces clear.
+                for (region in regionsToRender) {
+                    if (region.isFullBodyFallback) {
+                        if (maskBmp == null || renderedMaskBlobs.isEmpty()) {
                             if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
                                 drawSquareBoxMask(maskCanvas, region.bounds, scratch)
                             } else {
@@ -772,9 +1035,9 @@ object BlurRenderer {
                                     cornerRatio = 0.30f
                                 )
                             }
-                        } else {
-                            drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
                         }
+                    } else {
+                        drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
                     }
                 }
             }
@@ -796,7 +1059,7 @@ object BlurRenderer {
         }
 
         val fullPersonMaskRendered = includePersonMask && maskBmp != null && detection.personCoveragePercent >= 2
-        if (trackedNormalizedRegions.isNotEmpty() && !fullPersonMaskRendered) {
+        if (trackedNormalizedRegions.isNotEmpty()) {
             for ((idx, normRect) in trackedNormalizedRegions.withIndex()) {
                 val angleDeg = trackedAnglesDeg.getOrElse(idx) { 0f }.coerceIn(-55f, 55f)
                 val pixelRect = RectF(
@@ -826,7 +1089,18 @@ object BlurRenderer {
                     val interArea = max(0f, interR - interL) * max(0f, interB - interT)
                     interArea / pixelArea >= 0.25f
                 }
-                if (coveredByFaceRegion || coveredByLimb) continue
+                val coveredByMaskBlob = fullPersonMaskRendered && (
+                    renderedMaskBlobs.isEmpty() || renderedMaskBlobs.any { blob ->
+                        val interL = max(blob.left, pixelRect.left)
+                        val interT = max(blob.top, pixelRect.top)
+                        val interR = min(blob.right, pixelRect.right)
+                        val interB = min(blob.bottom, pixelRect.bottom)
+                        val interArea = max(0f, interR - interL) * max(0f, interB - interT)
+                        val blobArea = (blob.width() * blob.height()).coerceAtLeast(1f)
+                        interArea / min(blobArea, pixelArea) >= 0.25f
+                    }
+                )
+                if (coveredByFaceRegion || coveredByLimb || coveredByMaskBlob) continue
                 if (target == BlurTarget.EYES_ONLY) {
                     if (pixelRect.height() >= pixelRect.width() * 1.85f) {
                         drawFeatheredRoundedRect(
@@ -1101,32 +1375,9 @@ object BlurRenderer {
         hStops[10] = 1f - hStops[1]
         hStops[11] = 1f
 
-        val hColors = intArrayOf(
-            Color.TRANSPARENT,
-            Color.argb(16, 255, 255, 255),
-            Color.argb(58, 255, 255, 255),
-            Color.argb(126, 255, 255, 255),
-            Color.argb(196, 255, 255, 255),
-            Color.WHITE,
-            Color.WHITE,
-            Color.argb(196, 255, 255, 255),
-            Color.argb(126, 255, 255, 255),
-            Color.argb(58, 255, 255, 255),
-            Color.argb(16, 255, 255, 255),
-            Color.TRANSPARENT
-        )
-
-        val vColors = intArrayOf(
-            Color.TRANSPARENT,
-            Color.argb(62, 255, 255, 255),
-            Color.argb(182, 255, 255, 255),
-            Color.WHITE,
-            Color.WHITE,
-            Color.argb(182, 255, 255, 255),
-            Color.argb(62, 255, 255, 255),
-            Color.TRANSPARENT
-        )
-        val vStops = floatArrayOf(0f, 0.08f, 0.16f, 0.27f, 0.73f, 0.84f, 0.92f, 1f)
+        val hColors = scratch.eyeHorizColors
+        val vColors = scratch.eyeVertColors
+        val vStops = scratch.eyeVertStops
 
         canvas.save()
         canvas.translate(cx, cy)
@@ -1185,33 +1436,26 @@ object BlurRenderer {
         val coreFrac = (spec.coreHalfW / outerHw).coerceIn(0.45f, 0.85f)
         val leftWingMid = (0.5f - 0.5f * (coreFrac + (1f - coreFrac) * 0.55f)).coerceIn(0.04f, 0.42f)
         val leftCoreEdge = (0.5f - 0.5f * coreFrac * 0.82f).coerceIn(leftWingMid + 0.02f, 0.46f)
-        val hGlowStops = floatArrayOf(
-            0f,
-            leftWingMid,
-            leftCoreEdge,
-            0.5f,
-            1f - leftCoreEdge,
-            1f - leftWingMid,
-            1f
-        )
-        val hGlowColors = intArrayOf(
-            Color.argb(0, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(wingAlpha, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(midAlpha, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(peakAlpha, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(midAlpha, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(wingAlpha, glowRgbR, glowRgbG, glowRgbB),
-            Color.argb(0, glowRgbR, glowRgbG, glowRgbB)
-        )
-        val vGlowMaskColors = intArrayOf(
-            Color.TRANSPARENT,
-            Color.argb(90, 255, 255, 255),
-            Color.WHITE,
-            Color.WHITE,
-            Color.argb(90, 255, 255, 255),
-            Color.TRANSPARENT
-        )
-        val vGlowMaskStops = floatArrayOf(0f, 0.16f, 0.34f, 0.66f, 0.84f, 1f)
+        val hGlowStops = scratch.eyeGlowHorizStops
+        hGlowStops[0] = 0f
+        hGlowStops[1] = leftWingMid
+        hGlowStops[2] = leftCoreEdge
+        hGlowStops[3] = 0.5f
+        hGlowStops[4] = 1f - leftCoreEdge
+        hGlowStops[5] = 1f - leftWingMid
+        hGlowStops[6] = 1f
+
+        val hGlowColors = scratch.eyeGlowHorizColors
+        hGlowColors[0] = Color.argb(0, glowRgbR, glowRgbG, glowRgbB)
+        hGlowColors[1] = Color.argb(wingAlpha, glowRgbR, glowRgbG, glowRgbB)
+        hGlowColors[2] = Color.argb(midAlpha, glowRgbR, glowRgbG, glowRgbB)
+        hGlowColors[3] = Color.argb(peakAlpha, glowRgbR, glowRgbG, glowRgbB)
+        hGlowColors[4] = hGlowColors[2]
+        hGlowColors[5] = hGlowColors[1]
+        hGlowColors[6] = hGlowColors[0]
+
+        val vGlowMaskColors = scratch.eyeGlowVertMaskColors
+        val vGlowMaskStops = scratch.eyeGlowVertMaskStops
 
         canvas.save()
         canvas.translate(spec.cx, spec.cy)
@@ -1634,21 +1878,19 @@ object BlurRenderer {
             canvas.drawRect(-innerW, -innerH, innerW, innerH, paint)
         }
 
-        val edgeColorsInward = intArrayOf(
-            Color.TRANSPARENT,
-            Color.argb(118, 255, 255, 255),
-            Color.argb(228, 255, 255, 255),
-            Color.WHITE
-        )
-        val edgeStopsInward = floatArrayOf(0f, 1f - mid2, 1f - mid1, 1f - solidRatio)
+        val edgeColorsInward = scratch.edgeColorsInward
+        val edgeStopsInward = scratch.edgeStopsInward
+        edgeStopsInward[0] = 0f
+        edgeStopsInward[1] = 1f - mid2
+        edgeStopsInward[2] = 1f - mid1
+        edgeStopsInward[3] = 1f - solidRatio
 
-        val edgeColorsOutward = intArrayOf(
-            Color.WHITE,
-            Color.argb(228, 255, 255, 255),
-            Color.argb(118, 255, 255, 255),
-            Color.TRANSPARENT
-        )
-        val edgeStopsOutward = floatArrayOf(solidRatio, mid1, mid2, 1f)
+        val edgeColorsOutward = scratch.edgeColorsOutward
+        val edgeStopsOutward = scratch.edgeStopsOutward
+        edgeStopsOutward[0] = solidRatio
+        edgeStopsOutward[1] = mid1
+        edgeStopsOutward[2] = mid2
+        edgeStopsOutward[3] = 1f
 
         // 2. Straight feathered edges
         if (innerW > 0.2f) {
@@ -1667,14 +1909,13 @@ object BlurRenderer {
         }
 
         // 3. Four C1-matched rounded corners
-        val cornerColors = intArrayOf(
-            Color.WHITE,
-            Color.WHITE,
-            Color.argb(228, 255, 255, 255),
-            Color.argb(118, 255, 255, 255),
-            Color.TRANSPARENT
-        )
-        val cornerStops = floatArrayOf(0f, solidRatio, mid1, mid2, 1f)
+        val cornerColors = scratch.cornerColors
+        val cornerStops = scratch.cornerStops
+        cornerStops[0] = 0f
+        cornerStops[1] = solidRatio
+        cornerStops[2] = mid1
+        cornerStops[3] = mid2
+        cornerStops[4] = 1f
 
         paint.shader = RadialGradient(-innerW, -innerH, cr, cornerColors, cornerStops, Shader.TileMode.CLAMP)
         canvas.drawRect(-safeHw, -safeHh, -innerW, -innerH, paint)
@@ -1691,13 +1932,14 @@ object BlurRenderer {
         canvas.restore()
     }
 
-    private fun applyGrayscaleInPlace(bitmap: Bitmap) {
+    private fun applyGrayscaleInPlace(bitmap: Bitmap, pool: RenderBufferPool = acquirePool()) {
         val w = bitmap.width
         val h = bitmap.height
+        val count = w * h
         if (w <= 0 || h <= 0) return
-        val pixels = IntArray(w * h)
+        val pixels = pool.acquireGrayPixels(count)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        for (i in pixels.indices) {
+        for (i in 0 until count) {
             val c = pixels[i]
             val a = (c ushr 24) and 0xFF
             val r = (c ushr 16) and 0xFF
@@ -1715,6 +1957,7 @@ object BlurRenderer {
         grayscale: Boolean = false,
         referenceGaussianStyle: Boolean = true
     ): Bitmap {
+        val pool = acquirePool()
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
         val srcW = source.width.coerceAtLeast(1)
         val srcH = source.height.coerceAtLeast(1)
@@ -1722,12 +1965,14 @@ object BlurRenderer {
             source = source,
             intensity = intensity,
             grayscale = grayscale,
-            referenceGaussianStyle = referenceGaussianStyle
+            referenceGaussianStyle = referenceGaussianStyle,
+            pool = pool
         )
 
-        val upscaled = Bitmap.createScaledBitmap(finalSmall, srcW, srcH, true)
-        if (upscaled !== finalSmall) {
-            finalSmall.recycle()
+        val upscaled = if (finalSmall.width == srcW && finalSmall.height == srcH) {
+            finalSmall.copy(Bitmap.Config.ARGB_8888, true)
+        } else {
+            Bitmap.createScaledBitmap(finalSmall, srcW, srcH, true)
         }
 
         val mutableResult = if (upscaled.isMutable) upscaled else upscaled.copy(Bitmap.Config.ARGB_8888, true).also {
@@ -1749,7 +1994,8 @@ object BlurRenderer {
         source: Bitmap,
         intensity: Float,
         grayscale: Boolean,
-        referenceGaussianStyle: Boolean
+        referenceGaussianStyle: Boolean,
+        pool: RenderBufferPool = acquirePool()
     ): Bitmap {
         val norm = ((intensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
         val srcW = source.width.coerceAtLeast(1)
@@ -1776,15 +2022,12 @@ object BlurRenderer {
         val stage1 = if (max(srcW, srcH) > 280 && workRatio < 0.50f) {
             val midW = max(smallW, (srcW * 0.55f).roundToInt())
             val midH = max(smallH, (srcH * 0.55f).roundToInt())
-            Bitmap.createScaledBitmap(source, midW, midH, true)
+            pool.obtainStage1Scaled(source, midW, midH)
         } else {
             source
         }
 
-        val small = Bitmap.createScaledBitmap(stage1, smallW, smallH, true)
-        if (stage1 !== source && stage1 !== small) {
-            stage1.recycle()
-        }
+        val small = pool.obtainSmallScaled(stage1, smallW, smallH)
 
         val smallMinor = min(smallW, smallH).toFloat()
         val radiusFraction = if (referenceGaussianStyle) {
@@ -1794,22 +2037,16 @@ object BlurRenderer {
         }
         val passRadius = (smallMinor * radiusFraction).roundToInt().coerceIn(2, 20)
 
-        val pass1 = stackBlur(small, passRadius)
-        if (pass1 !== small) small.recycle()
-        val pass2 = stackBlur(pass1, max(2, (passRadius * 0.75f).roundToInt()))
-        if (pass2 !== pass1) pass1.recycle()
-        val finalSmall = if (norm >= 0.40f) {
-            val pass3 = stackBlur(pass2, max(2, (passRadius * 0.55f).roundToInt()))
-            if (pass3 !== pass2) pass2.recycle()
-            pass3
-        } else {
-            pass2
+        stackBlurInPlace(small, passRadius, pool)
+        stackBlurInPlace(small, max(2, (passRadius * 0.75f).roundToInt()), pool)
+        if (norm >= 0.40f) {
+            stackBlurInPlace(small, max(2, (passRadius * 0.55f).roundToInt()), pool)
         }
 
-        if (grayscale && finalSmall.isMutable) {
-            applyGrayscaleInPlace(finalSmall)
+        if (grayscale) {
+            applyGrayscaleInPlace(small, pool)
         }
-        return finalSmall
+        return small
     }
 
     /**
@@ -1822,6 +2059,7 @@ object BlurRenderer {
         intensity: Float,
         grayscale: Boolean = false
     ): Bitmap {
+        val pool = acquirePool()
         val srcW = source.width.coerceAtLeast(1)
         val srcH = source.height.coerceAtLeast(1)
         val clampedIntensity = intensity.coerceAtLeast(0.84f)
@@ -1831,25 +2069,23 @@ object BlurRenderer {
             source = source,
             intensity = clampedIntensity,
             grayscale = grayscale,
-            referenceGaussianStyle = true
+            referenceGaussianStyle = true,
+            pool = pool
         )
         val workTargetW = if (max(srcW, srcH) <= 260) srcW else max(smallWork.width, min(srcW, (srcW * 0.45f).roundToInt()))
         val workTargetH = if (max(srcW, srcH) <= 260) srcH else max(smallWork.height, min(srcH, (srcH * 0.45f).roundToInt()))
         val work = if (smallWork.width == workTargetW && smallWork.height == workTargetH) {
-            if (smallWork.isMutable) smallWork else smallWork.copy(Bitmap.Config.ARGB_8888, true).also { smallWork.recycle() }
+            smallWork
         } else {
-            Bitmap.createScaledBitmap(smallWork, workTargetW, workTargetH, true).also {
-                if (it !== smallWork) smallWork.recycle()
-            }.let { scaled ->
-                if (scaled.isMutable) scaled else scaled.copy(Bitmap.Config.ARGB_8888, true).also { scaled.recycle() }
-            }
+            pool.obtainEyeWorkScaled(smallWork, workTargetW, workTargetH)
         }
 
         val w = work.width.coerceAtLeast(1)
         val h = work.height.coerceAtLeast(1)
-        val pixels = IntArray(w * h)
+        val count = w * h
+        val pixels = pool.acquireEyePixels(count)
         work.getPixels(pixels, 0, w, 0, 0, w, h)
-        val blurred = IntArray(w * h)
+        val blurred = pool.acquireEyeBlurredPixels(count)
         val maxStepPx = (w * (0.028f + norm * 0.032f)).roundToInt().coerceIn(3, 28)
         val step1 = (maxStepPx * 0.25f).roundToInt().coerceAtLeast(1)
         val step2 = (maxStepPx * 0.50f).roundToInt().coerceAtLeast(step1 + 1)
@@ -1899,10 +2135,10 @@ object BlurRenderer {
             }
         }
         work.setPixels(blurred, 0, w, 0, 0, w, h)
-        if (w == srcW && h == srcH) return work
-        return Bitmap.createScaledBitmap(work, srcW, srcH, true).also {
-            if (it !== work) work.recycle()
+        if (w == srcW && h == srcH) {
+            return work.copy(Bitmap.Config.ARGB_8888, true)
         }
+        return Bitmap.createScaledBitmap(work, srcW, srcH, true)
     }
 
     private fun createPixelatedBitmap(source: Bitmap, intensity: Float, grayscale: Boolean = false): Bitmap {
@@ -1950,22 +2186,21 @@ object BlurRenderer {
         return layer
     }
 
-    private fun stackBlur(sentBitmap: Bitmap, radius: Int): Bitmap {
-        if (radius < 1 || sentBitmap.width < 1 || sentBitmap.height < 1) return sentBitmap
-        val bitmap = sentBitmap.copy(Bitmap.Config.ARGB_8888, true)
+    private fun stackBlurInPlace(bitmap: Bitmap, radius: Int, pool: RenderBufferPool) {
+        if (radius < 1 || bitmap.width < 1 || bitmap.height < 1 || !bitmap.isMutable) return
         val w = bitmap.width
         val h = bitmap.height
-        val pix = IntArray(w * h)
+        val wh = w * h
+        val pix = pool.acquireStackPix(wh)
         bitmap.getPixels(pix, 0, w, 0, 0, w, h)
 
         val wm = w - 1
         val hm = h - 1
-        val wh = w * h
         val div = radius + radius + 1
 
-        val r = IntArray(wh)
-        val g = IntArray(wh)
-        val b = IntArray(wh)
+        val r = pool.acquireStackR(wh)
+        val g = pool.acquireStackG(wh)
+        val b = pool.acquireStackB(wh)
         var rsum: Int
         var gsum: Int
         var bsum: Int
@@ -1976,21 +2211,16 @@ object BlurRenderer {
         var yp: Int
         var yi: Int
         var yw: Int
-        val vmin = IntArray(max(w, h))
+        val vmin = pool.acquireStackVmin(max(w, h))
 
         var divsum = (div + 1) shr 1
         divsum *= divsum
-        val dv = IntArray(256 * divsum)
-        i = 0
-        while (i < 256 * divsum) {
-            dv[i] = i / divsum
-            i++
-        }
+        val dv = pool.acquireStackDv(divsum)
 
         yi = 0
         yw = 0
 
-        val stack = Array(div) { IntArray(3) }
+        val stack = pool.acquireStackMatrix(div)
         var stackpointer: Int
         var stackstart: Int
         var sir: IntArray
@@ -2178,6 +2408,5 @@ object BlurRenderer {
         }
 
         bitmap.setPixels(pix, 0, w, 0, 0, w, h)
-        return bitmap
     }
 }

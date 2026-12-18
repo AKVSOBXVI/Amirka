@@ -1283,7 +1283,8 @@ class GhaddViewModel(
                     predictedAngles = predictedAngles,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    leadScale = leadScale
+                    leadScale = leadScale,
+                    blurTarget = activeSettings.blurTarget
                 )
 
                 val reuseStaticCameraOverlay = !settingsChanged &&
@@ -1407,8 +1408,8 @@ class GhaddViewModel(
                 var effectiveCaptureNanos = captureNanos
                 if (capturedFrameTsMs >= 0L) {
                     val soughtOrLooped = prevTsMs >= 0L && (
-                        capturedFrameTsMs + 220L < prevTsMs ||
-                            kotlin.math.abs(capturedFrameTsMs - prevTsMs) > 900L
+                        capturedFrameTsMs + 250L < prevTsMs ||
+                            (capturedFrameTsMs - prevTsMs) > 2800L
                         )
                     if (soughtOrLooped) {
                         // Video looped or sought: immediately clear stale tracks & re-anchor clock
@@ -1706,7 +1707,8 @@ class GhaddViewModel(
                     predictedAngles = predictedLiveAngles,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    leadScale = leadScale
+                    leadScale = leadScale,
+                    blurTarget = activeSettings.blurTarget
                 )
 
                 val reuseStaticVideoOverlay = !liveSettingsChanged &&

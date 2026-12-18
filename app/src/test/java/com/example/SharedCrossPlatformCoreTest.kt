@@ -479,4 +479,71 @@ class SharedCrossPlatformCoreTest {
         assertTrue("Monotonic forward chase expected (${atDisplay1.dxNorm} > ${atDisplay0.dxNorm})", atDisplay1.dxNorm > atDisplay0.dxNorm)
         assertTrue("Monotonic forward chase expected (${atDisplay2.dxNorm} > ${atDisplay1.dxNorm})", atDisplay2.dxNorm > atDisplay1.dxNorm)
     }
+
+    @Test
+    fun temporalGenderStabilizerMaintainsIdentityAcrossContinuousMovementWithoutTrackingId() {
+        val stabilizer = SharedTemporalGenderStabilizer(historySize = 5)
+        // Confirm FEMALE across steps 0..4 while moving continuously >25% of frame width without trackingId
+        for (step in 0..4) {
+            val left = 0.10f + step * 0.03f
+            val out = stabilizer.stabilize(
+                SharedFaceCandidate(
+                    trackingId = null,
+                    bounds = NormRect(left, 0.20f, left + 0.12f, 0.42f),
+                    gender = SharedGender.FEMALE,
+                    femaleConfidence = 0.91f
+                ),
+                indexFallback = 0
+            )
+            assertEquals(SharedGender.FEMALE, out.gender)
+        }
+        // Steps 5..8 continue moving past multiple spatial bucket boundaries with transient UNKNOWN/noisy frame
+        for (step in 5..8) {
+            val left = 0.10f + step * 0.03f
+            val rawGender = if (step == 6) SharedGender.MALE else SharedGender.UNKNOWN
+            val rawConf = if (step == 6) 0.22f else 0.50f
+            val out = stabilizer.stabilize(
+                SharedFaceCandidate(
+                    trackingId = null,
+                    bounds = NormRect(left, 0.20f, left + 0.12f, 0.42f),
+                    gender = rawGender,
+                    femaleConfidence = rawConf
+                ),
+                indexFallback = 0
+            )
+            assertEquals(
+                "Null-trackingId person moving smoothly across frame must keep FEMALE lock at step $step",
+                SharedGender.FEMALE,
+                out.gender
+            )
+        }
+    }
+
+    @Test
+    fun contextualSceneDiffDoesNotTriggerFalseSceneCutOnGentleExposureOrCameraPan() {
+        val detector = SharedSceneChangeDetector(staticThreshold = 3.5f, sceneCutThreshold = 26.0f)
+        val g = 12
+        val total = g * g
+        val base = com.example.shared.SharedContextualSignature(
+            gridSize = g,
+            luma = IntArray(total) { 128 },
+            chromaRG = IntArray(total) { 10 },
+            chromaBY = IntArray(total) { -6 }
+        )
+        detector.analyzeContextualDiff(base, emptyList())
+
+        // Mild global exposure/white-balance drift (< 1.25 * 26 = 32.5) must NOT trigger SCENE_CUT
+        val wbShift = com.example.shared.SharedContextualSignature(
+            gridSize = g,
+            luma = IntArray(total) { 134 },
+            chromaRG = IntArray(total) { 29 },
+            chromaBY = IntArray(total) { 12 }
+        )
+        val diff = detector.analyzeContextualDiff(wbShift, emptyList())
+        assertTrue(
+            "Gentle exposure/white-balance shift must not wipe tracks with SCENE_CUT, got ${diff.changeType}",
+            diff.changeType != SharedSceneChange.SCENE_CUT
+        )
+    }
 }
+
