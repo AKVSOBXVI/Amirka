@@ -569,7 +569,7 @@ class ScreenShieldService : Service() {
                             target = activeSettings.blurTarget,
                             frameWidth = frameBitmap.width,
                             frameHeight = frameBitmap.height,
-                            allowSilhouetteFallback = true
+                            allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
                         )
 
                         if (isProvisional && extracted.normalizedBounds.isEmpty()) {
@@ -608,7 +608,7 @@ class ScreenShieldService : Service() {
                             pending.activeRegionsSnapshot.isNotEmpty() &&
                             !isFullSceneCut &&
                             rejectedNormBounds.isEmpty() &&
-                            pending.backgroundScrollDelta < 12f
+                            pending.backgroundScrollDelta < 18f
                         ) {
                             haloTracker.trackViaHalo(
                                 bitmap = frameBitmap,
@@ -813,7 +813,7 @@ class ScreenShieldService : Service() {
                         powerProfile = activeSettings.powerProfile,
                         streamMode = true,
                         personFilter = activeSettings.personFilter,
-                        silhouetteFallbackWhenNoFaces = true,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                         occludedNormalizedRegions = pending.activeRegionsSnapshot,
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
@@ -2360,7 +2360,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 angleDeg = angle,
                 scratch = renderScratch,
                 contourPoints = screenContour,
-                useSquareBoxMask = !isBandMode
+                useSquareBoxMask = false
             )
         }
     }

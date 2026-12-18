@@ -12,6 +12,7 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import com.example.domain.model.AppSettings
+import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.StrictPersonFilterEngine
@@ -291,7 +292,7 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = true,
+                            silhouetteFallbackWhenNoFaces = settings.blurTarget != BlurTarget.EYES_ONLY,
                             occludedNormalizedRegions = lastPredictedRects,
                             aiObservationLevel = settings.aiObservationLevel,
                             confidenceThreshold = settings.confidenceThreshold,
@@ -364,7 +365,7 @@ object VideoProcessor {
                             target = settings.blurTarget,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            allowSilhouetteFallback = true
+                            allowSilhouetteFallback = settings.blurTarget != BlurTarget.EYES_ONLY
                         )
                         val normalizedDetections = extracted.normalizedBounds
                         val rejectedNorm = if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&

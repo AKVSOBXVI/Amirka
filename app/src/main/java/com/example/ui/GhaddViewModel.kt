@@ -473,7 +473,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = false,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
+                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
                     immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
@@ -551,7 +551,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = false,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
+                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
                     immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
@@ -634,7 +634,7 @@ class GhaddViewModel(
             powerProfile = activeSettings.powerProfile,
             streamMode = false,
             personFilter = personFilter,
-            silhouetteFallbackWhenNoFaces = true,
+            silhouetteFallbackWhenNoFaces = target != BlurTarget.EYES_ONLY,
             aiObservationLevel = aiObservationLevel,
             confidenceThreshold = confidenceThreshold,
             immediateClearOnAbsence = immediateClearOnAbsence,
@@ -1230,7 +1230,7 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    allowSilhouetteFallback = true
+                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForCameraEviction.isNotEmpty()) {
@@ -1423,7 +1423,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
+                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                     occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
@@ -1713,7 +1713,7 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    allowSilhouetteFallback = true
+                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForLiveEviction.isNotEmpty()) {
@@ -1901,7 +1901,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
+                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                     occludedNormalizedRegions = _liveVideoRegions.value,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
@@ -2028,7 +2028,7 @@ class GhaddViewModel(
                     powerProfile = activeSettings.powerProfile,
                     streamMode = true,
                     personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = true,
+                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
                     occludedNormalizedRegions = lastBrowserNormalizedRegions,
                     aiObservationLevel = activeSettings.aiObservationLevel,
                     confidenceThreshold = activeSettings.confidenceThreshold,
@@ -2042,7 +2042,7 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = snapshotBitmap.width,
                     frameHeight = snapshotBitmap.height,
-                    allowSilhouetteFallback = true
+                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNormBrowser = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && result.rejectedFaceBounds.isNotEmpty()) {

@@ -2814,7 +2814,7 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
-    fun fullBodyFallbackWomanCoversEntireBodyEvenInEyesOnlyOrFullFaceTargets() {
+    fun fullBodyFallbackWomanCoversEntireBodyOnlyInFullPersonAndRespectsStrictModeRouting() {
         val w = 240
         val h = 360
         val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
@@ -2837,6 +2837,7 @@ class PersonTrackingAndBlurTest {
             faceRegions = listOf(fallbackRegion)
         )
 
+        // Strict EYES_ONLY must reject full-body fallback completely
         val extractedEyes = PersonMotionTracker.extractTargetBounds(
             result = detection,
             target = BlurTarget.EYES_ONLY,
@@ -2844,23 +2845,41 @@ class PersonTrackingAndBlurTest {
             frameHeight = h,
             allowSilhouetteFallback = true
         )
-        assertEquals(1, extractedEyes.normalizedBounds.size)
-        val norm = extractedEyes.normalizedBounds[0]
-        // Full-body fallback MUST keep full height (~0.80) rather than slicing to a thin eye/chest band
-        assertTrue("Expected full body height >= 0.75, got ${norm.height()}", norm.height() >= 0.75f)
+        assertTrue("EYES_ONLY must not emit full-body fallback", extractedEyes.normalizedBounds.isEmpty())
 
-        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+        // FULL_PERSON covers entire body from head to toe
+        val extractedBody = PersonMotionTracker.extractTargetBounds(
+            result = detection,
+            target = BlurTarget.FULL_PERSON,
+            frameWidth = w,
+            frameHeight = h,
+            allowSilhouetteFallback = true
+        )
+        assertEquals(1, extractedBody.normalizedBounds.size)
+        val normBody = extractedBody.normalizedBounds[0]
+        assertTrue("Expected full body height >= 0.75 in FULL_PERSON, got ${normBody.height()}", normBody.height() >= 0.75f)
+
+        val bodyOverlay = BlurRenderer.renderSelectiveOverlayOnly(
             source = source,
             detection = detection,
             style = BlurStyle.GAUSSIAN,
-            target = BlurTarget.EYES_ONLY,
+            target = BlurTarget.FULL_PERSON,
             intensity = 0.90f
         )!!
-        // Both upper body (head/shoulders) and lower body inside bodyRect are blurred
-        assertTrue(Color.alpha(overlay.getPixel(120, 95)) >= 210)
-        assertTrue(Color.alpha(overlay.getPixel(120, 260)) >= 210)
-        // Surrounding background stays clear
-        assertEquals(0, Color.alpha(overlay.getPixel(15, 180)))
+        assertTrue(Color.alpha(bodyOverlay.getPixel(120, 95)) >= 210)
+        assertTrue(Color.alpha(bodyOverlay.getPixel(120, 260)) >= 210)
+        assertEquals(0, Color.alpha(bodyOverlay.getPixel(15, 180)))
+
+        // FULL_FACE clamps strictly to upper head only
+        val faceOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f
+        )!!
+        assertTrue(Color.alpha(faceOverlay.getPixel(120, 80)) >= 180)
+        assertEquals(0, Color.alpha(faceOverlay.getPixel(120, 260)))
     }
 
     @Test
@@ -5013,5 +5032,182 @@ class PersonTrackingAndBlurTest {
         val catchupRatio = (fastJump.bounds.left - microJitter.bounds.left) / (0.482f - microJitter.bounds.left)
         assertTrue("Fast motion must switch to low-damping immediate catchup (>=0.88), got $catchupRatio", catchupRatio >= 0.88f)
     }
+
+    @Test
+    fun strictFullFaceModeBlursOnlyFaceAndNeverFallsOntoLowerBody() {
+        val w = 240
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(218, 178, 152))
+        }
+        // Lower-body-only segmentation mask that omits the head completely
+        val lowerBodyMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(lowerBodyMask).drawRect(80f, 118f, 160f, 232f, Paint().apply { color = Color.WHITE })
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 901,
+            bounds = RectF(92f, 34f, 148f, 94f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.96f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = lowerBodyMask,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 22,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f
+        )!!
+        assertTrue("Face center must be blurred in FULL_FACE", Color.alpha(overlay.getPixel(120, 64)) >= 210)
+        assertEquals("Lower torso must stay completely clear in FULL_FACE", 0, Color.alpha(overlay.getPixel(120, 175)))
+        assertEquals("Legs must stay completely clear in FULL_FACE", 0, Color.alpha(overlay.getPixel(120, 218)))
+
+        // Even if a full-body fallback region leaks in, FULL_FACE must clamp to upper head only
+        val fallbackRegion = DetectedFaceRegion(
+            trackingId = null,
+            bounds = RectF(80f, 30f, 160f, 230f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.92f,
+            isFullBodyFallback = true
+        )
+        val fallbackDetection = DetectionMaskResult(
+            maskBitmap = lowerBodyMask,
+            faceBounds = listOf(fallbackRegion.bounds),
+            personCoveragePercent = 24,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(fallbackRegion)
+        )
+        val extracted = PersonMotionTracker.extractTargetBounds(
+            result = fallbackDetection,
+            target = BlurTarget.FULL_FACE,
+            frameWidth = w,
+            frameHeight = h,
+            allowSilhouetteFallback = true
+        )
+        assertEquals(1, extracted.normalizedBounds.size)
+        assertTrue(
+            "FULL_FACE fallback must stay on upper head (bottom <= 0.48), got ${extracted.normalizedBounds.first().bottom}",
+            extracted.normalizedBounds.first().bottom <= 0.48f
+        )
+        val fallbackOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = fallbackDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.90f
+        )!!
+        assertTrue("Upper head must be blurred on FULL_FACE fallback", Color.alpha(fallbackOverlay.getPixel(120, 62)) >= 180)
+        assertEquals("Lower body must stay clear on FULL_FACE fallback", 0, Color.alpha(fallbackOverlay.getPixel(120, 195)))
+    }
+
+    @Test
+    fun strictFullPersonAndPersonsAndFacesBridgeFaceNeckAndLowerBodyIntoOneConnectedMass() {
+        val w = 240
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(210, 174, 148))
+        }
+        // Segmentation mask omits the head AND leaves a neck gap (y=88..118)
+        val torsoMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(torsoMask).drawRect(82f, 118f, 158f, 228f, Paint().apply { color = Color.WHITE })
+
+        val faceRegion = DetectedFaceRegion(
+            trackingId = 902,
+            bounds = RectF(96f, 28f, 144f, 84f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.95f
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = torsoMask,
+            faceBounds = listOf(faceRegion.bounds),
+            personCoveragePercent = 20,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(faceRegion)
+        )
+
+        for (bodyTarget in listOf(BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES)) {
+            val extracted = PersonMotionTracker.extractTargetBounds(
+                result = detection,
+                target = bodyTarget,
+                frameWidth = w,
+                frameHeight = h,
+                allowSilhouetteFallback = true
+            )
+            assertEquals("$bodyTarget must unify face + body into 1 region", 1, extracted.normalizedBounds.size)
+            val box = extracted.normalizedBounds.first()
+            assertTrue("$bodyTarget must include head top (${box.top})", box.top <= 0.14f)
+            assertTrue("$bodyTarget must include lower body (${box.bottom})", box.bottom >= 0.92f)
+
+            val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+                source = source,
+                detection = detection,
+                style = BlurStyle.GAUSSIAN,
+                target = bodyTarget,
+                intensity = 0.90f
+            )!!
+            assertTrue("$bodyTarget must blur face", Color.alpha(overlay.getPixel(120, 56)) >= 200)
+            assertTrue("$bodyTarget must bridge neck gap cleanly", Color.alpha(overlay.getPixel(120, 102)) >= 180)
+            assertTrue("$bodyTarget must blur lower torso", Color.alpha(overlay.getPixel(120, 180)) >= 200)
+            assertEquals("$bodyTarget must keep background clear", 0, Color.alpha(overlay.getPixel(20, 20)))
+        }
+    }
+
+    @Test
+    fun strictEyesOnlyModeIgnoresFullBodyFallbackAndBodyMasks() {
+        val w = 240
+        val h = 240
+        val source = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.rgb(220, 180, 154))
+        }
+        val bodyMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(bodyMask).drawRect(82f, 35f, 158f, 228f, Paint().apply { color = Color.WHITE })
+
+        val bodyFallback = DetectedFaceRegion(
+            trackingId = null,
+            bounds = RectF(82f, 35f, 158f, 228f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.90f,
+            isFullBodyFallback = true
+        )
+        val detection = DetectionMaskResult(
+            maskBitmap = bodyMask,
+            faceBounds = listOf(bodyFallback.bounds),
+            personCoveragePercent = 25,
+            detectedFacesCount = 1,
+            processingTimeMs = 2L,
+            faceRegions = listOf(bodyFallback)
+        )
+
+        val extracted = PersonMotionTracker.extractTargetBounds(
+            result = detection,
+            target = BlurTarget.EYES_ONLY,
+            frameWidth = w,
+            frameHeight = h,
+            allowSilhouetteFallback = true
+        )
+        assertTrue("EYES_ONLY must reject full-body fallback regions", extracted.normalizedBounds.isEmpty())
+
+        val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = source,
+            detection = detection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.EYES_ONLY,
+            intensity = 0.90f,
+            trackedNormalizedRegions = listOf(RectF(0.34f, 0.14f, 0.66f, 0.95f))
+        )!!
+        assertEquals("EYES_ONLY must never blur forehead/body from fallback rect", 0, Color.alpha(overlay.getPixel(120, 60)))
+        assertEquals("EYES_ONLY must never blur torso from fallback rect", 0, Color.alpha(overlay.getPixel(120, 160)))
+    }
 }
+
 

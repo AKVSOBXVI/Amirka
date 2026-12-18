@@ -973,39 +973,27 @@ object BlurRenderer {
 
         when (target) {
             BlurTarget.EYES_ONLY -> {
+                // Strict EYES_ONLY routing: AI eye landmarks strip only; never draw full/lower body fallbacks.
                 for (region in regionsToRender) {
-                    if (region.isFullBodyFallback) {
-                        if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
-                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
-                        } else {
-                            drawFeatheredRoundedRect(
-                                canvas = maskCanvas,
-                                cx = region.bounds.centerX(),
-                                cy = region.bounds.centerY(),
-                                halfW = region.bounds.width() * 0.50f,
-                                halfH = region.bounds.height() * 0.50f,
-                                scratch = scratch,
-                                featherRatio = 0.14f,
-                                cornerRatio = 0.30f
-                            )
-                        }
-                    } else {
+                    if (!region.isFullBodyFallback) {
                         drawEyesOnlyMask(maskCanvas, region, scratch, outEyeBars)
                     }
                 }
             }
-            BlurTarget.FULL_FACE, BlurTarget.PERSONS_AND_FACES -> {
+            BlurTarget.FULL_FACE -> {
+                // Strict FULL_FACE routing: face box only; never draw full/lower body silhouettes.
                 for (region in regionsToRender) {
                     if (region.isFullBodyFallback) {
+                        val headRect = PersonMotionTracker.deriveHeadBoxFromBody(region.bounds)
                         if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
-                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
+                            drawSquareBoxMask(maskCanvas, headRect, scratch)
                         } else {
                             drawFeatheredRoundedRect(
                                 canvas = maskCanvas,
-                                cx = region.bounds.centerX(),
-                                cy = region.bounds.centerY(),
-                                halfW = region.bounds.width() * 0.50f,
-                                halfH = region.bounds.height() * 0.50f,
+                                cx = headRect.centerX(),
+                                cy = headRect.centerY(),
+                                halfW = headRect.width() * 0.50f,
+                                halfH = headRect.height() * 0.50f,
                                 scratch = scratch,
                                 featherRatio = 0.14f,
                                 cornerRatio = 0.30f
@@ -1016,8 +1004,8 @@ object BlurRenderer {
                     }
                 }
             }
-            BlurTarget.FULL_PERSON -> {
-                // Unified face + body protection: draw detected faces even when maskBmp exists so partial head segmentation never leaves faces clear.
+            BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> {
+                // Unified connected face + neck + body protection: never leave head exposed or split from lower body.
                 for (region in regionsToRender) {
                     if (region.isFullBodyFallback) {
                         if (maskBmp == null || renderedMaskBlobs.isEmpty()) {
@@ -1038,6 +1026,42 @@ object BlurRenderer {
                         }
                     } else {
                         drawFaceMaskForShape(maskCanvas, region, scratch, faceMaskShape)
+                        // Bridge any neck/shoulder gap down to matching segmentation blobs so the mask is one connected mass.
+                        val faceRect = region.bounds
+                        val reachX = max(faceRect.width() * 1.15f, width * 0.08f)
+                        val reachAboveY = max(faceRect.height() * 1.90f, height * 0.22f)
+                        val reachBelowY = max(faceRect.height() * 0.40f, height * 0.06f)
+                        for (blob in renderedMaskBlobs) {
+                            val horizMatch = faceRect.centerX() in (blob.left - reachX)..(blob.right + reachX)
+                            val vertMatch = faceRect.centerY() in (blob.top - reachAboveY)..(blob.bottom + reachBelowY)
+                            if (horizMatch && vertMatch && blob.top > faceRect.bottom - faceRect.height() * 0.35f) {
+                                val bridgeTop = (faceRect.top + faceRect.height() * 0.25f).coerceIn(0f, height.toFloat())
+                                val bridgeBottom = min(blob.bottom, blob.top + max(faceRect.height() * 1.4f, blob.height() * 0.42f))
+                                    .coerceIn(bridgeTop + 4f, height.toFloat())
+                                val bridgeLeft = min(faceRect.left - faceRect.width() * 0.16f, blob.left)
+                                    .coerceIn(0f, width.toFloat())
+                                val bridgeRight = max(faceRect.right + faceRect.width() * 0.16f, blob.right)
+                                    .coerceIn(bridgeLeft + 4f, width.toFloat())
+                                if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
+                                    drawSquareBoxMask(
+                                        maskCanvas,
+                                        RectF(bridgeLeft, bridgeTop, bridgeRight, bridgeBottom),
+                                        scratch
+                                    )
+                                } else {
+                                    drawFeatheredRoundedRect(
+                                        canvas = maskCanvas,
+                                        cx = (bridgeLeft + bridgeRight) * 0.5f,
+                                        cy = (bridgeTop + bridgeBottom) * 0.5f,
+                                        halfW = (bridgeRight - bridgeLeft) * 0.50f,
+                                        halfH = (bridgeBottom - bridgeTop) * 0.50f,
+                                        scratch = scratch,
+                                        featherRatio = 0.14f,
+                                        cornerRatio = 0.26f
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1103,16 +1127,8 @@ object BlurRenderer {
                 if (coveredByFaceRegion || coveredByLimb || coveredByMaskBlob) continue
                 if (target == BlurTarget.EYES_ONLY) {
                     if (pixelRect.height() >= pixelRect.width() * 1.85f) {
-                        drawFeatheredRoundedRect(
-                            canvas = maskCanvas,
-                            cx = pixelRect.centerX(),
-                            cy = pixelRect.centerY(),
-                            halfW = (pixelRect.width() * 0.48f).coerceAtLeast(14f),
-                            halfH = (pixelRect.height() * 0.48f).coerceAtLeast(18f),
-                            scratch = scratch,
-                            featherRatio = 0.14f,
-                            cornerRatio = 0.30f
-                        )
+                        // Strict EYES_ONLY routing: never render a full/lower body rectangle.
+                        continue
                     } else if (pixelRect.width() >= pixelRect.height() * 1.15f) {
                         val coreHw = (pixelRect.width() * 0.48f).coerceAtLeast(8f)
                         val outerHw = max(coreHw * 1.20f, coreHw + 5f)
@@ -1138,16 +1154,23 @@ object BlurRenderer {
                         )
                     }
                 } else {
+                    val effectivePixelRect = if (target == BlurTarget.FULL_FACE &&
+                        pixelRect.height() >= pixelRect.width() * 1.85f
+                    ) {
+                        PersonMotionTracker.deriveHeadBoxFromBody(pixelRect)
+                    } else {
+                        pixelRect
+                    }
                     when (faceMaskShape) {
-                        FaceMaskShape.SQUARE_BOX -> drawSquareBoxMask(maskCanvas, pixelRect, scratch)
+                        FaceMaskShape.SQUARE_BOX -> drawSquareBoxMask(maskCanvas, effectivePixelRect, scratch)
                         FaceMaskShape.FACIAL_FEATURES_TIGHT -> {
                             val insetRect = RectF(
-                                pixelRect.left + pixelRect.width() * 0.02f,
-                                pixelRect.top + pixelRect.height() * 0.04f,
-                                pixelRect.right - pixelRect.width() * 0.02f,
-                                pixelRect.bottom - pixelRect.height() * 0.01f
+                                effectivePixelRect.left + effectivePixelRect.width() * 0.02f,
+                                effectivePixelRect.top + effectivePixelRect.height() * 0.04f,
+                                effectivePixelRect.right - effectivePixelRect.width() * 0.02f,
+                                effectivePixelRect.bottom - effectivePixelRect.height() * 0.01f
                             )
-                            val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else pixelRect
+                            val targetRect = if (insetRect.width() >= 8f && insetRect.height() >= 8f) insetRect else effectivePixelRect
                             val anatomical = buildAnatomicalFaceContourPoints(targetRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
@@ -1163,28 +1186,28 @@ object BlurRenderer {
                             )
                         }
                         FaceMaskShape.PERIPHERAL_FACE_SOFT -> {
-                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect, headEulerAngleZ = angleDeg)
+                            val anatomical = buildAnatomicalFaceContourPoints(effectivePixelRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
                                 contour = anatomical,
-                                cx = pixelRect.centerX(),
-                                cy = pixelRect.centerY(),
-                                contourW = pixelRect.width(),
-                                contourH = pixelRect.height(),
+                                cx = effectivePixelRect.centerX(),
+                                cy = effectivePixelRect.centerY(),
+                                contourW = effectivePixelRect.width(),
+                                contourH = effectivePixelRect.height(),
                                 outerScale = 1.12f,
                                 featherRatio = 0.20f,
                                 scratch = scratch
                             )
                         }
                         FaceMaskShape.STANDARD_CONTOUR -> {
-                            val anatomical = buildAnatomicalFaceContourPoints(pixelRect, headEulerAngleZ = angleDeg)
+                            val anatomical = buildAnatomicalFaceContourPoints(effectivePixelRect, headEulerAngleZ = angleDeg)
                             drawFeatheredFaceContourPath(
                                 canvas = maskCanvas,
                                 contour = anatomical,
-                                cx = pixelRect.centerX(),
-                                cy = pixelRect.centerY(),
-                                contourW = pixelRect.width(),
-                                contourH = pixelRect.height(),
+                                cx = effectivePixelRect.centerX(),
+                                cy = effectivePixelRect.centerY(),
+                                contourW = effectivePixelRect.width(),
+                                contourH = effectivePixelRect.height(),
                                 outerScale = 0.98f,
                                 scratch = scratch
                             )

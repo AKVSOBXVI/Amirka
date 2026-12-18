@@ -418,16 +418,7 @@ class PersonMotionTracker(
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
                             if (region.isFullBodyFallback) {
-                                val b = region.bounds
-                                normalizedDetections.add(
-                                    RectF(
-                                        (b.left / w).coerceIn(0f, 1f),
-                                        (b.top / h).coerceIn(0f, 1f),
-                                        (b.right / w).coerceIn(0f, 1f),
-                                        (b.bottom / h).coerceIn(0f, 1f)
-                                    )
-                                )
-                                detectedAnglesDeg.add(0f)
+                                // Strict EYES_ONLY mode never emits a full/lower body rectangle.
                                 continue
                             }
                             val outerR = region.rightEyeOuterCorner
@@ -524,27 +515,17 @@ class PersonMotionTracker(
                                 detectedAnglesDeg.add(region.headEulerAngleZ.coerceIn(-55f, 55f))
                             }
                         }
-                    } else if (allowSilhouetteFallback && result.maskBitmap != null) {
-                        val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.08f)
-                        for (blob in blobs) {
-                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
-                            val headHeight = if (isCloseUpOrBust) {
-                                min(blob.height() * 0.78f, blob.width() * 1.25f)
-                            } else {
-                                min(blob.height() * 0.40f, blob.width() * 1.20f)
-                            }
-                            val eyeTop = (blob.top + headHeight * 0.26f).coerceIn(0f, 1f)
-                            val eyeBottom = (blob.top + headHeight * 0.43f).coerceIn(eyeTop + 0.025f, 1f)
-                            normalizedDetections.add(RectF(blob.left, eyeTop, blob.right, eyeBottom))
-                            detectedAnglesDeg.add(0f)
-                        }
                     }
                 }
 
                 BlurTarget.FULL_FACE -> {
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
-                            val face = region.bounds
+                            val face = if (region.isFullBodyFallback) {
+                                deriveHeadBoxFromBody(region.bounds)
+                            } else {
+                                region.bounds
+                            }
                             if (region.isFullBodyFallback) {
                                 normalizedDetections.add(
                                     RectF(
@@ -588,18 +569,13 @@ class PersonMotionTracker(
                     } else if (allowSilhouetteFallback && result.maskBitmap != null) {
                         val blobs = extractNormalizedPersonBlobs(maskBitmap = result.maskBitmap, padRatio = 0.16f)
                         for (blob in blobs) {
-                            val isCloseUpOrBust = blob.height() <= blob.width() * 1.55f
-                            val headHeight = if (isCloseUpOrBust) {
-                                min(blob.height() * 0.78f, blob.width() * 1.25f)
-                            } else {
-                                min(blob.height() * 0.40f, blob.width() * 1.20f)
-                            }
+                            val headBox = deriveHeadBoxFromBody(blob)
                             normalizedDetections.add(
                                 RectF(
-                                    blob.left,
-                                    blob.top,
-                                    blob.right,
-                                    (blob.top + headHeight).coerceIn(blob.top + 0.04f, blob.bottom)
+                                    headBox.left.coerceIn(0f, 1f),
+                                    headBox.top.coerceIn(0f, 1f),
+                                    headBox.right.coerceIn(0f, 1f),
+                                    headBox.bottom.coerceIn(0f, 1f)
                                 )
                             )
                             detectedAnglesDeg.add(0f)
@@ -651,9 +627,11 @@ class PersonMotionTracker(
                         var unifiedAngle = 0f
                         for (fIdx in faceEntries.indices) {
                             val (fRect, fAngle) = faceEntries[fIdx]
-                            val padReach = max(fRect.width(), 0.04f)
-                            val nearBlob = fRect.centerX() in (blob.left - padReach)..(blob.right + padReach) &&
-                                fRect.centerY() in (blob.top - fRect.height() * 0.7f)..(blob.bottom + fRect.height() * 0.2f)
+                            val padReachX = max(fRect.width() * 1.15f, 0.08f)
+                            val aboveReachY = max(fRect.height() * 1.90f, 0.22f)
+                            val belowReachY = max(fRect.height() * 0.40f, 0.06f)
+                            val nearBlob = fRect.centerX() in (blob.left - padReachX)..(blob.right + padReachX) &&
+                                fRect.centerY() in (blob.top - aboveReachY)..(blob.bottom + belowReachY)
                             if (RectF.intersects(blob, fRect) || nearBlob) {
                                 unified.union(fRect)
                                 unifiedAngle = fAngle
@@ -677,6 +655,22 @@ class PersonMotionTracker(
                 normalizedBounds = normalizedDetections,
                 eyeAnglesDeg = detectedAnglesDeg
             )
+        }
+
+        internal fun deriveHeadBoxFromBody(body: RectF): RectF {
+            val bw = body.width().coerceAtLeast(1e-4f)
+            val bh = body.height().coerceAtLeast(1e-4f)
+            val isCloseUpOrBust = bh <= bw * 1.55f
+            val headHeight = if (isCloseUpOrBust) {
+                min(bh * 0.72f, bw * 1.25f)
+            } else {
+                min(bh * 0.34f, bw * 1.15f)
+            }
+            val headWidthPad = if (isCloseUpOrBust) 0f else bw * 0.08f
+            val left = body.left + headWidthPad
+            val right = (body.right - headWidthPad).coerceAtLeast(left + bw * 0.4f)
+            val bottom = (body.top + headHeight).coerceIn(body.top + min(bh, bh * 0.16f), body.bottom)
+            return RectF(left, body.top, right, bottom)
         }
 
         fun matchAnglesToPredictedBounds(
@@ -880,13 +874,17 @@ class VideoTrackFaceCache {
                 } else {
                     0f to 0f
                 }
-                val forwardLeadX = if (speedNorm >= 0.008f) {
-                    (track.velocityX * leadScale * 0.22f).coerceIn(-0.03f, 0.03f) * fw
+                val speedXAbs = abs(track.velocityX)
+                val forwardLeadX = if (speedXAbs >= 0.006f) {
+                    val accelKickX = (track.accelPerSecX * 0.0005f).coerceIn(-0.012f, 0.012f)
+                    val gainX = if (speedXAbs >= 0.022f) 0.36f else 0.26f
+                    (track.velocityX * leadScale * gainX + accelKickX).coerceIn(-0.055f, 0.055f) * fw
                 } else {
                     0f
                 }
                 val forwardLeadY = if (speedNorm >= 0.008f) {
-                    (track.velocityY * leadScale * 0.22f).coerceIn(-0.025f, 0.025f) * fh
+                    val accelKickY = (track.accelPerSecY * 0.0004f).coerceIn(-0.009f, 0.009f)
+                    (track.velocityY * leadScale * 0.24f + accelKickY).coerceIn(-0.035f, 0.035f) * fh
                 } else {
                     0f
                 }
