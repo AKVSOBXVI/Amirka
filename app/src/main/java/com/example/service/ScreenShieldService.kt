@@ -686,6 +686,11 @@ class ScreenShieldService : Service() {
                         } else {
                             emptyList()
                         }
+                        val accelPerSec = if (predictedNorm.size == tracked.size) {
+                            tracked.map { it.accelPerSecX to it.accelPerSecY }
+                        } else {
+                            emptyList()
+                        }
                         val trackIds = tracked.map { it.trackId }
                         val activeWatchdogMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
 
@@ -791,6 +796,7 @@ class ScreenShieldService : Service() {
                                     keepExistingBitmapIfNull = !isSolidStyle && styledLayer == null && predictedNorm.isNotEmpty(),
                                     normalizedVelocities = velocities,
                                     normalizedVelocitiesPerSec = velocitiesPerSec,
+                                    normalizedAccelPerSec = accelPerSec,
                                     trackIds = trackIds,
                                     watchdogTtlMs = activeWatchdogMs,
                                     normalizedContours = emptyList(),
@@ -998,6 +1004,7 @@ class ScreenShieldService : Service() {
                             lastUiPushedNorm = predictedNorm
                             val vel = interpolatedTracks.map { it.velocityX to it.velocityY }
                             val velSec = interpolatedTracks.map { it.velocityPerSecX to it.velocityPerSecY }
+                            val accelSec = interpolatedTracks.map { it.accelPerSecX to it.accelPerSecY }
                             val trackIds = interpolatedTracks.map { it.trackId }
                             val angles = if (isBand && activeEyeAnglesDeg.size == predictedNorm.size) {
                                 activeEyeAnglesDeg
@@ -1017,6 +1024,7 @@ class ScreenShieldService : Service() {
                                     keepExistingBitmapIfNull = !isSolidStyle,
                                     normalizedVelocities = vel,
                                     normalizedVelocitiesPerSec = velSec,
+                                    normalizedAccelPerSec = accelSec,
                                     trackIds = trackIds,
                                     watchdogTtlMs = uiWatchdogTtlMs,
                                     normalizedContours = emptyList(),
@@ -1946,6 +1954,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private val velocityYPool = mutableListOf<Float>()
     private val velocityPerSecXPool = mutableListOf<Float>()
     private val velocityPerSecYPool = mutableListOf<Float>()
+    private val accelPerSecXPool = mutableListOf<Float>()
+    private val accelPerSecYPool = mutableListOf<Float>()
     private val targetAnglePool = mutableListOf<Float>()
     private val displayAnglePool = mutableListOf<Float>()
     private var activeRectCount = 0
@@ -2032,6 +2042,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         keepExistingBitmapIfNull: Boolean = false,
         normalizedVelocities: List<Pair<Float, Float>> = emptyList(),
         normalizedVelocitiesPerSec: List<Pair<Float, Float>> = emptyList(),
+        normalizedAccelPerSec: List<Pair<Float, Float>> = emptyList(),
         trackIds: List<Int> = emptyList(),
         watchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS,
         normalizedContours: List<List<PointF>> = emptyList(),
@@ -2064,6 +2075,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
         while (velocityYPool.size < newCount) velocityYPool.add(0f)
         while (velocityPerSecXPool.size < newCount) velocityPerSecXPool.add(0f)
         while (velocityPerSecYPool.size < newCount) velocityPerSecYPool.add(0f)
+        while (accelPerSecXPool.size < newCount) accelPerSecXPool.add(0f)
+        while (accelPerSecYPool.size < newCount) accelPerSecYPool.add(0f)
         while (targetAnglePool.size < newCount) targetAnglePool.add(0f)
         while (displayAnglePool.size < newCount) displayAnglePool.add(0f)
 
@@ -2084,6 +2097,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
             val vSecPair = normalizedVelocitiesPerSec.getOrNull(i)
             velocityPerSecXPool[i] = vSecPair?.first ?: (vx * 30f)
             velocityPerSecYPool[i] = vSecPair?.second ?: (vy * 30f)
+
+            val aSecPair = normalizedAccelPerSec.getOrNull(i)
+            accelPerSecXPool[i] = aSecPair?.first ?: 0f
+            accelPerSecYPool[i] = aSecPair?.second ?: 0f
 
             val inAngle = anglesDeg.getOrElse(i) { 0f }
 
@@ -2213,23 +2230,24 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
         lastStepUptimeNanos = nowNanos
 
-        // Continuous physical velocity prediction & exponential damping all the way across PERSISTENCE_MS (1800ms)
+        // Continuous 2nd-order velocity + acceleration prediction & damping across PERSISTENCE_MS (1800ms)
         val coastSec = (sinceConfirmMs / 1000f).coerceIn(0f, (activeWatchdogTtlMs / 1000f))
+        val accelSec = min(coastSec, 0.22f)
+        val accelHalfDtSq = 0.5f * accelSec * accelSec
         val damping = kotlin.math.exp((-coastSec * 1.55).toDouble()).toFloat()
         val canCoast = sinceConfirmMs <= activeWatchdogTtlMs.toFloat()
 
-        // Smooth frame-rate-independent interpolation (tau = 16ms) with 0.5ms nanosecond step precision;
-        // never snaps/jumps even across large rapid displacements!
-        val posAlpha = (1.0 - kotlin.math.exp(-dtMs / 16.0)).toFloat().coerceIn(0.03f, 0.92f)
-        val angleAlpha = (1.0 - kotlin.math.exp(-dtMs / 24.0)).toFloat().coerceIn(0.03f, 0.85f)
+        val angleAlpha = (1.0 - kotlin.math.exp(-dtMs / 18.0)).toFloat().coerceIn(0.03f, 0.88f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]
             val base = baseTargetRectPool[i]
             val vxSec = velocityPerSecXPool[i]
             val vySec = velocityPerSecYPool[i]
-            val shiftX = (vxSec * coastSec * damping).coerceIn(-0.32f, 0.32f)
-            val shiftY = (vySec * coastSec * damping).coerceIn(-0.26f, 0.26f)
+            val axSec = accelPerSecXPool.getOrElse(i) { 0f }
+            val aySec = accelPerSecYPool.getOrElse(i) { 0f }
+            val shiftX = ((vxSec * coastSec + axSec * accelHalfDtSq) * damping).coerceIn(-0.34f, 0.34f)
+            val shiftY = ((vySec * coastSec + aySec * accelHalfDtSq) * damping).coerceIn(-0.28f, 0.28f)
             val bw = base.width()
             val bh = base.height()
             val dstL = (base.left + shiftX).coerceIn(0f, (1f - bw).coerceAtLeast(0f))
@@ -2245,6 +2263,13 @@ private class ShieldOverlayView(context: Context) : View(context) {
             val curAng = displayAnglePool[i]
             val angDiff = abs(targetAng - curAng)
             val speedMag = abs(vxSec) + abs(vySec)
+            // Adaptive EMA: high damping when stationary (eliminates jitter), near-instantaneous tracking when moving fast
+            val adaptiveTauMs = when {
+                speedMag >= 0.30f || delta >= 0.032f -> 4.2
+                speedMag >= 0.10f || delta >= 0.012f -> 10.5
+                else -> 22.0
+            }
+            val posAlpha = (1.0 - kotlin.math.exp(-dtMs / adaptiveTauMs)).toFloat().coerceIn(0.03f, 0.96f)
             if (delta > 0.0008f || angDiff > 0.25f || (canCoast && speedMag > 0.02f)) {
                 anySignificantDelta = true
             }

@@ -102,6 +102,9 @@ class PersonDetectorEngine(
     }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
     private var streamScanSeq = 0
+    @Volatile private var lockedFilterTrackId: Int? = null
+    @Volatile private var lockedFilterNormBounds: RectF? = null
+    @Volatile private var lockedFilterLastSeenMs: Long = 0L
 
     private val singleImageSegmenter: Segmenter by lazy {
         ensureMlKitAccelerationStoreReady(appContext)
@@ -201,6 +204,9 @@ class PersonDetectorEngine(
         synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
         streamScanSeq = 0
+        lockedFilterTrackId = null
+        lockedFilterNormBounds = null
+        lockedFilterLastSeenMs = 0L
     }
 
     suspend fun warmUp(
@@ -453,6 +459,22 @@ class PersonDetectorEngine(
                 )
                 val trackingId = if (streamMode) baseRegion.trackingId else null
                 val spatialSeed = if (streamMode) findSpatialSnapshot(normRect, nowMs) else null
+                val prevLockedTrackId = lockedFilterTrackId
+                val prevLockedBounds = lockedFilterNormBounds
+                val matchesHardLockById = streamMode &&
+                    personFilter != PersonFilter.WOMEN_AND_MEN &&
+                    trackingId != null &&
+                    prevLockedTrackId != null &&
+                    trackingId == prevLockedTrackId
+                val matchesHardLockByOverlap = streamMode &&
+                    personFilter != PersonFilter.WOMEN_AND_MEN &&
+                    prevLockedBounds != null &&
+                    (RectF.intersects(prevLockedBounds, normRect) ||
+                        hypot(
+                            (prevLockedBounds.centerX() - normRect.centerX()).toDouble(),
+                            (prevLockedBounds.centerY() - normRect.centerY()).toDouble()
+                        ) <= max(0.22, max(prevLockedBounds.width(), normRect.width()) * 1.35))
+                val isHardLockedCandidate = matchesHardLockById || matchesHardLockByOverlap
 
                 val cachedHuman = if (streamMode) {
                     trackingId?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
@@ -469,6 +491,9 @@ class PersonDetectorEngine(
                 val prevGenderState = if (streamMode) {
                     trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
                         ?: spatialSeed?.genderState?.takeIf { it.hasReliableScore }
+                        ?: prevLockedTrackId?.takeIf { matchesHardLockByOverlap }?.let { lockedId ->
+                            synchronized(genderTrackStates) { genderTrackStates[lockedId] }
+                        }
                 } else {
                     null
                 }
@@ -485,10 +510,16 @@ class PersonDetectorEngine(
 
                 val minLockedFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 3 else 2
                 val hasVerifiedLockUnderOverlay = prevGenderState != null &&
-                    prevGenderState.confirmedFrames >= minLockedFrames &&
-                    prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
-                    (prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
-                        prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
+                    ((prevGenderState.confirmedFrames >= minLockedFrames &&
+                        prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
+                        (prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                            prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))) ||
+                        (isHardLockedCandidate && prevGenderState.confirmedFrames >= 1 &&
+                            prevGenderState.latchedGender == when (personFilter) {
+                                PersonFilter.WOMEN_ONLY -> DetectedGender.FEMALE
+                                PersonFilter.MEN_ONLY -> DetectedGender.MALE
+                                PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+                            }))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
                 val refreshIntervalMs = when {
@@ -753,7 +784,18 @@ class PersonDetectorEngine(
                             ) != DetectedGender.UNKNOWN
                     }
                     if (accepted) {
-                        acceptedRegions.add(resolvedRegion)
+                        if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
+                            (isHardLockedCandidate ||
+                                lockedFilterTrackId == null ||
+                                (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
+                        ) {
+                            lockedFilterTrackId = resolvedRegion.trackingId ?: lockedFilterTrackId
+                            lockedFilterNormBounds = RectF(normRect)
+                            lockedFilterLastSeenMs = nowMs
+                            acceptedRegions.add(0, resolvedRegion)
+                        } else {
+                            acceptedRegions.add(resolvedRegion)
+                        }
                         if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                             hasAmbiguousFemaleFallback = true
                         }
@@ -768,8 +810,11 @@ class PersonDetectorEngine(
                         } else {
                             DetectedGender.FEMALE
                         }
+                        val requiredOppositeVotes = if (isHardLockedCandidate) 4 else 2
+                        val oppositeVotes = nextGenderState?.recentVotes?.count { it == oppositeGender } ?: 0
                         val confirmedOppositeGender = resolvedRegion.gender == oppositeGender &&
-                            (nextGenderState?.confirmedFrames ?: 0) >= 2
+                            (nextGenderState?.confirmedFrames ?: 0) >= requiredOppositeVotes &&
+                            oppositeVotes >= requiredOppositeVotes
                         val overlapsActiveTrack = streamMode && occludedNormalizedRegions.any { occ ->
                             val expandedOcc = RectF(
                                 (occ.left - 0.10f).coerceIn(0f, 1f),
@@ -788,12 +833,13 @@ class PersonDetectorEngine(
                             (spatialSeed.genderState.confirmedFrames >= 1)
                         val priorLockedTarget =
                             (prevGenderState?.latchedGender == expectedTargetGender && prevGenderState.confirmedFrames >= 2) ||
-                                (spatialSeed?.genderState?.latchedGender == expectedTargetGender && spatialSeed.genderState.confirmedFrames >= 2)
+                                (spatialSeed?.genderState?.latchedGender == expectedTargetGender && spatialSeed.genderState.confirmedFrames >= 2) ||
+                                (isHardLockedCandidate && prevGenderState?.latchedGender == expectedTargetGender)
                         val matchesTrackMomentum = streamMode &&
                             !confirmedOppositeGender &&
-                            (overlapsActiveTrack || spatialMatchesTarget)
+                            (overlapsActiveTrack || spatialMatchesTarget || isHardLockedCandidate)
                         val preserveTransientBlurLock = matchesTrackMomentum &&
-                            resolvedRegion.gender == DetectedGender.UNKNOWN &&
+                            (resolvedRegion.gender == DetectedGender.UNKNOWN || isHardLockedCandidate) &&
                             priorLockedTarget
 
                         val provisionalNewTargetMatch = streamMode &&
@@ -827,11 +873,26 @@ class PersonDetectorEngine(
                                     DetectedGender.UNKNOWN -> resolvedRegion.femaleConfidence
                                 }
                             )
-                            acceptedRegions.add(acceptedProvisionalOrLocked)
+                            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
+                                (isHardLockedCandidate ||
+                                    lockedFilterTrackId == null ||
+                                    (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
+                            ) {
+                                lockedFilterTrackId = acceptedProvisionalOrLocked.trackingId ?: lockedFilterTrackId
+                                lockedFilterNormBounds = RectF(normRect)
+                                lockedFilterLastSeenMs = nowMs
+                                acceptedRegions.add(0, acceptedProvisionalOrLocked)
+                            } else {
+                                acceptedRegions.add(acceptedProvisionalOrLocked)
+                            }
                             if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                                 hasAmbiguousFemaleFallback = true
                             }
                         } else if (!matchesTrackMomentum) {
+                            if (matchesHardLockById && confirmedOppositeGender) {
+                                lockedFilterTrackId = null
+                                lockedFilterNormBounds = null
+                            }
                             rejectedBounds.add(RectF(resolvedRegion.bounds))
                         }
                     }

@@ -1316,7 +1316,7 @@ class GhaddViewModel(
                     )
                 }
 
-                val padRatio = 0.16f
+                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
                 val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                 val predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 
@@ -1794,7 +1794,7 @@ class GhaddViewModel(
                     )
                 }
 
-                val padRatio = 0.16f
+                val padRatio = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.08f else 0.16f
                 val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                 val predicted = tracked.map { it.predictedBounds(leadScale = leadScale, padRatio = padRatio) }
 

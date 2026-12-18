@@ -4929,5 +4929,89 @@ class PersonTrackingAndBlurTest {
         channel.close()
         if (!frame3.isRecycled) frame3.recycle()
     }
+
+    @Test
+    fun hardTargetLockPreservesLockedTrackIdThroughBystanderCrossingAndAcceleration() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+
+        // Frame 1: primary subject locked at x=[0.20, 0.30]
+        val f1 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.20f, 0.25f, 0.30f, 0.45f)),
+            nowElapsedMs = 1000L
+        )
+        assertEquals(1, f1.tracks.size)
+        val lockedId = f1.tracks.first().trackId
+        assertEquals(lockedId, tracker.lockedTrackId())
+        assertTrue(f1.tracks.first().isLocked)
+
+        // Frame 2..4: primary target accelerates right while a second bystander walks in at x=[0.65, 0.75]
+        val res2 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(
+                RectF(0.65f, 0.25f, 0.75f, 0.45f), // bystander listed first in raw array!
+                RectF(0.23f, 0.25f, 0.33f, 0.45f)
+            ),
+            nowElapsedMs = 1030L
+        )
+        assertEquals("Locked track must stay prioritized at index 0", lockedId, res2.tracks.first().trackId)
+        assertTrue(res2.tracks.first().isLocked)
+        assertFalse(res2.tracks[1].isLocked)
+
+        val res3 = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(
+                RectF(0.63f, 0.25f, 0.73f, 0.45f),
+                RectF(0.29f, 0.25f, 0.39f, 0.45f)
+            ),
+            nowElapsedMs = 1060L
+        )
+        val lockedTrack = res3.tracks.first()
+        assertEquals("Accelerating target must retain identical lockedTrackId", lockedId, lockedTrack.trackId)
+        assertTrue("Expected positive velocityX, got ${lockedTrack.velocityPerSecX}", lockedTrack.velocityPerSecX > 0.5f)
+        assertTrue("Expected positive accelerationX, got ${lockedTrack.accelPerSecX}", lockedTrack.accelPerSecX > 0.5f)
+
+        // Brief occlusion across 900ms (inside PERSISTENCE_MS=1800ms) keeps lockedId alive & coasting
+        val occluded = tracker.updateWithPersistence(
+            detectedNormalizedBounds = emptyList(),
+            nowElapsedMs = 1900L,
+            foregroundOcclusionConfirmed = true,
+            antiFlickerGraceMs = PersonMotionTracker.PERSISTENCE_MS,
+            occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS
+        )
+        assertEquals(1, occluded.tracks.count { it.trackId == lockedId && it.isLocked })
+    }
+
+    @Test
+    fun adaptiveEmaSuppressesStationaryJitterAndSnapsDuringFastMotion() {
+        val tracker = PersonMotionTracker(
+            maxMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES,
+            holdGracePeriodMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
+            strictExpirationTtlMs = null
+        )
+
+        // Anchor stationary subject
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.40f, 0.30f, 0.50f, 0.50f)),
+            nowElapsedMs = 2000L
+        )
+
+        // Stationary micro-jitter (+0.002f over 40ms -> 0.05/sec) should be heavily damped (< 35% of jitter)
+        val microJitter = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.402f, 0.30f, 0.502f, 0.50f)),
+            nowElapsedMs = 2040L
+        ).tracks.first()
+        val jitterShift = microJitter.bounds.left - 0.40f
+        assertTrue("Stationary jitter should be heavily damped (<0.0008f), got $jitterShift", jitterShift < 0.0008f)
+
+        // Sudden rapid jump (+0.08f over 20ms -> 4.0/sec) should respond almost immediately (>88% of displacement)
+        val fastJump = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(RectF(0.482f, 0.30f, 0.582f, 0.50f)),
+            nowElapsedMs = 2060L
+        ).tracks.first()
+        val catchupRatio = (fastJump.bounds.left - microJitter.bounds.left) / (0.482f - microJitter.bounds.left)
+        assertTrue("Fast motion must switch to low-damping immediate catchup (>=0.88), got $catchupRatio", catchupRatio >= 0.88f)
+    }
 }
 

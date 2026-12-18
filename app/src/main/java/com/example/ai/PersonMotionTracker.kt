@@ -31,13 +31,16 @@ data class TrackedPersonRegion(
     val framesMissed: Int = 0,
     val lastSeenElapsedMs: Long = 0L,
     val velocityPerSecX: Float = 0f,
-    val velocityPerSecY: Float = 0f
+    val velocityPerSecY: Float = 0f,
+    val accelPerSecX: Float = 0f,
+    val accelPerSecY: Float = 0f,
+    val isLocked: Boolean = false
 ) {
     fun predictedBounds(leadScale: Float = 0.65f, padRatio: Float = 0.18f): RectF {
         val padW = bounds.width() * padRatio
         val padH = bounds.height() * padRatio
-        val shiftX = velocityX * leadScale
-        val shiftY = velocityY * leadScale
+        val shiftX = (velocityX + accelPerSecX * 0.008f) * leadScale
+        val shiftY = (velocityY + accelPerSecY * 0.008f) * leadScale
         val left = min(bounds.left, bounds.left + shiftX) - padW
         val top = min(bounds.top, bounds.top + shiftY) - padH
         val right = max(bounds.right, bounds.right + shiftX) + padW
@@ -75,6 +78,11 @@ class PersonMotionTracker(
             sharedTracker.reset()
         }
     }
+
+    fun lockedTrackId(): Int? =
+        synchronized(trackerLock) {
+            sharedTracker.getLockedTrackId()
+        }
 
     fun currentTracks(): List<TrackedPersonRegion> =
         synchronized(trackerLock) {
@@ -253,7 +261,10 @@ class PersonMotionTracker(
         framesMissed = framesMissed,
         lastSeenElapsedMs = lastSeenElapsedMs,
         velocityPerSecX = velocityPerSecX,
-        velocityPerSecY = velocityPerSecY
+        velocityPerSecY = velocityPerSecY,
+        accelPerSecX = accelPerSecX,
+        accelPerSecY = accelPerSecY,
+        isLocked = isLocked
     )
 
     companion object {
