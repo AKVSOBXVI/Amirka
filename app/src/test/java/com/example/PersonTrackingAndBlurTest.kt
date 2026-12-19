@@ -5270,7 +5270,77 @@ class PersonTrackingAndBlurTest {
         f1.recycle()
         f2.recycle()
     }
+
+    @Test
+    fun fastTriageLocksUnifiedIdentityWithinOneSecondAndSkipsReinterrogation() {
+        assertEquals(1000L, PersonDetectorEngine.FAST_TRIAGE_WINDOW_MS)
+        assertEquals(45L, PersonDetectorEngine.FAST_TRIAGE_POLL_MS)
+
+        // Frame 1: clear female score at t=1000ms
+        val pred = com.example.ai.GenderPrediction(
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.88f,
+            hasModelScore = true,
+            viewsConsistent = true
+        )
+        val s1 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = null,
+            prediction = pred,
+            nowMs = 1000L
+        )
+        assertEquals(1000L, s1.firstSeenAtMs)
+        assertEquals(
+            45L,
+            PersonDetectorEngine.resolveFastTriageRefreshIntervalMs(
+                streamMode = true,
+                aiObservationLevel = com.example.domain.model.AiObservationLevel.BALANCED_AUDIT,
+                genderState = s1,
+                nowMs = 1045L
+            )
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldSkipReinterrogationForLockedIdentity(
+                streamMode = true,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                cachedHuman = true,
+                genderState = s1,
+                hasVerifiedLockUnderOverlay = false,
+                minLockedFrames = 2
+            )
+        )
+
+        // Frame 2 (45ms later -> total 45ms, well under 1000ms): locks unified identity & skips re-interrogation
+        val s2 = PersonDetectorEngine.resolveGenderWithHysteresis(
+            prevState = s1,
+            prediction = pred,
+            nowMs = 1045L
+        )
+        assertEquals(1000L, s2.firstSeenAtMs)
+        assertTrue(s2.isIdentityLocked)
+        assertTrue(
+            PersonDetectorEngine.shouldSkipReinterrogationForLockedIdentity(
+                streamMode = true,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                cachedHuman = true,
+                genderState = s2,
+                hasVerifiedLockUnderOverlay = true,
+                minLockedFrames = 2
+            )
+        )
+        // After 1000ms triage window, unconfirmed tracks revert to normal poll cadence
+        val slowUnconfirmed = s1.copy(isIdentityLocked = false)
+        assertEquals(
+            115L,
+            PersonDetectorEngine.resolveFastTriageRefreshIntervalMs(
+                streamMode = true,
+                aiObservationLevel = com.example.domain.model.AiObservationLevel.BALANCED_AUDIT,
+                genderState = slowUnconfirmed,
+                nowMs = 2200L
+            )
+        )
+    }
 }
+
 
 
 

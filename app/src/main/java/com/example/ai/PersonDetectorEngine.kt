@@ -59,7 +59,10 @@ data class TrackedGenderState(
     val hasReliableScore: Boolean,
     val confirmedFrames: Int = 0,
     val lastClassifiedAtMs: Long = 0L,
-    val recentVotes: List<DetectedGender> = emptyList()
+    val recentVotes: List<DetectedGender> = emptyList(),
+    val firstSeenAtMs: Long = lastClassifiedAtMs,
+    val isIdentityLocked: Boolean = false,
+    val unifiedTrackId: Int? = null
 )
 
 class PersonDetectorEngine(
@@ -524,15 +527,22 @@ class PersonDetectorEngine(
                             }))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
-                val refreshIntervalMs = when {
-                    streamMode &&
-                        personFilter != PersonFilter.WOMEN_AND_MEN &&
-                        hasVerifiedLockUnderOverlay &&
-                        (prevGenderState?.confirmedFrames ?: 0) >= 4 -> 450L
-                    aiObservationLevel == AiObservationLevel.HUMAN_PRECISION -> 95L
-                    else -> 115L
-                }
-                val shouldRunHeavyCropAnalysis = !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
+                val skipLockedReinterrogation = shouldSkipReinterrogationForLockedIdentity(
+                    streamMode = streamMode,
+                    personFilter = personFilter,
+                    cachedHuman = cachedHuman,
+                    genderState = prevGenderState,
+                    hasVerifiedLockUnderOverlay = hasVerifiedLockUnderOverlay,
+                    minLockedFrames = minLockedFrames
+                )
+                val refreshIntervalMs = resolveFastTriageRefreshIntervalMs(
+                    streamMode = streamMode,
+                    aiObservationLevel = aiObservationLevel,
+                    genderState = prevGenderState,
+                    nowMs = nowMs
+                )
+                val shouldRunHeavyCropAnalysis = !skipLockedReinterrogation &&
+                    !(cropIsOccluded && hasVerifiedLockUnderOverlay) &&
                     (cachedHuman == null ||
                         prevGenderState == null ||
                         prevGenderState.confirmedFrames < minVerifyFrames ||
@@ -551,6 +561,8 @@ class PersonDetectorEngine(
                                 (personFilter != PersonFilter.WOMEN_AND_MEN &&
                                     (prevGenderState?.confirmedFrames ?: 0) < minVerifyFrames)
                             val activeSpeciesFilter = if (shouldRefreshSpeciesOrCue) subjectSpeciesFilter else null
+                            // Fast-path first sighting: skip multi-TTA scrutiny on frame 1 so triage lands well under 1000ms
+                            val effectiveHighScrutiny = if (streamMode && prevGenderState == null) false else highScrutiny
                             val (cropAnalysis, initialGenderPrediction) = coroutineScope {
                                 val speciesJob = if (activeSpeciesFilter != null) {
                                     async { activeSpeciesFilter.analyzeSubjectCrop(crop) }
@@ -558,7 +570,7 @@ class PersonDetectorEngine(
                                     null
                                 }
                                 val genderJob = if (genderClassifier != null && (cachedHuman == null || cachedHuman)) {
-                                    async { genderClassifier.classifyFace(crop, highScrutiny = highScrutiny) }
+                                    async { genderClassifier.classifyFace(crop, highScrutiny = effectiveHighScrutiny) }
                                 } else {
                                     null
                                 }
@@ -676,7 +688,12 @@ class PersonDetectorEngine(
                                                 calibratedConf <= minOf(0.25f, maxFemForMale + 0.02f)))
                                     ) {
                                         val neededConfirmations = (minLockedFrames - nextGenderState.confirmedFrames).coerceIn(1, 2)
-                                        val verifyScales = if (neededConfirmations >= 2) floatArrayOf(1.10f, 1.50f) else floatArrayOf(1.48f)
+                                        val veryStrongFastMatch = calibratedConf >= 0.80f || calibratedConf <= 0.20f
+                                        val verifyScales = if (neededConfirmations >= 2 && !veryStrongFastMatch) {
+                                            floatArrayOf(1.10f, 1.48f)
+                                        } else {
+                                            floatArrayOf(1.45f)
+                                        }
                                         val agreeMinFem = maxOf(0.73f, minFemConf - 0.03f)
                                         val agreeMaxMale = minOf(0.27f, maxFemForMale + 0.03f)
                                         for (scaleIdx in verifyScales.indices) {
@@ -712,8 +729,17 @@ class PersonDetectorEngine(
                                     }
 
                                     if (streamMode && trackingId != null && nextGenderState != null) {
+                                        val lockedNow = nextGenderState.confirmedFrames >= minLockedFrames &&
+                                            nextGenderState.latchedGender != DetectedGender.UNKNOWN &&
+                                            (nextGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                                                nextGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
+                                        val finalizedState = nextGenderState.copy(
+                                            isIdentityLocked = nextGenderState.isIdentityLocked || lockedNow,
+                                            unifiedTrackId = nextGenderState.unifiedTrackId ?: trackingId
+                                        )
+                                        nextGenderState = finalizedState
                                         synchronized(genderTrackStates) {
-                                            genderTrackStates[trackingId] = nextGenderState
+                                            genderTrackStates[trackingId] = finalizedState
                                         }
                                     }
                                 }
@@ -2549,11 +2575,51 @@ class PersonDetectorEngine(
         const val STREAM_MAX_FEMALE_FOR_MALE = 0.30f
         const val SINGLE_FRAME_OVERRIDE_FEMALE_CONF = 0.90f
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
+        const val FAST_TRIAGE_WINDOW_MS = 1000L
+        const val FAST_TRIAGE_POLL_MS = 45L
         private const val SPATIAL_SNAPSHOT_TTL_MS = 12_000L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"
         private val accelStoreLock = Any()
+
+        /**
+         * Returns true once a tracked subject's gender identity is firmly locked under stream mode,
+         * preventing redundant re-interrogation crops or classification flicker while moving L/R.
+         */
+        fun shouldSkipReinterrogationForLockedIdentity(
+            streamMode: Boolean,
+            personFilter: PersonFilter,
+            cachedHuman: Boolean?,
+            genderState: TrackedGenderState?,
+            hasVerifiedLockUnderOverlay: Boolean,
+            minLockedFrames: Int
+        ): Boolean {
+            if (!streamMode || personFilter == PersonFilter.WOMEN_AND_MEN) return false
+            if (cachedHuman != true || genderState == null) return false
+            return (genderState.isIdentityLocked || hasVerifiedLockUnderOverlay) &&
+                genderState.latchedGender != DetectedGender.UNKNOWN &&
+                genderState.confirmedFrames >= minLockedFrames
+        }
+
+        /**
+         * Uses a fast 45ms polling cadence during the initial <= 1000ms triage window so gender
+         * matching settles well within 1 second before locking the unified track identity.
+         */
+        fun resolveFastTriageRefreshIntervalMs(
+            streamMode: Boolean,
+            aiObservationLevel: AiObservationLevel,
+            genderState: TrackedGenderState?,
+            nowMs: Long
+        ): Long {
+            val firstSeen = genderState?.firstSeenAtMs?.takeIf { it > 0L } ?: nowMs
+            val insideOneSecondWindow = streamMode && (nowMs - firstSeen) <= FAST_TRIAGE_WINDOW_MS
+            return when {
+                insideOneSecondWindow -> FAST_TRIAGE_POLL_MS
+                aiObservationLevel == AiObservationLevel.HUMAN_PRECISION -> 95L
+                else -> 115L
+            }
+        }
 
         internal fun shouldSuppressLowQualityLock(
             streamMode: Boolean,
@@ -2764,13 +2830,21 @@ class PersonDetectorEngine(
                 nowMs = nowMs,
                 headYawDeg = headYawDeg
             )
+            val preservedFirstSeen = prevState?.firstSeenAtMs?.takeIf { it > 0L } ?: nowMs
+            val nextLatched = sharedNext.latchedGender.toAndroid()
+            val becameLocked = (prevState?.isIdentityLocked == true) ||
+                (sharedNext.confirmedFrames >= 2 && nextLatched != DetectedGender.UNKNOWN &&
+                    (sharedNext.emaFemaleConf >= 0.74f || sharedNext.emaFemaleConf <= 0.26f))
             return TrackedGenderState(
                 emaFemaleConf = sharedNext.emaFemaleConf,
-                latchedGender = sharedNext.latchedGender.toAndroid(),
+                latchedGender = nextLatched,
                 hasReliableScore = sharedNext.hasReliableScore,
                 confirmedFrames = sharedNext.confirmedFrames,
                 lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
-                recentVotes = sharedNext.recentVotes.map { it.toAndroid() }
+                recentVotes = sharedNext.recentVotes.map { it.toAndroid() },
+                firstSeenAtMs = preservedFirstSeen,
+                isIdentityLocked = becameLocked,
+                unifiedTrackId = prevState?.unifiedTrackId
             )
         }
 
