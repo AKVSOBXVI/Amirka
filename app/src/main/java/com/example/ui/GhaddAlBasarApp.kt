@@ -594,6 +594,7 @@ fun GhaddAlBasarApp(
                                     onBlurImageHandsChange = viewModel::setBlurImageHands,
                                     onBlurImageLegsChange = viewModel::setBlurImageLegs,
                                     onAiAutoBlurStrengthChange = viewModel::setAiAutoBlurStrength,
+                                    onShowTrackingIndicatorChange = viewModel::setShowTrackingIndicator,
                                     canScanLiveVideoFrame = viewModel::canScanLiveVideoFrame
                                 )
 
@@ -643,6 +644,7 @@ fun GhaddAlBasarApp(
                                     onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
                                     onImmediateClearOnAbsenceChange = viewModel::setImmediateClearOnAbsence,
                                     onAiAutoBlurStrengthChange = viewModel::setAiAutoBlurStrength,
+                                    onShowTrackingIndicatorChange = viewModel::setShowTrackingIndicator,
                                     onSignOut = onSignOut
                                 )
                             }

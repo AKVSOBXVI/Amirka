@@ -588,10 +588,10 @@ class SharedMotionTracker(
                     axisSizeDeltaRel: Float
                 ): Float = when {
                     existing.framesMissed > 0 || axisReversed || prevAxisSpeed >= 0.28f ||
-                        axisInnov >= 0.028f || axisRelInnov >= 0.18f || axisSizeDeltaRel >= 0.22f -> 0.94f
+                        axisInnov >= 0.028f || axisRelInnov >= 0.18f || axisSizeDeltaRel >= 0.22f -> 0.95f
                     (prevAxisSpeed >= 0.12f && instAxisSpeed >= 0.12f) ||
                         axisInnov >= 0.015f || axisRelInnov >= 0.11f -> 0.72f
-                    max(prevAxisSpeed, instAxisSpeed) < 0.06f && axisInnov < 0.008f && axisRelInnov < 0.06f -> 0.18f
+                    max(prevAxisSpeed, instAxisSpeed) < 0.06f && axisInnov < 0.008f && axisRelInnov < 0.06f -> 0.14f
                     else -> KALMAN_EMA_ALPHA
                 }
 
@@ -606,28 +606,43 @@ class SharedMotionTracker(
                     bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gainY).coerceIn(0f, 1f)
                 )
                 val relInnovation = max(relInnovX, relInnovY)
-                val velAlpha = when {
-                    reversedDir || maxSpeedPerSec >= 0.32f || relInnovation >= 0.16f -> 0.78f
-                    maxSpeedPerSec < 0.06f && innovation < 0.008f -> 0.22f
+                val velAlphaX = when {
+                    reversedDirX || max(prevSpeedXPerSec, abs(instVxPerSec)) >= 0.32f || relInnovX >= 0.16f -> 0.78f
+                    max(prevSpeedXPerSec, abs(instVxPerSec)) < 0.06f && absInnovX < 0.008f -> 0.18f
                     else -> KALMAN_EMA_ALPHA
                 }
-                val smoothVx = existing.velocityX * (1f - velAlpha) + dx * velAlpha
-                val smoothVy = existing.velocityY * (1f - velAlpha) + dy * velAlpha
+                val velAlphaY = when {
+                    reversedDirY || max(prevSpeedYPerSec, abs(instVyPerSec)) >= 0.32f || relInnovY >= 0.16f -> 0.78f
+                    max(prevSpeedYPerSec, abs(instVyPerSec)) < 0.06f && absInnovY < 0.008f -> 0.18f
+                    else -> KALMAN_EMA_ALPHA
+                }
+                // Immediately flush stale opposing momentum on back-and-forth reversals to eliminate overshoot & lag
+                val smoothVx = if (reversedDirX) dx else existing.velocityX * (1f - velAlphaX) + dx * velAlphaX
+                val smoothVy = if (reversedDirY) dy else existing.velocityY * (1f - velAlphaY) + dy * velAlphaY
 
-                val smoothVxPerSec = existing.velocityPerSecX * (1f - velAlpha) + instVxPerSec * velAlpha
-                val smoothVyPerSec = existing.velocityPerSecY * (1f - velAlpha) + instVyPerSec * velAlpha
+                val smoothVxPerSec = if (reversedDirX) {
+                    instVxPerSec
+                } else {
+                    existing.velocityPerSecX * (1f - velAlphaX) + instVxPerSec * velAlphaX
+                }
+                val smoothVyPerSec = if (reversedDirY) {
+                    instVyPerSec
+                } else {
+                    existing.velocityPerSecY * (1f - velAlphaY) + instVyPerSec * velAlphaY
+                }
                 val instAxPerSec = ((instVxPerSec - existing.velocityPerSecX) / dtSec).coerceIn(-6.0f, 6.0f)
                 val instAyPerSec = ((instVyPerSec - existing.velocityPerSecY) / dtSec).coerceIn(-6.0f, 6.0f)
-                val accelAlpha = if (reversedDir) 0.55f else 0.32f
-                val smoothAxPerSec = if (maxSpeedPerSec < 0.05f && innovation < 0.006f) {
-                    existing.accelPerSecX * 0.45f
-                } else {
-                    (existing.accelPerSecX * (1f - accelAlpha) + instAxPerSec * accelAlpha).coerceIn(-6.0f, 6.0f)
+                val accelAlphaX = if (reversedDirX) 0.65f else 0.32f
+                val accelAlphaY = if (reversedDirY) 0.65f else 0.32f
+                val smoothAxPerSec = when {
+                    reversedDirX -> (instAxPerSec * 0.65f).coerceIn(-6.0f, 6.0f)
+                    maxSpeedPerSec < 0.05f && innovation < 0.006f -> existing.accelPerSecX * 0.40f
+                    else -> (existing.accelPerSecX * (1f - accelAlphaX) + instAxPerSec * accelAlphaX).coerceIn(-6.0f, 6.0f)
                 }
-                val smoothAyPerSec = if (maxSpeedPerSec < 0.05f && innovation < 0.006f) {
-                    existing.accelPerSecY * 0.45f
-                } else {
-                    (existing.accelPerSecY * (1f - accelAlpha) + instAyPerSec * accelAlpha).coerceIn(-6.0f, 6.0f)
+                val smoothAyPerSec = when {
+                    reversedDirY -> (instAyPerSec * 0.65f).coerceIn(-6.0f, 6.0f)
+                    maxSpeedPerSec < 0.05f && innovation < 0.006f -> existing.accelPerSecY * 0.40f
+                    else -> (existing.accelPerSecY * (1f - accelAlphaY) + instAyPerSec * accelAlphaY).coerceIn(-6.0f, 6.0f)
                 }
                 val anchorPrev = existing.interpolateBoundsAtNanos(nowElapsedNanos)
 

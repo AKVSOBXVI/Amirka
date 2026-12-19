@@ -705,7 +705,8 @@ object BlurRenderer {
         },
         trackedAnglesDeg: List<Float> = emptyList(),
         aiAutoBlurStrength: Boolean = false,
-        strictLockedEligibleOnly: Boolean = false
+        strictLockedEligibleOnly: Boolean = false,
+        showTrackingIndicator: Boolean = false
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -804,6 +805,18 @@ object BlurRenderer {
             }
         }
 
+        if (showTrackingIndicator) {
+            drawTrackingLockIndicatorsForDetection(
+                canvas = Canvas(result),
+                width = width,
+                height = height,
+                detection = detection,
+                target = target,
+                eyeBarSpecs = eyeBarSpecs,
+                strictLockedEligibleOnly = strictLockedEligibleOnly
+            )
+        }
+
         styledLayer.recycle()
         if (safeSource !== source) safeSource.recycle()
 
@@ -828,7 +841,8 @@ object BlurRenderer {
         },
         trackedAnglesDeg: List<Float> = emptyList(),
         aiAutoBlurStrength: Boolean = false,
-        strictLockedEligibleOnly: Boolean = false
+        strictLockedEligibleOnly: Boolean = false,
+        showTrackingIndicator: Boolean = false
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
         val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions, strictLockedEligibleOnly)
@@ -905,6 +919,18 @@ object BlurRenderer {
                     scratch = glowScratch
                 )
             }
+        }
+
+        if (showTrackingIndicator) {
+            drawTrackingLockIndicatorsForDetection(
+                canvas = Canvas(overlay),
+                width = width,
+                height = height,
+                detection = detection,
+                target = target,
+                eyeBarSpecs = eyeBarSpecs,
+                strictLockedEligibleOnly = strictLockedEligibleOnly
+            )
         }
 
         if (ownStyledLayer) styledLayer.recycle()
@@ -2445,5 +2471,189 @@ object BlurRenderer {
         }
 
         bitmap.setPixels(pix, 0, w, 0, 0, w, h)
+    }
+
+    private fun drawTrackingLockIndicatorsForDetection(
+        canvas: Canvas,
+        width: Int,
+        height: Int,
+        detection: DetectionMaskResult,
+        target: BlurTarget,
+        eyeBarSpecs: List<EyeBarSpec>?,
+        strictLockedEligibleOnly: Boolean
+    ) {
+        val eligibleRegions = if (strictLockedEligibleOnly) {
+            StrictPersonFilterEngine.filterStrictlyLockedEligible(detection.faceRegions)
+        } else {
+            detection.faceRegions.filter { it.isLockedEligible }
+        }
+        // Strict Zero-Leak: never draw lock brackets or badges unless locked eligible target exists
+        if (eligibleRegions.isEmpty()) return
+
+        if (target == BlurTarget.EYES_ONLY && !eyeBarSpecs.isNullOrEmpty()) {
+            for (spec in eyeBarSpecs) {
+                val eyeRect = RectF(
+                    spec.cx - spec.coreHalfW,
+                    spec.cy - spec.halfH,
+                    spec.cx + spec.coreHalfW,
+                    spec.cy + spec.halfH
+                )
+                drawTrackingLockIndicator(
+                    canvas = canvas,
+                    rect = eyeRect,
+                    angleDeg = spec.angleDeg,
+                    isLockedEligible = true,
+                    showBadge = false
+                )
+            }
+            return
+        }
+
+        val wF = width.toFloat()
+        val hF = height.toFloat()
+        val pxRect = RectF()
+        for (region in eligibleRegions) {
+            if (!region.isLockedEligible) continue
+            pxRect.set(
+                region.bounds.left.coerceIn(0f, wF),
+                region.bounds.top.coerceIn(0f, hF),
+                region.bounds.right.coerceIn(0f, wF),
+                region.bounds.bottom.coerceIn(0f, hF)
+            )
+            val rot = if (target == BlurTarget.FULL_FACE || target == BlurTarget.EYES_ONLY) {
+                region.headEulerAngleZ
+            } else {
+                0f
+            }
+            drawTrackingLockIndicator(
+                canvas = canvas,
+                rect = pxRect,
+                angleDeg = rot,
+                isLockedEligible = region.isLockedEligible,
+                showBadge = target != BlurTarget.EYES_ONLY && pxRect.width() >= 68f
+            )
+        }
+    }
+
+    /**
+     * Draws a light, sleek emerald tracking lock bracket ring and compact Arabic status pill
+     * strictly for locked eligible targets. Zero-Leak: returns immediately if !isLockedEligible.
+     */
+    fun drawTrackingLockIndicator(
+        canvas: Canvas,
+        rect: RectF,
+        angleDeg: Float,
+        isLockedEligible: Boolean,
+        showBadge: Boolean = true,
+        label: String = "قفل ذكي"
+    ) {
+        if (!isLockedEligible || rect.width() < 8f || rect.height() < 8f) return
+
+        val w = rect.width()
+        val h = rect.height()
+        val minDim = min(w, h)
+        val strokeW = (minDim * 0.024f).coerceIn(1.8f, 4.0f)
+        val cornerLen = (minDim * 0.22f).coerceIn(8f, 26f)
+        val inset = strokeW * 0.8f
+        val left = rect.left + inset
+        val top = rect.top + inset
+        val right = rect.right - inset
+        val bottom = rect.bottom - inset
+        if (right <= left || bottom <= top) return
+
+        val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = strokeW + 2.0f
+            color = Color.argb(115, 5, 46, 43)
+        }
+        val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            strokeWidth = strokeW
+            color = Color.argb(225, 52, 211, 153)
+        }
+
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val bracketPath = Path().apply {
+            // Top-left
+            moveTo(left, top + cornerLen)
+            lineTo(left, top)
+            lineTo(left + cornerLen, top)
+            // Top-right
+            moveTo(right - cornerLen, top)
+            lineTo(right, top)
+            lineTo(right, top + cornerLen)
+            // Bottom-right
+            moveTo(right, bottom - cornerLen)
+            lineTo(right, bottom)
+            lineTo(right - cornerLen, bottom)
+            // Bottom-left
+            moveTo(left + cornerLen, bottom)
+            lineTo(left, bottom)
+            lineTo(left, bottom - cornerLen)
+        }
+
+        canvas.save()
+        if (abs(angleDeg) > 0.25f) {
+            canvas.rotate(angleDeg, cx, cy)
+        }
+        canvas.drawPath(bracketPath, haloPaint)
+        canvas.drawPath(bracketPath, bracketPaint)
+        canvas.restore()
+
+        if (!showBadge || w < 48f) return
+
+        val textSize = (minDim * 0.115f).coerceIn(11f, 18f)
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(245, 236, 253, 245)
+            this.textSize = textSize
+            isFakeBoldText = true
+            textAlign = Paint.Align.LEFT
+        }
+        val textWidth = textPaint.measureText(label)
+        val padH = textSize * 0.62f
+        val padV = textSize * 0.34f
+        val dotRadius = textSize * 0.22f
+        val dotGap = textSize * 0.38f
+        val pillW = padH * 2f + dotRadius * 2f + dotGap + textWidth
+        val pillH = textSize + padV * 2f
+
+        val pillLeft = (cx - pillW * 0.5f).coerceIn(4f, (canvas.width - pillW - 4f).coerceAtLeast(4f))
+        val preferredTop = rect.top - pillH - strokeW * 2.2f
+        val pillTop = if (preferredTop >= 4f) {
+            preferredTop
+        } else {
+            (rect.top + strokeW * 2.2f).coerceAtMost((canvas.height - pillH - 4f).coerceAtLeast(4f))
+        }
+        val pillRect = RectF(pillLeft, pillTop, pillLeft + pillW, pillTop + pillH)
+        val pillRadius = pillH * 0.5f
+
+        val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(205, 6, 78, 59)
+        }
+        val pillBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.4f
+            color = Color.argb(210, 52, 211, 153)
+        }
+        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(255, 52, 211, 153)
+        }
+
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, pillBgPaint)
+        canvas.drawRoundRect(pillRect, pillRadius, pillRadius, pillBorderPaint)
+        val dotCx = pillLeft + padH + dotRadius
+        val dotCy = pillRect.centerY()
+        canvas.drawCircle(dotCx, dotCy, dotRadius, dotPaint)
+
+        val fm = textPaint.fontMetrics
+        val textBaseline = pillRect.centerY() - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(label, dotCx + dotRadius + dotGap, textBaseline, textPaint)
     }
 }

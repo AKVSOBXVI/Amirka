@@ -5594,6 +5594,125 @@ class PersonTrackingAndBlurTest {
         assertEquals(null, engine.getLockedUnifiedTrackId())
         assertTrue(engine.isReacquisitionSweepActive())
     }
+
+    @Test
+    fun motionTrackerFlushesVelocityOnDirectionReversalAndDampsMicroJitter() {
+        val tracker = com.example.shared.SharedMotionTracker()
+        val startMs = 1000L
+        // Establish steady rightward velocity with realistic per-frame displacement
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.20f, 0.25f, 0.36f, 0.45f)),
+            nowElapsedMs = startMs
+        )
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.25f, 0.25f, 0.41f, 0.45f)),
+            nowElapsedMs = startMs + 50L
+        )
+        val movingRight = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.30f, 0.25f, 0.46f, 0.45f)),
+            nowElapsedMs = startMs + 100L
+        ).tracks
+        assertTrue("Expected positive rightward velocity (got ${movingRight.first().velocityPerSecX})", movingRight.first().velocityPerSecX > 0.5f)
+
+        // Reverse direction immediately leftward (back-and-forth turn)
+        val reversedLeft = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.24f, 0.25f, 0.40f, 0.45f)),
+            nowElapsedMs = startMs + 150L
+        ).tracks
+        assertTrue(
+            "Direction reversal must immediately drop stale rightward velocity with zero overshoot (got ${reversedLeft.first().velocityPerSecX})",
+            reversedLeft.first().velocityPerSecX < 0f
+        )
+
+        // Micro-jitter at rest should stay strongly damped for visual stability
+        val settleTracker = com.example.shared.SharedMotionTracker()
+        settleTracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.40f, 0.30f, 0.56f, 0.50f)),
+            nowElapsedMs = 2000L
+        )
+        val jittered = settleTracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.404f, 0.302f, 0.564f, 0.502f)),
+            nowElapsedMs = 2050L
+        ).tracks
+        val shift = kotlin.math.abs(jittered.first().bounds.left - 0.40f)
+        assertTrue("Stationary micro-jitter must be heavily damped (shift=$shift)", shift < 0.0015f)
+    }
+
+    @Test
+    fun trackingLockIndicatorRespectsSettingAndEnforcesZeroLeak() {
+        assertTrue("showTrackingIndicator must default to true", com.example.domain.model.AppSettings().showTrackingIndicator)
+
+        val width = 200
+        val height = 200
+        val cleanBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val cleanCanvas = android.graphics.Canvas(cleanBmp)
+        // Non-eligible target: must draw ZERO pixels
+        BlurRenderer.drawTrackingLockIndicator(
+            canvas = cleanCanvas,
+            rect = RectF(40f, 40f, 160f, 160f),
+            angleDeg = 0f,
+            isLockedEligible = false,
+            showBadge = true
+        )
+        val cleanPixels = IntArray(width * height)
+        cleanBmp.getPixels(cleanPixels, 0, width, 0, 0, width, height)
+        assertTrue(
+            "Zero-Leak: drawTrackingLockIndicator must draw zero pixels for non-eligible subjects",
+            cleanPixels.all { it == 0 }
+        )
+
+        // Locked eligible target: must draw visible emerald indicator pixels
+        BlurRenderer.drawTrackingLockIndicator(
+            canvas = cleanCanvas,
+            rect = RectF(40f, 40f, 160f, 160f),
+            angleDeg = 12f,
+            isLockedEligible = true,
+            showBadge = true
+        )
+        val drawnPixels = IntArray(width * height)
+        cleanBmp.getPixels(drawnPixels, 0, width, 0, 0, width, height)
+        assertTrue(
+            "Locked eligible target must render visible tracking lock indicator pixels",
+            drawnPixels.any { it != 0 }
+        )
+
+        // Full selective overlay with strictLockedEligibleOnly + showTrackingIndicator returns null for non-eligible
+        val src = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        src.eraseColor(android.graphics.Color.rgb(120, 140, 160))
+        val nonEligibleDetection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(RectF(40f, 40f, 160f, 160f)),
+            personCoveragePercent = 30,
+            detectedFacesCount = 1,
+            processingTimeMs = 4L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 9,
+                    bounds = RectF(40f, 40f, 160f, 160f),
+                    gender = DetectedGender.MALE,
+                    femaleConfidence = 0.08f,
+                    matchState = com.example.domain.model.TrackMatchState.EXCLUDED,
+                    isEligibleMatch = false
+                )
+            )
+        )
+        val leakedOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = src,
+            detection = nonEligibleDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.8f,
+            strictLockedEligibleOnly = true,
+            showTrackingIndicator = true
+        )
+        org.junit.Assert.assertNull(
+            "Zero-Leak: renderSelectiveOverlayOnly must return null with zero indicator pixels for non-eligible subject",
+            leakedOverlay
+        )
+
+        src.recycle()
+        cleanBmp.recycle()
+    }
 }
 
 

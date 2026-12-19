@@ -176,6 +176,7 @@ fun MediaStudioScreen(
     onBlurImageHandsChange: (Boolean) -> Unit = {},
     onBlurImageLegsChange: (Boolean) -> Unit = {},
     onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
+    onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
@@ -414,6 +415,7 @@ fun MediaStudioScreen(
                         onBlurImageHandsChange = onBlurImageHandsChange,
                         onBlurImageLegsChange = onBlurImageLegsChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                        onShowTrackingIndicatorChange = onShowTrackingIndicatorChange,
                         onSampleLiveCameraSubframeDelta = onSampleLiveCameraSubframeDelta,
                         onReportLiveCameraFrameTimestamp = onReportLiveCameraFrameTimestamp,
                         onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
@@ -513,6 +515,7 @@ fun MediaStudioScreen(
                         onConfidenceThresholdChange = onConfidenceThresholdChange,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                        onShowTrackingIndicatorChange = onShowTrackingIndicatorChange,
                         canScanLiveVideoFrame = canScanLiveVideoFrame,
                         onSampleLiveVideoSubframeDelta = onSampleLiveVideoSubframeDelta,
                         onSampleLiveVideoSubframeTransform = onSampleLiveVideoSubframeTransform,
@@ -587,6 +590,7 @@ private fun PhotoStudioContent(
     onBlurImageHandsChange: (Boolean) -> Unit,
     onBlurImageLegsChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
+    onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     onSampleLiveCameraSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onReportLiveCameraFrameTimestamp: (Long) -> Unit = {},
     onScanLiveCameraFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanLiveCameraFrame(bmp) },
@@ -662,7 +666,9 @@ private fun PhotoStudioContent(
                         blurImageLegs = settings.blurImageLegs,
                         onBlurImageLegsChange = onBlurImageLegsChange,
                         aiAutoBlurStrength = settings.aiAutoBlurStrength,
-                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                        showTrackingIndicator = settings.showTrackingIndicator,
+                        onShowTrackingIndicatorChange = onShowTrackingIndicatorChange
                     )
                 }
                 item {
@@ -731,7 +737,9 @@ private fun PhotoStudioContent(
                     blurImageLegs = settings.blurImageLegs,
                     onBlurImageLegsChange = onBlurImageLegsChange,
                     aiAutoBlurStrength = settings.aiAutoBlurStrength,
-                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                    showTrackingIndicator = settings.showTrackingIndicator,
+                    onShowTrackingIndicatorChange = onShowTrackingIndicatorChange
                 )
             }
         }
@@ -1632,6 +1640,7 @@ private fun VideoStudioContent(
     onConfidenceThresholdChange: (Float) -> Unit,
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit,
+    onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     canScanLiveVideoFrame: () -> Boolean = { true },
     onSampleLiveVideoSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onReportLiveVideoFrameTimestamp: (Long) -> Unit = {},
@@ -2042,7 +2051,9 @@ private fun VideoStudioContent(
                         immediateClearOnAbsence = settings.immediateClearOnAbsence,
                         onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                         aiAutoBlurStrength = settings.aiAutoBlurStrength,
-                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                        onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                        showTrackingIndicator = settings.showTrackingIndicator,
+                        onShowTrackingIndicatorChange = onShowTrackingIndicatorChange
                     )
                 }
             }
@@ -2073,7 +2084,9 @@ private fun VideoStudioContent(
                     immediateClearOnAbsence = settings.immediateClearOnAbsence,
                     onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                     aiAutoBlurStrength = settings.aiAutoBlurStrength,
-                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                    onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                    showTrackingIndicator = settings.showTrackingIndicator,
+                    onShowTrackingIndicatorChange = onShowTrackingIndicatorChange
                 )
             }
         }

@@ -815,7 +815,8 @@ class ScreenShieldService : Service() {
                                     watchdogTtlMs = activeWatchdogMs,
                                     normalizedContours = emptyList(),
                                     keepExistingContours = !isBand,
-                                    keepExistingAngles = isBand && extracted.eyeAnglesDeg.size != predictedNorm.size
+                                    keepExistingAngles = isBand && extracted.eyeAnglesDeg.size != predictedNorm.size,
+                                    showTrackingIndicator = activeSettings.showTrackingIndicator
                                 )
                             }
                         }
@@ -1049,7 +1050,8 @@ class ScreenShieldService : Service() {
                                     watchdogTtlMs = uiWatchdogTtlMs,
                                     normalizedContours = emptyList(),
                                     keepExistingContours = !isBand,
-                                    keepExistingAngles = isBand
+                                    keepExistingAngles = isBand,
+                                    showTrackingIndicator = activeSettings.showTrackingIndicator
                                 )
                             }
                         } else if (loopStart - lastUiPushMs >= 30L) {
@@ -1074,7 +1076,7 @@ class ScreenShieldService : Service() {
     }
 
     private fun buildStyleSignature(s: AppSettings): String =
-        "${s.blurStyle.name}|${s.blurIntensity}|${s.aiAutoBlurStrength}|${s.grayscaleBlur}|${s.blurTarget.name}"
+        "${s.blurStyle.name}|${s.blurIntensity}|${s.aiAutoBlurStrength}|${s.grayscaleBlur}|${s.blurTarget.name}|${s.showTrackingIndicator}"
 
     private fun computeMaxDisplacement(prev: List<RectF>, next: List<RectF>): Float {
         if (prev.size != next.size || prev.isEmpty()) return 1f
@@ -1985,6 +1987,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
     private var currentIntensity: Float = 0.78f
     private var currentGrayscale: Boolean = false
+    private var showTrackingIndicator: Boolean = true
     private var styledBitmap: Bitmap? = null
 
     private val grayscaleFilter = ColorMatrixColorFilter(
@@ -2067,7 +2070,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
         watchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS,
         normalizedContours: List<List<PointF>> = emptyList(),
         keepExistingContours: Boolean = false,
-        keepExistingAngles: Boolean = false
+        keepExistingAngles: Boolean = false,
+        showTrackingIndicator: Boolean = true
     ) {
         if (!keepExistingBitmapIfNull || styledBitmap != null) {
             val oldBitmap = this.styledBitmap
@@ -2172,6 +2176,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         currentStyle = blurStyle
         currentIntensity = blurIntensity
         currentGrayscale = grayscaleBlur
+        this.showTrackingIndicator = showTrackingIndicator
         bitmapPaint.colorFilter = if (grayscaleBlur) grayscaleFilter else null
 
         if (activeRectCount == 0) {
@@ -2382,6 +2387,15 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 contourPoints = screenContour,
                 useSquareBoxMask = false
             )
+            if (showTrackingIndicator) {
+                BlurRenderer.drawTrackingLockIndicator(
+                    canvas = canvas,
+                    rect = screenRectScratch,
+                    angleDeg = angle,
+                    isLockedEligible = true,
+                    showBadge = !isBandMode && screenRectScratch.width() >= 84f
+                )
+            }
         }
     }
 }

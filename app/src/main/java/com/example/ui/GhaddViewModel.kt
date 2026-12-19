@@ -414,6 +414,12 @@ class GhaddViewModel(
         }
     }
 
+    fun setShowTrackingIndicator(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.updateShowTrackingIndicator(enabled)
+        }
+    }
+
     fun setBlurImageHands(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.updateBlurImageHands(enabled)
@@ -1130,7 +1136,7 @@ class GhaddViewModel(
                 val settingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
                     "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.aiAutoBlurStrength}|${activeSettings.grayscaleBlur}|" +
                     "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|" +
-                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}"
+                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}|${activeSettings.showTrackingIndicator}"
                 val settingsChanged = settingsSignature != lastLiveCameraSettingsSignature
                 lastLiveCameraSettingsSignature = settingsSignature
 
@@ -1395,7 +1401,8 @@ class GhaddViewModel(
                                 referenceGaussianStyle = true,
                                 faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
                                 aiAutoBlurStrength = false,
-                                strictLockedEligibleOnly = true
+                                strictLockedEligibleOnly = true,
+                                showTrackingIndicator = activeSettings.showTrackingIndicator
                             )
                         }
                     }
@@ -1642,7 +1649,7 @@ class GhaddViewModel(
                 val liveSettingsSignature = "${activeSettings.blurStyle.name}|${activeSettings.blurTarget.name}|" +
                     "${activeSettings.personFilter.name}|${activeSettings.blurIntensity}|${activeSettings.aiAutoBlurStrength}|${activeSettings.grayscaleBlur}|" +
                     "${activeSettings.aiObservationLevel.name}|${activeSettings.confidenceThreshold}|" +
-                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}"
+                    "${activeSettings.immediateClearOnAbsence}|${activeSettings.powerProfile.name}|${activeSettings.showTrackingIndicator}"
                 val liveSettingsChanged = liveSettingsSignature != lastLiveVideoSettingsSignature
                 lastLiveVideoSettingsSignature = liveSettingsSignature
 
@@ -1903,7 +1910,8 @@ class GhaddViewModel(
                                 referenceGaussianStyle = true,
                                 faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
                                 aiAutoBlurStrength = false,
-                                strictLockedEligibleOnly = true
+                                strictLockedEligibleOnly = true,
+                                showTrackingIndicator = activeSettings.showTrackingIndicator
                             )
                         }
                     }

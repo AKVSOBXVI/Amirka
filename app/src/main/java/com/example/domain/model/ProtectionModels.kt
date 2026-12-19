@@ -362,7 +362,8 @@ data class AppSettings(
     val immediateClearOnAbsence: Boolean = true,
     val blurImageHands: Boolean = true,
     val blurImageLegs: Boolean = true,
-    val aiAutoBlurStrength: Boolean = true
+    val aiAutoBlurStrength: Boolean = true,
+    val showTrackingIndicator: Boolean = true
 ) {
     val blurStrengthLevel: Int
         get() = intensityToLevel(blurIntensity)

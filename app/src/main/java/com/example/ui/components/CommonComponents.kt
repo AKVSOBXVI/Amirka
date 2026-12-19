@@ -477,6 +477,8 @@ fun BlurControlsCard(
     onBlurImageLegsChange: (Boolean) -> Unit = {},
     aiAutoBlurStrength: Boolean = true,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
+    showTrackingIndicator: Boolean = true,
+    onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     EmeraldCardSurface(modifier = modifier.fillMaxWidth()) {
@@ -1006,6 +1008,35 @@ fun BlurControlsCard(
                         checked = immediateClearOnAbsence,
                         onCheckedChange = onImmediateClearOnAbsenceChange,
                         modifier = Modifier.testTag("immediate_clear_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "مؤشر تتبع الهدف المقفول",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "يعرض إطاراً رفيعاً وشارة حالة على الهدف المطابق فقط",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = showTrackingIndicator,
+                        onCheckedChange = onShowTrackingIndicatorChange,
+                        modifier = Modifier.testTag("tracking_indicator_switch")
                     )
                 }
             }

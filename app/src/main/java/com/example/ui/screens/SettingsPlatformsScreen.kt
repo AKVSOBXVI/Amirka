@@ -87,6 +87,7 @@ fun SettingsPlatformsScreen(
     onConfidenceThresholdChange: (Float) -> Unit = {},
     onImmediateClearOnAbsenceChange: (Boolean) -> Unit = {},
     onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
+    onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     onSignOut: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -144,7 +145,9 @@ fun SettingsPlatformsScreen(
                 immediateClearOnAbsence = settings.immediateClearOnAbsence,
                 onImmediateClearOnAbsenceChange = onImmediateClearOnAbsenceChange,
                 aiAutoBlurStrength = settings.aiAutoBlurStrength,
-                onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange
+                onAiAutoBlurStrengthChange = onAiAutoBlurStrengthChange,
+                showTrackingIndicator = settings.showTrackingIndicator,
+                onShowTrackingIndicatorChange = onShowTrackingIndicatorChange
             )
 
             EmeraldCardSurface(modifier = Modifier.fillMaxWidth()) {

@@ -45,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val BLUR_IMAGE_HANDS = booleanPreferencesKey("blur_image_hands")
         val BLUR_IMAGE_LEGS = booleanPreferencesKey("blur_image_legs")
         val AI_AUTO_BLUR_STRENGTH = booleanPreferencesKey("ai_auto_blur_strength")
+        val SHOW_TRACKING_INDICATOR = booleanPreferencesKey("show_tracking_indicator")
 
         val PHOTOS_PROTECTED = intPreferencesKey("photos_protected")
         val VIDEOS_PROTECTED = intPreferencesKey("videos_protected")
@@ -85,7 +86,8 @@ class SettingsRepository(private val context: Context) {
             immediateClearOnAbsence = prefs[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] ?: true,
             blurImageHands = prefs[Keys.BLUR_IMAGE_HANDS] ?: true,
             blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true,
-            aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true
+            aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true,
+            showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: true
         )
     }
 
@@ -169,6 +171,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateImmediateClearOnAbsence(enabled: Boolean) {
         context.privacyDataStore.edit { it[Keys.IMMEDIATE_CLEAR_ON_ABSENCE] = enabled }
+    }
+
+    suspend fun updateShowTrackingIndicator(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.SHOW_TRACKING_INDICATOR] = enabled }
     }
 
     suspend fun updateBlurImageHands(enabled: Boolean) {
