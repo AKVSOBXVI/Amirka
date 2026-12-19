@@ -5339,6 +5339,97 @@ class PersonTrackingAndBlurTest {
             )
         )
     }
+
+    @Test
+    fun reacquisitionSweepArmsOnSceneResetAndScalesCompactFrameResults() {
+        assertEquals(1000L, PersonDetectorEngine.REACQUISITION_WINDOW_MS)
+        assertEquals(576, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+
+        val engine = PersonDetectorEngine(context = null)
+        // Fresh engine with zero deadline must not report an active sweep even at t=0
+        assertFalse(engine.isReacquisitionSweepActive(nowMs = 0L))
+
+        // Arming sweep at t=2000ms keeps it active strictly inside the 1000ms window
+        engine.triggerReacquisitionSweep(nowMs = 2000L)
+        assertTrue(engine.isReacquisitionSweepActive(nowMs = 2000L))
+        assertTrue(engine.isReacquisitionSweepActive(nowMs = 2999L))
+        assertTrue(engine.isReacquisitionSweepActive(nowMs = 3000L))
+        assertFalse(engine.isReacquisitionSweepActive(nowMs = 3001L))
+
+        // Clearing sweep immediately disarms it once a target is locked
+        engine.clearReacquisitionSweep()
+        assertFalse(engine.isReacquisitionSweepActive(nowMs = 2500L))
+
+        // resetTrackingState() automatically arms the <= 1000ms re-acquisition sweep
+        engine.resetTrackingState()
+        assertTrue(engine.isReacquisitionSweepActive())
+        engine.clearReacquisitionSweep()
+
+        // Rescaling a compact 576x324 detection back to 1152x648 doubles all bounds and eye points
+        val compactFace = RectF(100f, 50f, 200f, 170f)
+        val compactResult = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(compactFace),
+            personCoveragePercent = 18,
+            detectedFacesCount = 1,
+            processingTimeMs = 12L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 42,
+                    bounds = compactFace,
+                    leftEyeCenter = PointF(130f, 95f),
+                    rightEyeCenter = PointF(170f, 95f),
+                    eyeWidth = 22f,
+                    eyeHeight = 10f,
+                    facialFeaturesBounds = RectF(112f, 80f, 188f, 150f),
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.88f,
+                    matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+                    isEligibleMatch = true
+                )
+            ),
+            rejectedFaceBounds = listOf(RectF(300f, 60f, 360f, 130f)),
+            limbRegions = listOf(
+                com.example.domain.model.LimbBlurRegion(
+                    centerX = 150f,
+                    centerY = 220f,
+                    halfLength = 40f,
+                    halfThickness = 15f,
+                    angleDeg = 0f,
+                    category = com.example.domain.model.LimbCategory.HAND_ARM,
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.88f
+                )
+            )
+        )
+        val scaled = PersonDetectorEngine.scaleDetectionResultToDimensions(
+            result = compactResult,
+            sourceWidth = 576,
+            sourceHeight = 324,
+            targetWidth = 1152,
+            targetHeight = 648
+        )
+        val scaledFace = scaled.faceBounds.single()
+        assertEquals(200f, scaledFace.left, 0.01f)
+        assertEquals(100f, scaledFace.top, 0.01f)
+        assertEquals(400f, scaledFace.right, 0.01f)
+        assertEquals(340f, scaledFace.bottom, 0.01f)
+
+        val scaledRegion = scaled.faceRegions.single()
+        assertEquals(260f, scaledRegion.leftEyeCenter!!.x, 0.01f)
+        assertEquals(190f, scaledRegion.leftEyeCenter!!.y, 0.01f)
+        assertEquals(340f, scaledRegion.rightEyeCenter!!.x, 0.01f)
+        assertEquals(44f, scaledRegion.eyeWidth, 0.01f)
+        assertEquals(20f, scaledRegion.eyeHeight, 0.01f)
+        assertEquals(224f, scaledRegion.facialFeaturesBounds!!.left, 0.01f)
+        assertEquals(600f, scaled.rejectedFaceBounds.single().left, 0.01f)
+        assertEquals(300f, scaled.limbRegions.single().centerX, 0.01f)
+        assertEquals(440f, scaled.limbRegions.single().centerY, 0.01f)
+        assertEquals(80f, scaled.limbRegions.single().halfLength, 0.01f)
+        assertEquals(30f, scaled.limbRegions.single().halfThickness, 0.01f)
+        assertEquals(com.example.domain.model.TrackMatchState.MATCHED_LOCKED, scaledRegion.matchState)
+        assertTrue(scaledRegion.isEligibleMatch)
+    }
 }
 
 

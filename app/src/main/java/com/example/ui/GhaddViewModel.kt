@@ -1140,8 +1140,10 @@ class GhaddViewModel(
                 val hasMovingCameraTrack = currentCameraTracks.any {
                     abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
                 }
+                val inCameraReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
                 val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
-                val isStaticHold = !settingsChanged &&
+                val isStaticHold = !inCameraReacquireSweep &&
+                    !settingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedCameraTrack &&
@@ -1417,24 +1419,51 @@ class GhaddViewModel(
                 }
 
                 val inferStart = System.nanoTime() / 1_000_000L
-                val rawResult = detector.detect(
-                    bitmap = frameBitmap,
-                    target = activeSettings.blurTarget,
-                    powerProfile = activeSettings.powerProfile,
-                    streamMode = true,
-                    personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
-                    occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
-                    aiObservationLevel = activeSettings.aiObservationLevel,
-                    confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                    facialFeaturesOnly = true,
-                    onProvisionalResult = { provisional ->
-                        applyCameraDetection(provisional, isProvisional = true)
-                    }
+                val sweepCamBitmap = if (inCameraReacquireSweep &&
+                    maxOf(frameBitmap.width, frameBitmap.height) > PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                ) {
+                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+                } else {
+                    frameBitmap
+                }
+                val sweepCamWidth = sweepCamBitmap.width
+                val sweepCamHeight = sweepCamBitmap.height
+                val rawResult = try {
+                    detector.detect(
+                        bitmap = sweepCamBitmap,
+                        target = activeSettings.blurTarget,
+                        powerProfile = activeSettings.powerProfile,
+                        streamMode = true,
+                        personFilter = activeSettings.personFilter,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
+                        occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
+                        aiObservationLevel = activeSettings.aiObservationLevel,
+                        confidenceThreshold = activeSettings.confidenceThreshold,
+                        immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                        facialFeaturesOnly = true,
+                        onProvisionalResult = { provisional ->
+                            val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
+                                result = provisional,
+                                sourceWidth = sweepCamWidth,
+                                sourceHeight = sweepCamHeight,
+                                targetWidth = frameBitmap.width,
+                                targetHeight = frameBitmap.height
+                            )
+                            applyCameraDetection(scaledProvisional, isProvisional = true)
+                        }
+                    )
+                } finally {
+                    if (sweepCamBitmap !== frameBitmap && !sweepCamBitmap.isRecycled) sweepCamBitmap.recycle()
+                }
+                val scaledResult = PersonDetectorEngine.scaleDetectionResultToDimensions(
+                    result = rawResult,
+                    sourceWidth = sweepCamWidth,
+                    sourceHeight = sweepCamHeight,
+                    targetWidth = frameBitmap.width,
+                    targetHeight = frameBitmap.height
                 )
                 lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
-                applyCameraDetection(rawResult, isProvisional = false)
+                applyCameraDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
             }
@@ -1623,8 +1652,10 @@ class GhaddViewModel(
                 val hasMovingLiveTrack = currentLiveTracks.any {
                     abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
                 }
+                val inVideoReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
                 val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
-                val isStaticHold = !liveSettingsChanged &&
+                val isStaticHold = !inVideoReacquireSweep &&
+                    !liveSettingsChanged &&
                     sceneChange == SceneChangeType.STATIC &&
                     !regionOrEntryChanged &&
                     !hasMissedLiveTrack &&
@@ -1895,24 +1926,51 @@ class GhaddViewModel(
                 }
 
                 val inferStart = System.nanoTime() / 1_000_000L
-                val rawResult = detector.detect(
-                    bitmap = frameBitmap,
-                    target = activeSettings.blurTarget,
-                    powerProfile = activeSettings.powerProfile,
-                    streamMode = true,
-                    personFilter = activeSettings.personFilter,
-                    silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
-                    occludedNormalizedRegions = _liveVideoRegions.value,
-                    aiObservationLevel = activeSettings.aiObservationLevel,
-                    confidenceThreshold = activeSettings.confidenceThreshold,
-                    immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                    facialFeaturesOnly = true,
-                    onProvisionalResult = { provisional ->
-                        applyVideoDetection(provisional, isProvisional = true)
-                    }
+                val sweepVideoBitmap = if (inVideoReacquireSweep &&
+                    maxOf(frameBitmap.width, frameBitmap.height) > PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                ) {
+                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+                } else {
+                    frameBitmap
+                }
+                val sweepVideoWidth = sweepVideoBitmap.width
+                val sweepVideoHeight = sweepVideoBitmap.height
+                val rawResult = try {
+                    detector.detect(
+                        bitmap = sweepVideoBitmap,
+                        target = activeSettings.blurTarget,
+                        powerProfile = activeSettings.powerProfile,
+                        streamMode = true,
+                        personFilter = activeSettings.personFilter,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
+                        occludedNormalizedRegions = _liveVideoRegions.value,
+                        aiObservationLevel = activeSettings.aiObservationLevel,
+                        confidenceThreshold = activeSettings.confidenceThreshold,
+                        immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
+                        facialFeaturesOnly = true,
+                        onProvisionalResult = { provisional ->
+                            val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
+                                result = provisional,
+                                sourceWidth = sweepVideoWidth,
+                                sourceHeight = sweepVideoHeight,
+                                targetWidth = frameBitmap.width,
+                                targetHeight = frameBitmap.height
+                            )
+                            applyVideoDetection(scaledProvisional, isProvisional = true)
+                        }
+                    )
+                } finally {
+                    if (sweepVideoBitmap !== frameBitmap && !sweepVideoBitmap.isRecycled) sweepVideoBitmap.recycle()
+                }
+                val scaledResult = PersonDetectorEngine.scaleDetectionResultToDimensions(
+                    result = rawResult,
+                    sourceWidth = sweepVideoWidth,
+                    sourceHeight = sweepVideoHeight,
+                    targetWidth = frameBitmap.width,
+                    targetHeight = frameBitmap.height
                 )
                 lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
-                applyVideoDetection(rawResult, isProvisional = false)
+                applyVideoDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
             }

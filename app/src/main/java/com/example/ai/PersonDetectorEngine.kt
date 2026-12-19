@@ -202,6 +202,19 @@ class PersonDetectorEngine(
         PoseDetection.getClient(options)
     }
 
+    @Volatile private var reacquisitionUntilMs: Long = 0L
+
+    fun isReacquisitionSweepActive(nowMs: Long = safeElapsedRealtime()): Boolean =
+        reacquisitionUntilMs > 0L && nowMs <= reacquisitionUntilMs
+
+    fun triggerReacquisitionSweep(nowMs: Long = safeElapsedRealtime()) {
+        reacquisitionUntilMs = nowMs + REACQUISITION_WINDOW_MS
+    }
+
+    fun clearReacquisitionSweep() {
+        reacquisitionUntilMs = 0L
+    }
+
     fun resetTrackingState() {
         synchronized(genderTrackStates) { genderTrackStates.clear() }
         synchronized(faceHumanCache) { faceHumanCache.clear() }
@@ -211,6 +224,7 @@ class PersonDetectorEngine(
         lockedFilterTrackId = null
         lockedFilterNormBounds = null
         lockedFilterLastSeenMs = 0L
+        triggerReacquisitionSweep()
     }
 
     suspend fun warmUp(
@@ -400,6 +414,7 @@ class PersonDetectorEngine(
             }
 
             val scanSeq = if (streamMode) streamScanSeq++ else 0
+            val inReacquisitionSweep = streamMode && isReacquisitionSweepActive(nowMs)
             val shouldRunStreamTilePass = if (!streamMode) {
                 facialFeaturesOnly ||
                     target == BlurTarget.EYES_ONLY ||
@@ -407,7 +422,8 @@ class PersonDetectorEngine(
                     target == BlurTarget.PERSONS_AND_FACES ||
                     candidates.isEmpty()
             } else {
-                candidates.isEmpty() ||
+                inReacquisitionSweep ||
+                    candidates.isEmpty() ||
                     (powerProfile != PowerProfile.BATTERY_SAVER &&
                         candidates.size <= 3 &&
                         (candidates.any { it.inferFaceWidthPx < 92f } || (scanSeq and 1) == 0))
@@ -786,6 +802,7 @@ class PersonDetectorEngine(
                 allHumanFaceRegions.add(resolvedRegion)
 
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
+                    clearReacquisitionSweep()
                     acceptedRegions.add(
                         resolvedRegion.copy(
                             matchState = TrackMatchState.MATCHED_LOCKED,
@@ -829,8 +846,10 @@ class PersonDetectorEngine(
                             lockedFilterTrackId = matchedRegion.trackingId ?: lockedFilterTrackId
                             lockedFilterNormBounds = RectF(normRect)
                             lockedFilterLastSeenMs = nowMs
+                            clearReacquisitionSweep()
                             acceptedRegions.add(0, matchedRegion)
                         } else {
+                            clearReacquisitionSweep()
                             acceptedRegions.add(matchedRegion)
                         }
                         if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
@@ -1484,14 +1503,33 @@ class PersonDetectorEngine(
             PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
         }
 
-        for (i in 0 until min(candidates.size, 3)) {
-            val baseRegion = candidates[i].region
+        val inSweep = isReacquisitionSweepActive(nowMs)
+        val orderedCandidates = if (inSweep && candidates.size > 1) {
+            val midX = frameW * 0.5f
+            val midY = frameH * 0.5f
+            candidates.sortedByDescending { c ->
+                val b = c.region.bounds
+                val areaNorm = (b.width() * b.height()) / (frameW * frameH).coerceAtLeast(1f)
+                val distNorm = hypot(((b.centerX() - midX) / frameW).toDouble(), ((b.centerY() - midY) / frameH).toDouble()).toFloat()
+                areaNorm * 2.4f - distNorm * 0.65f
+            }
+        } else {
+            candidates
+        }
+
+        for (i in 0 until min(orderedCandidates.size, 3)) {
+            val baseRegion = orderedCandidates[i].region
             val tid = baseRegion.trackingId
             val cachedHuman = tid?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
             if (cachedHuman == false) continue
 
             if (personFilter == PersonFilter.WOMEN_AND_MEN) {
-                provisionalAccepted.add(baseRegion)
+                provisionalAccepted.add(
+                    baseRegion.copy(
+                        matchState = TrackMatchState.PENDING_TRIAGE,
+                        isEligibleMatch = true
+                    )
+                )
                 continue
             }
 
@@ -1512,7 +1550,13 @@ class PersonDetectorEngine(
                             maxOf(cachedState.emaFemaleConf, minFemConf)
                         } else {
                             minOf(cachedState.emaFemaleConf, maxFemForMale)
-                        }
+                        },
+                        matchState = if (cachedState.isIdentityLocked) {
+                            TrackMatchState.MATCHED_LOCKED
+                        } else {
+                            TrackMatchState.PENDING_TRIAGE
+                        },
+                        isEligibleMatch = true
                     )
                 )
                 continue
@@ -1531,8 +1575,16 @@ class PersonDetectorEngine(
             if (!quickPred.hasModelScore) continue
             val quickConf = quickPred.femaleConfidence
             val compatible = when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> quickConf >= maxOf(0.62f, minFemConf - 0.14f)
-                PersonFilter.MEN_ONLY -> quickConf <= minOf(0.38f, maxFemForMale + 0.14f)
+                PersonFilter.WOMEN_ONLY -> quickConf >= if (inSweep) {
+                    maxOf(0.58f, minFemConf - 0.16f)
+                } else {
+                    maxOf(0.62f, minFemConf - 0.14f)
+                }
+                PersonFilter.MEN_ONLY -> quickConf <= if (inSweep) {
+                    minOf(0.42f, maxFemForMale + 0.16f)
+                } else {
+                    minOf(0.38f, maxFemForMale + 0.14f)
+                }
                 PersonFilter.WOMEN_AND_MEN -> true
             }
             if (compatible) {
@@ -1543,7 +1595,9 @@ class PersonDetectorEngine(
                             maxOf(quickConf, minFemConf)
                         } else {
                             minOf(quickConf, maxFemForMale)
-                        }
+                        },
+                        matchState = TrackMatchState.PENDING_TRIAGE,
+                        isEligibleMatch = true
                     )
                 )
             }
@@ -2577,6 +2631,8 @@ class PersonDetectorEngine(
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
         const val FAST_TRIAGE_WINDOW_MS = 1000L
         const val FAST_TRIAGE_POLL_MS = 45L
+        const val REACQUISITION_WINDOW_MS = 1000L
+        const val REACQUISITION_MAX_SIDE_PX = 576
         private const val SPATIAL_SNAPSHOT_TTL_MS = 12_000L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
@@ -2619,6 +2675,65 @@ class PersonDetectorEngine(
                 aiObservationLevel == AiObservationLevel.HUMAN_PRECISION -> 95L
                 else -> 115L
             }
+        }
+
+        /**
+         * Scales pixel-space detection coordinates from a downscaled fast re-acquisition sweep
+         * bitmap back to the caller's full frame dimensions so overlay rendering stays exact.
+         */
+        fun scaleDetectionResultToDimensions(
+            result: DetectionMaskResult,
+            sourceWidth: Int,
+            sourceHeight: Int,
+            targetWidth: Int,
+            targetHeight: Int
+        ): DetectionMaskResult {
+            if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+                return result
+            }
+            if (sourceWidth == targetWidth && sourceHeight == targetHeight) {
+                return result
+            }
+            val sx = targetWidth.toFloat() / sourceWidth.toFloat()
+            val sy = targetHeight.toFloat() / sourceHeight.toFloat()
+            val sUniform = (sx + sy) * 0.5f
+
+            fun scaleRect(r: RectF): RectF = RectF(r.left * sx, r.top * sy, r.right * sx, r.bottom * sy)
+            fun scalePoint(p: PointF): PointF = PointF(p.x * sx, p.y * sy)
+
+            return result.copy(
+                faceBounds = result.faceBounds.map(::scaleRect),
+                rejectedFaceBounds = result.rejectedFaceBounds.map(::scaleRect),
+                faceRegions = result.faceRegions.map { region ->
+                    region.copy(
+                        bounds = scaleRect(region.bounds),
+                        faceContour = region.faceContour.map(::scalePoint),
+                        leftEyeCenter = region.leftEyeCenter?.let(::scalePoint),
+                        rightEyeCenter = region.rightEyeCenter?.let(::scalePoint),
+                        rightEyeOuterCorner = region.rightEyeOuterCorner?.let(::scalePoint),
+                        leftEyeOuterCorner = region.leftEyeOuterCorner?.let(::scalePoint),
+                        eyeWidth = region.eyeWidth * sx,
+                        eyeHeight = region.eyeHeight * sy,
+                        facialFeaturesBounds = region.facialFeaturesBounds?.let(::scaleRect),
+                        facialFeaturesContour = region.facialFeaturesContour.map(::scalePoint)
+                    )
+                },
+                limbRegions = result.limbRegions.map { limb ->
+                    val rad = Math.toRadians(limb.angleDeg.toDouble())
+                    val cosA = kotlin.math.cos(rad).toFloat()
+                    val sinA = kotlin.math.sin(rad).toFloat()
+                    val dirScale = kotlin.math.hypot((cosA * sx).toDouble(), (sinA * sy).toDouble()).toFloat()
+                        .takeIf { it > 0.001f } ?: sUniform
+                    val normScale = kotlin.math.hypot((-sinA * sx).toDouble(), (cosA * sy).toDouble()).toFloat()
+                        .takeIf { it > 0.001f } ?: sUniform
+                    limb.copy(
+                        centerX = limb.centerX * sx,
+                        centerY = limb.centerY * sy,
+                        halfLength = limb.halfLength * dirScale,
+                        halfThickness = limb.halfThickness * normScale
+                    )
+                }
+            )
         }
 
         internal fun shouldSuppressLowQualityLock(

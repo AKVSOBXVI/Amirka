@@ -597,8 +597,12 @@ class ScreenShieldService : Service() {
                             if (extracted.normalizedBounds.isNotEmpty()) {
                                 lastNonEmptyDetectionMs = nowMs
                                 consecutiveEmptyDetectorScans = 0
+                                detector.clearReacquisitionSweep()
                             } else {
                                 consecutiveEmptyDetectorScans++
+                                if (consecutiveEmptyDetectorScans >= 2 && hadActive) {
+                                    detector.triggerReacquisitionSweep(nowMs)
+                                }
                             }
                         }
 
@@ -925,11 +929,13 @@ class ScreenShieldService : Service() {
                             mainHandler.post { overlayView?.clearOverlay() }
                         }
 
+                        val inReacquireSweep = detector.isReacquisitionSweepActive(loopStart)
                         val currentTracks = motionTracker.currentTracks()
                         val hasMissedTrack = currentTracks.any { it.framesMissed > 0 }
                         val maxStaticHoldWithoutVerifyMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
                         val sinceLastDetect = loopStart - lastDetectorRunMsAtomic.get()
-                        val holdStaticOnly = dispatchedSceneChange == SceneChangeType.STATIC &&
+                        val holdStaticOnly = !inReacquireSweep &&
+                            dispatchedSceneChange == SceneChangeType.STATIC &&
                             !styleChanged &&
                             !regionOrEntryChanged &&
                             !hasMissedTrack &&
@@ -939,12 +945,16 @@ class ScreenShieldService : Service() {
 
                         if (holdStaticOnly) {
                             motionTracker.refreshHold(loopStart)
-                        } else if (!isMlWorkerBusy.get() || (loopStart - lastMlDispatchMs) >= 4L) {
+                        } else if (inReacquireSweep || !isMlWorkerBusy.get() || (loopStart - lastMlDispatchMs) >= 4L) {
                             lastMlDispatchMs = loopStart
-                            val mlMaxSide = when (activeSettings.powerProfile) {
-                                com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
-                                com.example.domain.model.PowerProfile.BALANCED -> 840
-                                com.example.domain.model.PowerProfile.BATTERY_SAVER -> 680
+                            val mlMaxSide = if (inReacquireSweep) {
+                                PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                            } else {
+                                when (activeSettings.powerProfile) {
+                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
+                                    com.example.domain.model.PowerProfile.BALANCED -> 840
+                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 680
+                                }
                             }
                             dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
                         }
