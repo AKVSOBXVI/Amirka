@@ -46,16 +46,28 @@ data class SharedTrackedRegion(
             SharedMotionTracker.TARGET_SUBFRAME_STEP_MS,
             95f
         )
-        val leadFactor = if (framesMissed == 0) 0.78f else 0f
-        val leadCapSec = windowMs / 1000f
+        val speedMag = max(abs(velocityPerSecX), abs(velocityPerSecY))
+        val isStationary = speedMag < SharedMotionTracker.DEADBAND_SPEED_PER_SEC
+        val leadFactor = if (framesMissed == 0 && !isStationary) 0.55f else 0f
+        val leadCapSec = min(windowMs / 1000f, SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
         return if (elapsedMs <= windowMs) {
             val t = (elapsedMs / windowMs).coerceIn(0f, 1f)
-            // C1 Hermite Smoothstep + 2nd-order velocity+acceleration forward lead for 2000 Hz tracking
+            // C1 Hermite Smoothstep with deadband-gated lead so stationary faces stay frozen rock-solid
             val smoothT = t * t * (3f - 2f * t)
-            val elapsedSec = elapsedMs / 1000f
+            val elapsedSec = min(elapsedMs / 1000f, SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
             val accelDtSq = 0.5f * elapsedSec * elapsedSec
-            val fwdX = (velocityPerSecX * elapsedSec + accelPerSecX * accelDtSq) * leadFactor * smoothT
-            val fwdY = (velocityPerSecY * elapsedSec + accelPerSecY * accelDtSq) * leadFactor * smoothT
+            val fwdX = if (isStationary) {
+                0f
+            } else {
+                ((velocityPerSecX * elapsedSec + accelPerSecX * accelDtSq) * leadFactor * smoothT)
+                    .coerceIn(-SharedMotionTracker.MAX_PREDICT_SHIFT_X, SharedMotionTracker.MAX_PREDICT_SHIFT_X)
+            }
+            val fwdY = if (isStationary) {
+                0f
+            } else {
+                ((velocityPerSecY * elapsedSec + accelPerSecY * accelDtSq) * leadFactor * smoothT)
+                    .coerceIn(-SharedMotionTracker.MAX_PREDICT_SHIFT_Y, SharedMotionTracker.MAX_PREDICT_SHIFT_Y)
+            }
             val w = prevBounds.width + (bounds.width - prevBounds.width) * smoothT
             val h = prevBounds.height + (bounds.height - prevBounds.height) * smoothT
             val maxL = (1f - w).coerceAtLeast(0f)
@@ -68,19 +80,22 @@ data class SharedTrackedRegion(
                 right = (l + w).coerceIn(l, 1f),
                 bottom = (top + h).coerceIn(top, 1f)
             )
+        } else if (isStationary) {
+            // Stationary target: freeze strictly at detected anchor bounds — zero phantom swinging
+            bounds
         } else {
-            val extraSec = ((elapsedMs - windowMs) / 1000f).coerceIn(0f, 1.85f)
-            val damping = exp((-extraSec * 1.55f).toDouble()).toFloat()
-            val accelTermSec = min(extraSec, 0.22f)
+            val extraSec = ((elapsedMs - windowMs) / 1000f).coerceIn(0f, SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
+            val damping = exp((-extraSec * 2.8f).toDouble()).toFloat()
+            val accelTermSec = min(extraSec, 0.08f)
             val accelHalfDtSq = 0.5f * accelTermSec * accelTermSec
             val w = bounds.width
             val h = bounds.height
             val baseLeadX = velocityPerSecX * leadCapSec * leadFactor
             val baseLeadY = velocityPerSecY * leadCapSec * leadFactor
             val shiftX = (baseLeadX + (velocityPerSecX * extraSec + accelPerSecX * accelHalfDtSq) * damping)
-                .coerceIn(-0.30f, 0.30f)
+                .coerceIn(-SharedMotionTracker.MAX_PREDICT_SHIFT_X, SharedMotionTracker.MAX_PREDICT_SHIFT_X)
             val shiftY = (baseLeadY + (velocityPerSecY * extraSec + accelPerSecY * accelHalfDtSq) * damping)
-                .coerceIn(-0.26f, 0.26f)
+                .coerceIn(-SharedMotionTracker.MAX_PREDICT_SHIFT_Y, SharedMotionTracker.MAX_PREDICT_SHIFT_Y)
             val l = (bounds.left + shiftX).coerceIn(0f, (1f - w).coerceAtLeast(0f))
             val top = (bounds.top + shiftY).coerceIn(0f, (1f - h).coerceAtLeast(0f))
             NormRect(
@@ -238,11 +253,17 @@ class SharedMotionTracker(
         }
         if (totalWeight <= 0f) return SharedSubframeMotionDelta()
         val inv = 1f / totalWeight
+        val rawDx = (sumDx * inv).coerceIn(-MAX_PREDICT_SHIFT_X, MAX_PREDICT_SHIFT_X)
+        val rawDy = (sumDy * inv).coerceIn(-MAX_PREDICT_SHIFT_Y, MAX_PREDICT_SHIFT_Y)
+        val deadDx = if (abs(rawDx) < 0.0035f) 0f else rawDx
+        val deadDy = if (abs(rawDy) < 0.0035f) 0f else rawDy
+        val rawSx = (sumScaleX * inv).coerceIn(0.92f, 1.12f)
+        val rawSy = (sumScaleY * inv).coerceIn(0.92f, 1.12f)
         return SharedSubframeMotionDelta(
-            dxNorm = (sumDx * inv).coerceIn(-0.30f, 0.30f),
-            dyNorm = (sumDy * inv).coerceIn(-0.26f, 0.26f),
-            scaleX = (sumScaleX * inv).coerceIn(0.84f, 1.22f),
-            scaleY = (sumScaleY * inv).coerceIn(0.84f, 1.22f),
+            dxNorm = deadDx,
+            dyNorm = deadDy,
+            scaleX = if (abs(rawSx - 1f) < 0.015f) 1f else rawSx,
+            scaleY = if (abs(rawSy - 1f) < 0.015f) 1f else rawSy,
             pivotXNorm = (sumPivotX * inv).coerceIn(0.05f, 0.95f),
             pivotYNorm = (sumPivotY * inv).coerceIn(0.05f, 0.95f)
         )
@@ -554,20 +575,52 @@ class SharedMotionTracker(
 
                 val dx = matched.centerX - existing.bounds.centerX
                 val dy = matched.centerY - existing.bounds.centerY
+                val dw = abs(matched.width - existing.bounds.width)
+                val dh = abs(matched.height - existing.bounds.height)
+                val insideDeadband = existing.framesMissed == 0 &&
+                    abs(dx) < DEADBAND_POSITION_NORM &&
+                    abs(dy) < DEADBAND_POSITION_NORM &&
+                    dw < DEADBAND_POSITION_NORM &&
+                    dh < DEADBAND_POSITION_NORM
+
+                if (insideDeadband) {
+                    // Hard deadband lock: when the face is stationary, freeze coordinates and zero velocity/accel
+                    // so the blur mask never swings or drifts on its own from ML micro-jitter.
+                    updatedTracks.add(
+                        SharedTrackedRegion(
+                            trackId = existing.trackId,
+                            bounds = existing.bounds,
+                            velocityX = 0f,
+                            velocityY = 0f,
+                            framesMissed = 0,
+                            lastSeenElapsedMs = nowElapsedMs,
+                            prevBounds = existing.bounds,
+                            lastUpdateElapsedMs = nowElapsedMs,
+                            interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 95f),
+                            velocityPerSecX = 0f,
+                            velocityPerSecY = 0f,
+                            lastUpdateElapsedNanos = nowElapsedNanos,
+                            accelPerSecX = 0f,
+                            accelPerSecY = 0f,
+                            isLocked = isStickyLocked,
+                            matchState = SharedTrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
+                    )
+                    continue
+                }
+
                 val innovX = matched.centerX - priorBounds.centerX
                 val innovY = matched.centerY - priorBounds.centerY
-                val dw = abs(matched.width - priorBounds.width)
-                val dh = abs(matched.height - priorBounds.height)
                 val innovation = max(abs(innovX), abs(innovY)) + max(dw, dh) * 0.5f
 
-                val instVxPerSec = (dx / dtSec).coerceIn(-2.8f, 2.8f)
-                val instVyPerSec = (dy / dtSec).coerceIn(-2.4f, 2.4f)
+                val instVxPerSec = (dx / dtSec).coerceIn(-MAX_VELOCITY_X_PER_SEC, MAX_VELOCITY_X_PER_SEC)
+                val instVyPerSec = (dy / dtSec).coerceIn(-MAX_VELOCITY_Y_PER_SEC, MAX_VELOCITY_Y_PER_SEC)
                 val prevSpeedPerSec = hypot(existing.velocityPerSecX.toDouble(), existing.velocityPerSecY.toDouble()).toFloat()
                 val instSpeedPerSec = hypot(instVxPerSec.toDouble(), instVyPerSec.toDouble()).toFloat()
                 val maxSpeedPerSec = max(prevSpeedPerSec, instSpeedPerSec)
                 val reversedDirX = dx * existing.velocityX < -0.0005f
                 val reversedDirY = dy * existing.velocityY < -0.0005f
-                val reversedDir = reversedDirX || reversedDirY
                 val refW = max(0.03f, priorBounds.width)
                 val refH = max(0.03f, priorBounds.height)
                 val absInnovX = abs(innovX)
@@ -595,7 +648,7 @@ class SharedMotionTracker(
                     else -> KALMAN_EMA_ALPHA
                 }
 
-                // Per-axis Adaptive EMA: suppresses stationary/orthogonal jitter while locking onto rapid motion
+                // Per-axis Adaptive EMA: anchors tightly to detected face bounds during movement
                 val gainX = adaptiveAxisGain(prevSpeedXPerSec, abs(instVxPerSec), absInnovX, relInnovX, reversedDirX, absSizeDeltaW)
                 val gainY = adaptiveAxisGain(prevSpeedYPerSec, abs(instVyPerSec), absInnovY, relInnovY, reversedDirY, absSizeDeltaH)
 
@@ -605,60 +658,67 @@ class SharedMotionTracker(
                     right = (priorBounds.right + (matched.right - priorBounds.right) * gainX).coerceIn(0f, 1f),
                     bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gainY).coerceIn(0f, 1f)
                 )
-                val relInnovation = max(relInnovX, relInnovY)
                 val velAlphaX = when {
                     reversedDirX || max(prevSpeedXPerSec, abs(instVxPerSec)) >= 0.32f || relInnovX >= 0.16f -> 0.78f
-                    max(prevSpeedXPerSec, abs(instVxPerSec)) < 0.06f && absInnovX < 0.008f -> 0.18f
+                    max(prevSpeedXPerSec, abs(instVxPerSec)) < DEADBAND_SPEED_PER_SEC && absInnovX < DEADBAND_POSITION_NORM -> 0.18f
                     else -> KALMAN_EMA_ALPHA
                 }
                 val velAlphaY = when {
                     reversedDirY || max(prevSpeedYPerSec, abs(instVyPerSec)) >= 0.32f || relInnovY >= 0.16f -> 0.78f
-                    max(prevSpeedYPerSec, abs(instVyPerSec)) < 0.06f && absInnovY < 0.008f -> 0.18f
+                    max(prevSpeedYPerSec, abs(instVyPerSec)) < DEADBAND_SPEED_PER_SEC && absInnovY < DEADBAND_POSITION_NORM -> 0.18f
                     else -> KALMAN_EMA_ALPHA
                 }
                 // Immediately flush stale opposing momentum on back-and-forth reversals to eliminate overshoot & lag
-                val smoothVx = if (reversedDirX) dx else existing.velocityX * (1f - velAlphaX) + dx * velAlphaX
-                val smoothVy = if (reversedDirY) dy else existing.velocityY * (1f - velAlphaY) + dy * velAlphaY
-
-                val smoothVxPerSec = if (reversedDirX) {
+                val rawSmoothVx = if (reversedDirX) dx else existing.velocityX * (1f - velAlphaX) + dx * velAlphaX
+                val rawSmoothVy = if (reversedDirY) dy else existing.velocityY * (1f - velAlphaY) + dy * velAlphaY
+                val rawSmoothVxPerSec = if (reversedDirX) {
                     instVxPerSec
                 } else {
                     existing.velocityPerSecX * (1f - velAlphaX) + instVxPerSec * velAlphaX
                 }
-                val smoothVyPerSec = if (reversedDirY) {
+                val rawSmoothVyPerSec = if (reversedDirY) {
                     instVyPerSec
                 } else {
                     existing.velocityPerSecY * (1f - velAlphaY) + instVyPerSec * velAlphaY
                 }
-                val instAxPerSec = ((instVxPerSec - existing.velocityPerSecX) / dtSec).coerceIn(-6.0f, 6.0f)
-                val instAyPerSec = ((instVyPerSec - existing.velocityPerSecY) / dtSec).coerceIn(-6.0f, 6.0f)
-                val accelAlphaX = if (reversedDirX) 0.65f else 0.32f
-                val accelAlphaY = if (reversedDirY) 0.65f else 0.32f
-                val smoothAxPerSec = when {
-                    reversedDirX -> (instAxPerSec * 0.65f).coerceIn(-6.0f, 6.0f)
-                    maxSpeedPerSec < 0.05f && innovation < 0.006f -> existing.accelPerSecX * 0.40f
-                    else -> (existing.accelPerSecX * (1f - accelAlphaX) + instAxPerSec * accelAlphaX).coerceIn(-6.0f, 6.0f)
+                val smoothVxPerSec = if (abs(rawSmoothVxPerSec) < DEADBAND_SPEED_PER_SEC) 0f else rawSmoothVxPerSec.coerceIn(-MAX_VELOCITY_X_PER_SEC, MAX_VELOCITY_X_PER_SEC)
+                val smoothVyPerSec = if (abs(rawSmoothVyPerSec) < DEADBAND_SPEED_PER_SEC) 0f else rawSmoothVyPerSec.coerceIn(-MAX_VELOCITY_Y_PER_SEC, MAX_VELOCITY_Y_PER_SEC)
+                val smoothVx = if (smoothVxPerSec == 0f) 0f else rawSmoothVx.coerceIn(-0.14f, 0.14f)
+                val smoothVy = if (smoothVyPerSec == 0f) 0f else rawSmoothVy.coerceIn(-0.12f, 0.12f)
+
+                val instAxPerSec = ((instVxPerSec - existing.velocityPerSecX) / dtSec).coerceIn(-3.5f, 3.5f)
+                val instAyPerSec = ((instVyPerSec - existing.velocityPerSecY) / dtSec).coerceIn(-3.5f, 3.5f)
+                val accelAlphaX = if (reversedDirX) 0.65f else 0.30f
+                val accelAlphaY = if (reversedDirY) 0.65f else 0.30f
+                val rawAx = when {
+                    smoothVxPerSec == 0f -> 0f
+                    reversedDirX -> (instAxPerSec * 0.65f).coerceIn(-3.5f, 3.5f)
+                    maxSpeedPerSec < DEADBAND_SPEED_PER_SEC && innovation < DEADBAND_POSITION_NORM -> 0f
+                    else -> (existing.accelPerSecX * (1f - accelAlphaX) + instAxPerSec * accelAlphaX).coerceIn(-3.5f, 3.5f)
                 }
-                val smoothAyPerSec = when {
-                    reversedDirY -> (instAyPerSec * 0.65f).coerceIn(-6.0f, 6.0f)
-                    maxSpeedPerSec < 0.05f && innovation < 0.006f -> existing.accelPerSecY * 0.40f
-                    else -> (existing.accelPerSecY * (1f - accelAlphaY) + instAyPerSec * accelAlphaY).coerceIn(-6.0f, 6.0f)
+                val rawAy = when {
+                    smoothVyPerSec == 0f -> 0f
+                    reversedDirY -> (instAyPerSec * 0.65f).coerceIn(-3.5f, 3.5f)
+                    maxSpeedPerSec < DEADBAND_SPEED_PER_SEC && innovation < DEADBAND_POSITION_NORM -> 0f
+                    else -> (existing.accelPerSecY * (1f - accelAlphaY) + instAyPerSec * accelAlphaY).coerceIn(-3.5f, 3.5f)
                 }
+                val smoothAxPerSec = if (abs(rawAx) < DEADBAND_ACCEL_PER_SEC) 0f else rawAx
+                val smoothAyPerSec = if (abs(rawAy) < DEADBAND_ACCEL_PER_SEC) 0f else rawAy
                 val anchorPrev = existing.interpolateBoundsAtNanos(nowElapsedNanos)
 
                 updatedTracks.add(
                     SharedTrackedRegion(
                         trackId = existing.trackId,
                         bounds = smoothedBounds,
-                        velocityX = smoothVx.coerceIn(-0.30f, 0.30f),
-                        velocityY = smoothVy.coerceIn(-0.26f, 0.26f),
+                        velocityX = smoothVx,
+                        velocityY = smoothVy,
                         framesMissed = 0,
                         lastSeenElapsedMs = nowElapsedMs,
                         prevBounds = anchorPrev,
                         lastUpdateElapsedMs = nowElapsedMs,
                         interpolationDurationMs = rawDtMs.toFloat().coerceIn(TARGET_SUBFRAME_STEP_MS, 95f),
-                        velocityPerSecX = smoothVxPerSec.coerceIn(-2.8f, 2.8f),
-                        velocityPerSecY = smoothVyPerSec.coerceIn(-2.4f, 2.4f),
+                        velocityPerSecX = smoothVxPerSec,
+                        velocityPerSecY = smoothVyPerSec,
                         lastUpdateElapsedNanos = nowElapsedNanos,
                         accelPerSecX = smoothAxPerSec,
                         accelPerSecY = smoothAyPerSec,
@@ -858,6 +918,17 @@ class SharedMotionTracker(
         const val KALMAN_EMA_ALPHA = 0.35f
         const val TARGET_HOLD_TIMEOUT_MS = PERSISTENCE_MS
         const val TARGET_MAX_HOLD_MISSED_FRAMES = 3600
+
+        // Strict stationary deadband & bounded prediction caps to prevent self-oscillation/drift
+        // while keeping smooth monotonic chase for genuinely fast-moving subjects.
+        const val DEADBAND_POSITION_NORM = 0.0085f
+        const val DEADBAND_SPEED_PER_SEC = 0.055f
+        const val DEADBAND_ACCEL_PER_SEC = 0.25f
+        const val MAX_PREDICT_EXTRAPOLATION_SEC = 0.22f
+        const val MAX_PREDICT_SHIFT_X = 0.22f
+        const val MAX_PREDICT_SHIFT_Y = 0.18f
+        const val MAX_VELOCITY_X_PER_SEC = 1.4f
+        const val MAX_VELOCITY_Y_PER_SEC = 1.2f
     }
 }
 

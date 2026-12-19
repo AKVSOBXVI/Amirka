@@ -2255,24 +2255,47 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
         lastStepUptimeNanos = nowNanos
 
-        // Continuous 2nd-order velocity + acceleration prediction & damping across PERSISTENCE_MS (1800ms)
-        val coastSec = (sinceConfirmMs / 1000f).coerceIn(0f, (activeWatchdogTtlMs / 1000f))
-        val accelSec = min(coastSec, 0.22f)
+        // Deadband-gated short extrapolation (max 85ms / +/-6% frame): prevents phantom swinging while
+        // keeping the mask locked tightly to live face movement across PERSISTENCE_MS (1800ms) hold.
+        val rawSinceSec = (sinceConfirmMs / 1000f).coerceAtLeast(0f)
+        val coastSec = rawSinceSec.coerceIn(0f, com.example.shared.SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
+        val accelSec = min(coastSec, 0.05f)
         val accelHalfDtSq = 0.5f * accelSec * accelSec
-        val damping = kotlin.math.exp((-coastSec * 1.55).toDouble()).toFloat()
-        val canCoast = sinceConfirmMs <= activeWatchdogTtlMs.toFloat()
+        val damping = kotlin.math.exp(-rawSinceSec * 2.8).toFloat()
 
         val angleAlpha = (1.0 - kotlin.math.exp(-dtMs / 18.0)).toFloat().coerceIn(0.03f, 0.88f)
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]
             val base = baseTargetRectPool[i]
-            val vxSec = velocityPerSecXPool[i]
-            val vySec = velocityPerSecYPool[i]
-            val axSec = accelPerSecXPool.getOrElse(i) { 0f }
-            val aySec = accelPerSecYPool.getOrElse(i) { 0f }
-            val shiftX = ((vxSec * coastSec + axSec * accelHalfDtSq) * damping).coerceIn(-0.34f, 0.34f)
-            val shiftY = ((vySec * coastSec + aySec * accelHalfDtSq) * damping).coerceIn(-0.28f, 0.28f)
+            val rawVx = velocityPerSecXPool[i].coerceIn(
+                -com.example.shared.SharedMotionTracker.MAX_VELOCITY_X_PER_SEC,
+                com.example.shared.SharedMotionTracker.MAX_VELOCITY_X_PER_SEC
+            )
+            val rawVy = velocityPerSecYPool[i].coerceIn(
+                -com.example.shared.SharedMotionTracker.MAX_VELOCITY_Y_PER_SEC,
+                com.example.shared.SharedMotionTracker.MAX_VELOCITY_Y_PER_SEC
+            )
+            val vxSec = if (abs(rawVx) < com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC) 0f else rawVx
+            val vySec = if (abs(rawVy) < com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC) 0f else rawVy
+            val axSec = if (vxSec == 0f) 0f else accelPerSecXPool.getOrElse(i) { 0f }.coerceIn(-3.5f, 3.5f)
+            val aySec = if (vySec == 0f) 0f else accelPerSecYPool.getOrElse(i) { 0f }.coerceIn(-3.5f, 3.5f)
+            val shiftX = if (vxSec == 0f) {
+                0f
+            } else {
+                ((vxSec * coastSec + axSec * accelHalfDtSq) * damping).coerceIn(
+                    -com.example.shared.SharedMotionTracker.MAX_PREDICT_SHIFT_X,
+                    com.example.shared.SharedMotionTracker.MAX_PREDICT_SHIFT_X
+                )
+            }
+            val shiftY = if (vySec == 0f) {
+                0f
+            } else {
+                ((vySec * coastSec + aySec * accelHalfDtSq) * damping).coerceIn(
+                    -com.example.shared.SharedMotionTracker.MAX_PREDICT_SHIFT_Y,
+                    com.example.shared.SharedMotionTracker.MAX_PREDICT_SHIFT_Y
+                )
+            }
             val bw = base.width()
             val bh = base.height()
             val dstL = (base.left + shiftX).coerceIn(0f, (1f - bw).coerceAtLeast(0f))
@@ -2288,23 +2311,27 @@ private class ShieldOverlayView(context: Context) : View(context) {
             val curAng = displayAnglePool[i]
             val angDiff = abs(targetAng - curAng)
             val speedMag = abs(vxSec) + abs(vySec)
-            // Adaptive EMA: high damping when stationary (eliminates jitter), near-instantaneous tracking on fast L/R motion
             val adaptiveTauMs = when {
                 abs(vxSec) >= 0.25f || speedMag >= 0.30f || delta >= 0.030f -> 3.5
                 abs(vxSec) >= 0.09f || speedMag >= 0.10f || delta >= 0.012f -> 9.5
                 else -> 22.0
             }
             val posAlpha = (1.0 - kotlin.math.exp(-dtMs / adaptiveTauMs)).toFloat().coerceIn(0.03f, 0.96f)
-            if (delta > 0.0008f || angDiff > 0.25f || (canCoast && speedMag > 0.02f)) {
+            if (delta > 0.0012f || angDiff > 0.25f || (damping > 0.08f && speedMag > com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC)) {
                 anySignificantDelta = true
             }
-            cur.set(
-                cur.left + (dstL - cur.left) * posAlpha,
-                cur.top + (dstT - cur.top) * posAlpha,
-                cur.right + (dstR - cur.right) * posAlpha,
-                cur.bottom + (dstB - cur.bottom) * posAlpha
-            )
-            displayAnglePool[i] = curAng + (targetAng - curAng) * angleAlpha
+            if (delta <= 0.0012f && speedMag == 0f) {
+                // Snap cleanly to anchor at rest so there is zero residual wobble
+                cur.set(dstL, dstT, dstR, dstB)
+            } else {
+                cur.set(
+                    cur.left + (dstL - cur.left) * posAlpha,
+                    cur.top + (dstT - cur.top) * posAlpha,
+                    cur.right + (dstR - cur.right) * posAlpha,
+                    cur.bottom + (dstB - cur.bottom) * posAlpha
+                )
+            }
+            displayAnglePool[i] = if (angDiff <= 0.25f) targetAng else curAng + (targetAng - curAng) * angleAlpha
         }
         return anySignificantDelta
     }

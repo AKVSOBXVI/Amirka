@@ -2131,7 +2131,7 @@ private fun LiveVideoRecorderBox(
     }
 
     val latestOverlay by rememberUpdatedState(overlayBitmap)
-    val latestIsRecording by rememberUpdatedState(isRecording)
+    val latestIsRecording by rememberUpdatedState(isRecording && !isFinalizing)
     val hasActiveOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
 
     LaunchedEffect(isRecording) {
@@ -2239,14 +2239,19 @@ private fun LiveVideoRecorderBox(
                                 if (!recordingNow && !shouldScan) return@setAnalyzer
 
                                 val captureWallNanos = System.nanoTime()
-                                val sensorTsMs = imageProxy.imageInfo.timestamp / 1_000_000L
+                                val sensorTsNs = imageProxy.imageInfo.timestamp.takeIf { it > 0L } ?: captureWallNanos
+                                val sensorTsMs = sensorTsNs / 1_000_000L
                                 val rawBmp = imageProxy.toBitmap()
                                 val rotation = imageProxy.imageInfo.rotationDegrees
                                 val isFront = actualLensFacing == CameraSelector.LENS_FACING_FRONT
                                 val oriented = if (rotation != 0 || isFront) {
                                     val matrix = Matrix().apply {
                                         if (rotation != 0) postRotate(rotation.toFloat())
-                                        if (isFront) postScale(-1f, 1f)
+                                        if (isFront) {
+                                            val cx = if (rotation == 90 || rotation == 270) rawBmp.height * 0.5f else rawBmp.width * 0.5f
+                                            val cy = if (rotation == 90 || rotation == 270) rawBmp.width * 0.5f else rawBmp.height * 0.5f
+                                            postScale(-1f, 1f, cx, cy)
+                                        }
                                     }
                                     Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true)
                                         .also { if (it !== rawBmp) rawBmp.recycle() }
@@ -2261,7 +2266,13 @@ private fun LiveVideoRecorderBox(
                                         }
                                     }
                                     if (recordingNow) {
-                                        recorder.submitFrame(oriented)
+                                        // Record the exact merged frame (camera + locked blur overlay) with sensor timestamp
+                                        val activeOverlaySnapshot = latestOverlay?.takeUnless { it.isRecycled }
+                                        recorder.submitFrame(
+                                            cameraFrame = oriented,
+                                            overlayBitmap = activeOverlaySnapshot,
+                                            frameTimestampNs = sensorTsNs
+                                        )
                                     }
                                     if (shouldScan) {
                                         onScanFrameSynced(oriented, sensorTsMs, captureWallNanos)
@@ -2448,10 +2459,10 @@ private fun LiveVideoRecorderBox(
                                     recorder.stop { file ->
                                         mainExecutor.execute {
                                             isFinalizing = false
-                                            if (file != null) {
+                                            if (file != null && file.exists() && file.length() > 1024L) {
                                                 onVideoRecordedFile(file)
                                             } else {
-                                                cameraError = "لم يتم حفظ لقطة كافية؛ جرّب التصوير لمدة أطول قليلاً."
+                                                cameraError = "لم يُحفظ مقطع صالح أو ظهرت إطارات سوداء؛ جرّب التصوير لمدة أطول قليلاً."
                                             }
                                         }
                                     }

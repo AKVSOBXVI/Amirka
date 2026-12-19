@@ -970,19 +970,50 @@ object BlurRenderer {
         }
 
         val maskBmp = detection.maskBitmap?.takeUnless { it.isRecycled }
-        val includePersonMask = (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES) &&
+        val isBodyMode = target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES
+        val rejectedBounds = detection.rejectedFaceBounds
+        val isMixedGroupScene = rejectedBounds.isNotEmpty() || strictLockedEligibleOnly
+        val includePersonMask = isBodyMode &&
             (regionsToRender.isNotEmpty() ||
-                (!strictLockedEligibleOnly &&
-                    detection.personCoveragePercent >= 2 &&
-                    detection.rejectedFaceBounds.isEmpty()))
+                (!isMixedGroupScene && detection.personCoveragePercent >= 2))
+
+        fun isCloserToRejected(pixelRect: RectF): Boolean {
+            if (rejectedBounds.isEmpty()) return false
+            val cx = pixelRect.centerX()
+            var minRejDist = Float.MAX_VALUE
+            var rejOverlaps = false
+            for (rej in rejectedBounds) {
+                val dist = abs(cx - rej.centerX())
+                if (dist < minRejDist) minRejDist = dist
+                val interL = max(rej.left, pixelRect.left)
+                val interT = max(rej.top, pixelRect.top)
+                val interR = min(rej.right, pixelRect.right)
+                val interB = min(rej.bottom, pixelRect.bottom)
+                if (interR > interL && interB > interT) {
+                    val interArea = (interR - interL) * (interB - interT)
+                    val rejArea = (rej.width() * rej.height()).coerceAtLeast(1f)
+                    if (interArea / rejArea >= 0.20f) rejOverlaps = true
+                }
+            }
+            if (regionsToRender.isEmpty()) return true
+            var minAccDist = Float.MAX_VALUE
+            for (acc in regionsToRender) {
+                val dist = abs(cx - acc.bounds.centerX())
+                if (dist < minAccDist) minAccDist = dist
+            }
+            return rejOverlaps && minRejDist <= minAccDist * 1.15f
+        }
 
         if (includePersonMask && maskBmp != null) {
-            maskCanvas.drawBitmap(
-                maskBmp,
-                null,
-                RectF(0f, 0f, width.toFloat(), height.toFloat()),
-                maskPaint
-            )
+            if (!isMixedGroupScene) {
+                // Single-class scene (zero rejected subjects): safe to paint full segmentation silhouette
+                maskCanvas.drawBitmap(
+                    maskBmp,
+                    null,
+                    RectF(0f, 0f, width.toFloat(), height.toFloat()),
+                    maskPaint
+                )
+            }
             val blobs = PersonMotionTracker.extractNormalizedPersonBlobs(maskBmp, padRatio = 0.08f)
             if (blobs.isNotEmpty()) {
                 for (normBlob in blobs) {
@@ -992,6 +1023,18 @@ object BlurRenderer {
                         (normBlob.right * width).coerceIn(0f, width.toFloat()),
                         (normBlob.bottom * height).coerceIn(0f, height.toFloat())
                     )
+                    // Strict Group-Photo Zero-Leak: in mixed scenes, only include blobs matching a selected person
+                    if (isMixedGroupScene) {
+                        val matchesSelectedPerson = regionsToRender.any { region ->
+                            val fr = region.bounds
+                            val reachX = max(fr.width() * 1.25f, width * 0.07f)
+                            val horizMatch = fr.centerX() in (pixelBlob.left - reachX)..(pixelBlob.right + reachX)
+                            val vertMatch = fr.centerY() <= pixelBlob.bottom + fr.height() * 0.4f &&
+                                fr.bottom >= pixelBlob.top - fr.height() * 1.5f
+                            horizMatch && vertMatch
+                        }
+                        if (!matchesSelectedPerson || isCloserToRejected(pixelBlob)) continue
+                    }
                     renderedMaskBlobs.add(pixelBlob)
                     if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
                         drawSquareBoxMask(maskCanvas, pixelBlob, scratch)
@@ -1107,8 +1150,9 @@ object BlurRenderer {
             }
         }
 
-        if (detection.limbRegions.isNotEmpty()) {
+        if (target != BlurTarget.EYES_ONLY && detection.limbRegions.isNotEmpty()) {
             for (limb in detection.limbRegions) {
+                if (isCloserToRejected(limb.boundingRect())) continue
                 drawFeatheredRoundedRect(
                     canvas = maskCanvas,
                     cx = limb.centerX,
@@ -1122,8 +1166,8 @@ object BlurRenderer {
             }
         }
 
-        val fullPersonMaskRendered = includePersonMask && maskBmp != null && detection.personCoveragePercent >= 2
-        if (trackedNormalizedRegions.isNotEmpty()) {
+        val fullPersonMaskRendered = includePersonMask && maskBmp != null && detection.personCoveragePercent >= 2 && !isMixedGroupScene
+        if (trackedNormalizedRegions.isNotEmpty() && !(strictLockedEligibleOnly && regionsToRender.isEmpty())) {
             for ((idx, normRect) in trackedNormalizedRegions.withIndex()) {
                 val angleDeg = trackedAnglesDeg.getOrElse(idx) { 0f }.coerceIn(-55f, 55f)
                 val pixelRect = RectF(
@@ -1132,6 +1176,7 @@ object BlurRenderer {
                     (normRect.right * width).coerceIn(0f, width.toFloat()),
                     (normRect.bottom * height).coerceIn(0f, height.toFloat())
                 )
+                if (isCloserToRejected(pixelRect)) continue
                 val pixelArea = (pixelRect.width() * pixelRect.height()).coerceAtLeast(1f)
                 val coveredByFaceRegion = regionsToRender.any { region ->
                     val interL = max(region.bounds.left, pixelRect.left)
@@ -1253,6 +1298,48 @@ object BlurRenderer {
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // Explicit Zero-Leak carve-out: guarantee zero alpha blur/residue on unmatched/rejected subjects
+        // in group photos while stopping at the midpoint toward any adjacent matched neighbor.
+        if (rejectedBounds.isNotEmpty()) {
+            val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+            }
+            val wF = width.toFloat()
+            val hF = height.toFloat()
+            for (rej in rejectedBounds) {
+                var carveL = (rej.left - rej.width() * 0.08f).coerceIn(0f, wF)
+                var carveR = (rej.right + rej.width() * 0.08f).coerceIn(carveL, wF)
+                var carveT = (rej.top - rej.height() * 0.08f).coerceIn(0f, hF)
+                var carveB = if (isBodyMode) {
+                    hF
+                } else {
+                    (rej.bottom + rej.height() * 0.08f).coerceIn(carveT, hF)
+                }
+                if (isBodyMode) {
+                    val colPad = max(rej.width() * 0.35f, wF * 0.02f)
+                    carveL = (rej.left - colPad).coerceIn(0f, wF)
+                    carveR = (rej.right + colPad).coerceIn(carveL, wF)
+                }
+                // Respect midpoint boundary toward any matched neighbor so matched subjects stay intact
+                for (acc in regionsToRender) {
+                    val accBounds = acc.bounds
+                    val sameRow = accBounds.bottom >= rej.top - rej.height() * 0.5f &&
+                        accBounds.top <= rej.bottom + rej.height() * 0.5f
+                    if (!sameRow && !isBodyMode) continue
+                    val midX = (rej.centerX() + accBounds.centerX()) * 0.5f
+                    if (accBounds.centerX() < rej.centerX()) {
+                        carveL = max(carveL, midX)
+                    } else if (accBounds.centerX() > rej.centerX()) {
+                        carveR = min(carveR, midX)
+                    }
+                }
+                if (carveR > carveL + 1f && carveB > carveT + 1f) {
+                    maskCanvas.drawRect(carveL, carveT, carveR, carveB, clearPaint)
                 }
             }
         }

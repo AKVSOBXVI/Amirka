@@ -5713,6 +5713,157 @@ class PersonTrackingAndBlurTest {
         src.recycle()
         cleanBmp.recycle()
     }
+
+    @Test
+    fun stationaryFaceDeadbandFreezesMaskWithZeroSelfOscillation() {
+        val tracker = com.example.shared.SharedMotionTracker()
+        val anchor = com.example.shared.NormRect(0.35f, 0.25f, 0.55f, 0.50f)
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(anchor),
+            nowElapsedMs = 1000L
+        )
+        // Simulate subtle ML micro-jitter inside deadband (< 0.0085f)
+        val afterJitter = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(com.example.shared.NormRect(0.354f, 0.253f, 0.554f, 0.503f)),
+            nowElapsedMs = 1040L
+        ).tracks.first()
+        assertEquals("Stationary face must stay frozen at anchor left", anchor.left, afterJitter.bounds.left, 0.0001f)
+        assertEquals("Stationary face must zero X velocity", 0f, afterJitter.velocityPerSecX, 0.0001f)
+        assertEquals("Stationary face must zero Y velocity", 0f, afterJitter.velocityPerSecY, 0.0001f)
+        assertEquals("Stationary face must zero X accel", 0f, afterJitter.accelPerSecX, 0.0001f)
+        assertEquals("Stationary face must zero Y accel", 0f, afterJitter.accelPerSecY, 0.0001f)
+
+        // Even 500ms later, interpolation & subframe transform must NOT drift or swing
+        val laterBounds = afterJitter.interpolateBoundsAtNanos((1040L + 500L) * 1_000_000L)
+        assertEquals(anchor.left, laterBounds.left, 0.0001f)
+        assertEquals(anchor.top, laterBounds.top, 0.0001f)
+        val delta = tracker.subframeTransformSinceNanos(1040L * 1_000_000L, 1540L * 1_000_000L)
+        assertEquals(0f, delta.dxNorm, 0.0001f)
+        assertEquals(0f, delta.dyNorm, 0.0001f)
+    }
+
+    @Test
+    fun groupPhotoModesEnforceStrictZeroLeakAndCarveOutRejectedPerson() {
+        val w = 240
+        val h = 240
+        val src = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        src.eraseColor(android.graphics.Color.rgb(180, 150, 130))
+
+        // Shared person segmentation mask covering BOTH left (matched woman) & right (rejected man)
+        val sharedMask = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val mCanvas = android.graphics.Canvas(sharedMask)
+        val mPaint = android.graphics.Paint().apply { color = android.graphics.Color.WHITE }
+        mCanvas.drawRect(15f, 30f, 100f, 230f, mPaint)   // left person (matched woman)
+        mCanvas.drawRect(140f, 30f, 225f, 230f, mPaint)  // right person (rejected man)
+
+        val matchedWoman = DetectedFaceRegion(
+            trackingId = 10,
+            bounds = RectF(35f, 35f, 80f, 95f),
+            leftEyeCenter = PointF(65f, 58f),
+            rightEyeCenter = PointF(49f, 58f),
+            leftEyeOuterCorner = PointF(71f, 58f),
+            rightEyeOuterCorner = PointF(43f, 58f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.92f,
+            matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+            isEligibleMatch = true
+        )
+        val rejectedManBounds = RectF(160f, 35f, 205f, 95f)
+        val groupDetection = DetectionMaskResult(
+            maskBitmap = sharedMask,
+            faceBounds = listOf(matchedWoman.bounds),
+            personCoveragePercent = 50,
+            detectedFacesCount = 2,
+            processingTimeMs = 5L,
+            faceRegions = listOf(matchedWoman),
+            rejectedFaceBounds = listOf(rejectedManBounds)
+        )
+
+        for (mode in listOf(BlurTarget.FULL_FACE, BlurTarget.FULL_PERSON, BlurTarget.EYES_ONLY)) {
+            val overlay = BlurRenderer.renderSelectiveOverlayOnly(
+                source = src,
+                detection = groupDetection,
+                style = BlurStyle.GAUSSIAN,
+                target = mode,
+                intensity = 0.85f,
+                strictLockedEligibleOnly = true,
+                showTrackingIndicator = false
+            )
+            assertNotNull("Matched woman must be blurred in mode $mode", overlay)
+            val bmp = overlay!!
+            // Zero-Leak: check rejected man face & body center pixels have ZERO alpha
+            val rejFaceAlpha = android.graphics.Color.alpha(bmp.getPixel(182, 65))
+            val rejBodyAlpha = android.graphics.Color.alpha(bmp.getPixel(182, 165))
+            assertEquals("Zero-Leak violation on rejected man face in $mode", 0, rejFaceAlpha)
+            assertEquals("Zero-Leak violation on rejected man body in $mode", 0, rejBodyAlpha)
+
+            // Matched woman face/eyes MUST have visible blur
+            val accFaceAlpha = android.graphics.Color.alpha(bmp.getPixel(57, 58))
+            assertTrue("Matched woman must receive blur in $mode (alpha=$accFaceAlpha)", accFaceAlpha > 0)
+
+            // In FULL_FACE and EYES_ONLY, matched woman's lower body must NOT be blurred
+            if (mode == BlurTarget.FULL_FACE || mode == BlurTarget.EYES_ONLY) {
+                val accBodyAlpha = android.graphics.Color.alpha(bmp.getPixel(57, 180))
+                assertEquals("Mode $mode must NEVER blur lower body (alpha=$accBodyAlpha)", 0, accBodyAlpha)
+            }
+            bmp.recycle()
+        }
+
+        sharedMask.recycle()
+        src.recycle()
+    }
+
+    @Test
+    fun inAppVideoRecorderValidatesFramesCompositesOverlayAndRejectsBlackClips() {
+        val w = 64
+        val h = 64
+        val blackPixels = IntArray(w * h) { android.graphics.Color.BLACK }
+        assertFalse(
+            "All-black frame must be rejected as non-visible",
+            com.example.ai.InAppVideoRecorder.hasVisibleFrameContent(blackPixels, w, h)
+        )
+
+        val camBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        camBmp.eraseColor(android.graphics.Color.rgb(60, 140, 200))
+        val overlayBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        overlayBmp.eraseColor(android.graphics.Color.TRANSPARENT)
+        val oCanvas = android.graphics.Canvas(overlayBmp)
+        oCanvas.drawRect(
+            16f,
+            16f,
+            48f,
+            48f,
+            android.graphics.Paint().apply { color = android.graphics.Color.rgb(240, 40, 40) }
+        )
+
+        val merged = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        com.example.ai.InAppVideoRecorder.compositeCameraAndOverlay(merged, camBmp, overlayBmp)
+        val mergedPixels = IntArray(w * h)
+        merged.getPixels(mergedPixels, 0, w, 0, 0, w, h)
+        assertTrue(
+            "Merged camera + overlay frame must contain visible content",
+            com.example.ai.InAppVideoRecorder.hasVisibleFrameContent(mergedPixels, w, h)
+        )
+
+        // Verify YUV420 planar conversion produces valid limited-range non-black luminance
+        val yPlane = ByteArray(w * h)
+        val uPlane = ByteArray((w / 2) * (h / 2))
+        val vPlane = ByteArray((w / 2) * (h / 2))
+        com.example.ai.InAppVideoRecorder.argbToYuv420Planar(mergedPixels, w, h, yPlane, uPlane, vPlane)
+        val sampleY = yPlane[0].toInt() and 0xFF
+        assertTrue("Expected bright camera luminance in Y plane (got $sampleY)", sampleY > 50)
+
+        // Validate recording guard rejects 0 frames, 0 visible frames, unstarted muxer, and tiny files
+        assertFalse(com.example.ai.InAppVideoRecorder.validateRecordedStats(muxerStarted = true, encodedFrames = 0, visibleFrames = 0, fileSizeBytes = 50_000L))
+        assertFalse(com.example.ai.InAppVideoRecorder.validateRecordedStats(muxerStarted = true, encodedFrames = 10, visibleFrames = 0, fileSizeBytes = 50_000L))
+        assertFalse(com.example.ai.InAppVideoRecorder.validateRecordedStats(muxerStarted = false, encodedFrames = 10, visibleFrames = 10, fileSizeBytes = 50_000L))
+        assertFalse(com.example.ai.InAppVideoRecorder.validateRecordedStats(muxerStarted = true, encodedFrames = 10, visibleFrames = 10, fileSizeBytes = 200L))
+        assertTrue(com.example.ai.InAppVideoRecorder.validateRecordedStats(muxerStarted = true, encodedFrames = 10, visibleFrames = 8, fileSizeBytes = 50_000L))
+
+        camBmp.recycle()
+        overlayBmp.recycle()
+        merged.recycle()
+    }
 }
 
 

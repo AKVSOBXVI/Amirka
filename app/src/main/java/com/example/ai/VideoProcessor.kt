@@ -145,17 +145,26 @@ object VideoProcessor {
             }
 
             var muxerVideoTrack = -1
+            var firstRawPtsUs = -1L
+            var lastMuxedPtsUs = -1L
             val bufferInfo = MediaCodec.BufferInfo()
+            val writeInfo = MediaCodec.BufferInfo()
 
             fun drainEncoder(endOfStream: Boolean) {
                 if (endOfStream) {
-                    encoder.signalEndOfInputStream()
+                    runCatching { encoder.signalEndOfInputStream() }
                 }
-                while (true) {
-                    val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 10_000)
+                var tryAgainCount = 0
+                var loops = 0
+                val maxLoops = if (endOfStream) 200 else 64
+                while (loops < maxLoops) {
+                    loops++
+                    val outIndex = encoder.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000 else 0)
                     when {
                         outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                             if (!endOfStream) break
+                            tryAgainCount++
+                            if (tryAgainCount >= 25) break
                         }
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             if (!muxerStarted) {
@@ -165,12 +174,21 @@ object VideoProcessor {
                             }
                         }
                         outIndex >= 0 -> {
+                            tryAgainCount = 0
                             val encodedData = encoder.getOutputBuffer(outIndex)
                             if (encodedData != null && bufferInfo.size > 0 && muxerStarted) {
                                 if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                                     encodedData.position(bufferInfo.offset)
                                     encodedData.limit(bufferInfo.offset + bufferInfo.size)
-                                    muxer.writeSampleData(muxerVideoTrack, encodedData, bufferInfo)
+                                    val rawPts = bufferInfo.presentationTimeUs
+                                    if (firstRawPtsUs < 0L) firstRawPtsUs = rawPts
+                                    var normalizedPts = (rawPts - firstRawPtsUs).coerceAtLeast(0L)
+                                    if (lastMuxedPtsUs >= 0L && normalizedPts <= lastMuxedPtsUs) {
+                                        normalizedPts = lastMuxedPtsUs + max(16_667L, frameStepMs * 1000L)
+                                    }
+                                    lastMuxedPtsUs = normalizedPts
+                                    writeInfo.set(bufferInfo.offset, bufferInfo.size, normalizedPts, bufferInfo.flags)
+                                    muxer.writeSampleData(muxerVideoTrack, encodedData, writeInfo)
                                 }
                             }
                             encoder.releaseOutputBuffer(outIndex, false)
@@ -183,6 +201,7 @@ object VideoProcessor {
             }
 
             var detectedPeopleFrames = 0
+            var encodedFrames = 0
             var consecutiveHeavySkips = 0
             var lastInferLatencyMs = 0L
             var lastDetectorRunMs = -1000L
@@ -524,10 +543,12 @@ object VideoProcessor {
 
                     val canvas = inputSurface.lockCanvas(null)
                     try {
+                        canvas.drawColor(android.graphics.Color.BLACK)
                         canvas.drawBitmap(processedFrame, null, Rect(0, 0, encWidth, encHeight), null)
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
                     }
+                    encodedFrames++
                     processedFrame.recycle()
 
                     drainEncoder(false)
@@ -564,10 +585,15 @@ object VideoProcessor {
             }
             runCatching { audioExtractor.release() }
 
+            if (!muxerStarted || encodedFrames <= 0) {
+                runCatching { outFile.delete() }
+                throw IllegalStateException("فشل ترميز إطارات الفيديو؛ لم يُحفظ أي مقطع.")
+            }
+
             VideoProcessResult(
                 outputFile = outFile,
                 durationMs = durationMs,
-                totalFrames = totalFrames,
+                totalFrames = encodedFrames,
                 detectedPeopleFrames = detectedPeopleFrames
             )
         } finally {
@@ -578,6 +604,9 @@ object VideoProcessor {
                 runCatching { muxer?.stop() }
             }
             runCatching { muxer?.release() }
+            if (outFile.exists() && outFile.length() <= 1024L) {
+                runCatching { outFile.delete() }
+            }
         }
     }
 }
