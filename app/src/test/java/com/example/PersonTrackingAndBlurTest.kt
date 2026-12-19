@@ -836,13 +836,24 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(DetectedGender.FEMALE, afterNoise.latchedGender)
 
-        // Strong high-confidence opposite signal (0.05f male) corrects quickly when genuinely flipped
-        val afterStrongFlip = PersonDetectorEngine.resolveGenderWithHysteresis(
+        // Strict majority-vote hysteresis: a single noisy opposite frame (0.05f male) must NOT flip a latched woman
+        val singleOppositeDip = PersonDetectorEngine.resolveGenderWithHysteresis(
             prevState = afterNoise,
             prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.05f, hasModelScore = true),
             nowMs = 280L
         )
-        assertEquals(DetectedGender.MALE, afterStrongFlip.latchedGender)
+        assertEquals(DetectedGender.FEMALE, singleOppositeDip.latchedGender)
+
+        // Sustained opposite majority-vote readings (6+ consistent male frames) flip cleanly after resisting noise
+        var flipState = singleOppositeDip
+        for (i in 0 until 6) {
+            flipState = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = flipState,
+                prediction = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.05f, hasModelScore = true),
+                nowMs = 320L + i * 40L
+            )
+        }
+        assertEquals(DetectedGender.MALE, flipState.latchedGender)
     }
 
     @Test
@@ -5511,6 +5522,77 @@ class PersonTrackingAndBlurTest {
         validOverlay?.recycle()
         rawMask.recycle()
         src.recycle()
+    }
+
+    @Test
+    fun strictMajorityVoteHysteresisPreventsLockedWomanFromFlickeringOrUnblurring() {
+        val engine = PersonDetectorEngine(context = null)
+        assertEquals(null, engine.getLockedFaceBox())
+        assertEquals(null, engine.getLockedUnifiedTrackId())
+
+        val womanPred = GenderPrediction(DetectedGender.FEMALE, femaleConfidence = 0.88f, hasModelScore = true)
+        var state = PersonDetectorEngine.resolveGenderWithHysteresis(null, womanPred, nowMs = 1000L)
+        state = PersonDetectorEngine.resolveGenderWithHysteresis(state, womanPred, nowMs = 1045L)
+        state = PersonDetectorEngine.resolveGenderWithHysteresis(state, womanPred, nowMs = 1090L)
+        assertEquals(DetectedGender.FEMALE, state.latchedGender)
+        assertTrue(state.isIdentityLocked)
+
+        val lockedRegion = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = RectF(60f, 40f, 150f, 160f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = state.emaFemaleConf,
+            matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+            isEligibleMatch = true
+        )
+        // Transient blurry / low-confidence / opposite readings must NOT unblur a locked woman
+        val noisyReadings = listOf(0.42f, 0.35f, 0.25f, 0.15f)
+        for ((idx, conf) in noisyReadings.withIndex()) {
+            state = PersonDetectorEngine.resolveGenderWithHysteresis(
+                prevState = state,
+                prediction = GenderPrediction(
+                    gender = if (conf < 0.41f) DetectedGender.MALE else DetectedGender.UNKNOWN,
+                    femaleConfidence = conf,
+                    hasModelScore = true
+                ),
+                nowMs = 1135L + idx * 45L
+            )
+            assertEquals("Locked woman must stay FEMALE after noisy frame $conf", DetectedGender.FEMALE, state.latchedGender)
+            assertTrue("Identity lock must hold after transient dip $conf", state.isIdentityLocked)
+            assertTrue(
+                "Locked woman must stay accepted and blurred after noisy frame $conf",
+                PersonDetectorEngine.shouldAcceptStreamTarget(
+                    region = lockedRegion.copy(femaleConfidence = state.emaFemaleConf),
+                    genderState = state,
+                    personFilter = PersonFilter.WOMEN_ONLY,
+                    observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+                )
+            )
+        }
+
+        // An unrelated MALE subject under WOMEN_ONLY remains strictly rejected (Zero-Leak)
+        val manPred = GenderPrediction(DetectedGender.MALE, femaleConfidence = 0.12f, hasModelScore = true)
+        var manState = PersonDetectorEngine.resolveGenderWithHysteresis(null, manPred, nowMs = 2000L)
+        manState = PersonDetectorEngine.resolveGenderWithHysteresis(manState, manPred, nowMs = 2045L)
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = DetectedFaceRegion(
+                    trackingId = 88,
+                    bounds = RectF(180f, 40f, 260f, 150f),
+                    gender = DetectedGender.MALE,
+                    femaleConfidence = manState.emaFemaleConf
+                ),
+                genderState = manState,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.BALANCED_AUDIT
+            )
+        )
+
+        // Scene/video reset clears lockedFaceBox & unifiedTrackId and arms <= 1000ms sweep
+        engine.resetTrackingState()
+        assertEquals(null, engine.getLockedFaceBox())
+        assertEquals(null, engine.getLockedUnifiedTrackId())
+        assertTrue(engine.isReacquisitionSweepActive())
     }
 }
 

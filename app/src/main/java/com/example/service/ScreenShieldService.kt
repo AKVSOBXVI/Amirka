@@ -770,9 +770,10 @@ class ScreenShieldService : Service() {
                             rawDetection.maskBitmap?.recycle()
                         }
 
-                        val angles = if (isBand && extracted.eyeAnglesDeg.size == predictedNorm.size) {
+                        val trackRotationAngles = isBand || activeSettings.blurTarget == BlurTarget.FULL_FACE
+                        val angles = if (trackRotationAngles && extracted.eyeAnglesDeg.size == predictedNorm.size) {
                             extracted.eyeAnglesDeg
-                        } else if (isBand && activeEyeAnglesDeg.size == predictedNorm.size) {
+                        } else if (trackRotationAngles && activeEyeAnglesDeg.size == predictedNorm.size) {
                             activeEyeAnglesDeg
                         } else {
                             List(predictedNorm.size) { 0f }
@@ -1024,7 +1025,8 @@ class ScreenShieldService : Service() {
                             val velSec = interpolatedTracks.map { it.velocityPerSecX to it.velocityPerSecY }
                             val accelSec = interpolatedTracks.map { it.accelPerSecX to it.accelPerSecY }
                             val trackIds = interpolatedTracks.map { it.trackId }
-                            val angles = if (isBand && activeEyeAnglesDeg.size == predictedNorm.size) {
+                            val trackRotationAngles = isBand || activeSettings.blurTarget == BlurTarget.FULL_FACE
+                            val angles = if (trackRotationAngles && activeEyeAnglesDeg.size == predictedNorm.size) {
                                 activeEyeAnglesDeg
                             } else {
                                 List(predictedNorm.size) { 0f }

@@ -215,6 +215,10 @@ class PersonDetectorEngine(
         reacquisitionUntilMs = 0L
     }
 
+    fun getLockedFaceBox(): RectF? = lockedFilterNormBounds?.let { RectF(it) }
+
+    fun getLockedUnifiedTrackId(): Int? = lockedFilterTrackId
+
     fun resetTrackingState() {
         synchronized(genderTrackStates) { genderTrackStates.clear() }
         synchronized(faceHumanCache) { faceHumanCache.clear() }
@@ -924,9 +928,28 @@ class PersonDetectorEngine(
                                 usedBodyAttireFallback = usedBodyAttireFallback
                             )
 
-                        if ((matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) ||
+                        val lockedIdentityIntact = prevGenderState?.isIdentityLocked == true &&
+                            prevGenderState.latchedGender == expectedTargetGender &&
+                            (isHardLockedCandidate || matchesTrackMomentum)
+                        val oppositeMajorityConfirmed = when (expectedTargetGender) {
+                            DetectedGender.FEMALE ->
+                                (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) >= 6 &&
+                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) <= 1 &&
+                                    (nextGenderState?.emaFemaleConf ?: 1f) <= 0.24f
+                            DetectedGender.MALE ->
+                                (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) >= 6 &&
+                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) <= 1 &&
+                                    (nextGenderState?.emaFemaleConf ?: 0f) >= 0.76f
+                            DetectedGender.UNKNOWN -> false
+                        }
+
+                        if ((lockedIdentityIntact && !oppositeMajorityConfirmed) ||
+                            (matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) ||
                             provisionalNewTargetMatch
                         ) {
+                            val isStrictlyLocked = (lockedIdentityIntact && !oppositeMajorityConfirmed) ||
+                                matchesTrackMomentum ||
+                                isHardLockedCandidate
                             val acceptedProvisionalOrLocked = resolvedRegion.copy(
                                 gender = expectedTargetGender,
                                 femaleConfidence = when (expectedTargetGender) {
@@ -942,14 +965,15 @@ class PersonDetectorEngine(
                                     )
                                     DetectedGender.UNKNOWN -> resolvedRegion.femaleConfidence
                                 },
-                                matchState = if (matchesTrackMomentum || isHardLockedCandidate) {
+                                matchState = if (isStrictlyLocked) {
                                     TrackMatchState.MATCHED_LOCKED
                                 } else {
                                     TrackMatchState.PENDING_TRIAGE
                                 },
-                                isEligibleMatch = (matchesTrackMomentum || isHardLockedCandidate)
+                                isEligibleMatch = isStrictlyLocked
                             )
                             if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
+                                isStrictlyLocked &&
                                 (isHardLockedCandidate ||
                                     lockedFilterTrackId == null ||
                                     (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
@@ -958,14 +982,14 @@ class PersonDetectorEngine(
                                 lockedFilterNormBounds = RectF(normRect)
                                 lockedFilterLastSeenMs = nowMs
                                 acceptedRegions.add(0, acceptedProvisionalOrLocked)
-                            } else {
+                            } else if (isStrictlyLocked) {
                                 acceptedRegions.add(acceptedProvisionalOrLocked)
                             }
                             if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
                                 hasAmbiguousFemaleFallback = true
                             }
-                        } else if (!matchesTrackMomentum) {
-                            if (matchesHardLockById && confirmedOppositeGender) {
+                        } else if (!matchesTrackMomentum || oppositeMajorityConfirmed) {
+                            if (matchesHardLockById && confirmedOppositeGender && oppositeMajorityConfirmed) {
                                 lockedFilterTrackId = null
                                 lockedFilterNormBounds = null
                             }
@@ -2786,6 +2810,11 @@ class PersonDetectorEngine(
             )
             return when (personFilter) {
                 PersonFilter.WOMEN_ONLY -> {
+                    val lockedFemaleHold = state.isIdentityLocked &&
+                        state.latchedGender == DetectedGender.FEMALE &&
+                        state.confirmedFrames >= 2 &&
+                        !(maleVotes >= 6 && femaleVotes <= 1 && state.emaFemaleConf <= 0.24f)
+                    if (lockedFemaleHold) return true
                     if (strictGender != DetectedGender.FEMALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
@@ -2819,6 +2848,11 @@ class PersonDetectorEngine(
                     }
                 }
                 PersonFilter.MEN_ONLY -> {
+                    val lockedMaleHold = state.isIdentityLocked &&
+                        state.latchedGender == DetectedGender.MALE &&
+                        state.confirmedFrames >= 2 &&
+                        !(femaleVotes >= 6 && maleVotes <= 1 && state.emaFemaleConf >= 0.76f)
+                    if (lockedMaleHold) return true
                     if (strictGender != DetectedGender.MALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
@@ -2951,9 +2985,22 @@ class PersonDetectorEngine(
             )
             val preservedFirstSeen = prevState?.firstSeenAtMs?.takeIf { it > 0L } ?: nowMs
             val nextLatched = sharedNext.latchedGender.toAndroid()
-            val becameLocked = (prevState?.isIdentityLocked == true) ||
-                (sharedNext.confirmedFrames >= 2 && nextLatched != DetectedGender.UNKNOWN &&
-                    (sharedNext.emaFemaleConf >= 0.74f || sharedNext.emaFemaleConf <= 0.26f))
+            val flippedByConsensus = prevState != null &&
+                prevState.latchedGender != DetectedGender.UNKNOWN &&
+                nextLatched != prevState.latchedGender
+            val matchingVotes = sharedNext.recentVotes.count { it == sharedNext.latchedGender }
+            val oppositeVotes = sharedNext.recentVotes.count {
+                it != com.example.shared.SharedGender.UNKNOWN && it != sharedNext.latchedGender
+            }
+            val becameLocked = if (flippedByConsensus) {
+                false
+            } else {
+                (prevState?.isIdentityLocked == true) ||
+                    (sharedNext.confirmedFrames >= 2 && nextLatched != DetectedGender.UNKNOWN &&
+                        (sharedNext.emaFemaleConf >= 0.72f || sharedNext.emaFemaleConf <= 0.28f)) ||
+                    (sharedNext.confirmedFrames >= 3 && nextLatched != DetectedGender.UNKNOWN &&
+                        matchingVotes >= 3 && oppositeVotes == 0)
+            }
             return TrackedGenderState(
                 emaFemaleConf = sharedNext.emaFemaleConf,
                 latchedGender = nextLatched,

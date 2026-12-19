@@ -105,7 +105,7 @@ object SharedStrictFilterEngine {
 }
 
 class SharedTemporalGenderStabilizer(
-    private val historySize: Int = 5
+    private val historySize: Int = 7
 ) {
     private val historyByKey = HashMap<String, ArrayDeque<SharedGender>>()
     private val lockedGenderByKey = HashMap<String, SharedGender>()
@@ -163,7 +163,7 @@ class SharedTemporalGenderStabilizer(
 
         val stabilizedGender = when {
             locked == SharedGender.FEMALE -> {
-                if (maleCount >= 4 && femaleCount <= 1) {
+                if (maleCount >= 5 && femaleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.MALE
                     SharedGender.MALE
                 } else {
@@ -171,7 +171,7 @@ class SharedTemporalGenderStabilizer(
                 }
             }
             locked == SharedGender.MALE -> {
-                if (femaleCount >= 4 && maleCount <= 1) {
+                if (femaleCount >= 5 && maleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.FEMALE
                     SharedGender.FEMALE
                 } else {
@@ -179,11 +179,15 @@ class SharedTemporalGenderStabilizer(
                 }
             }
             femaleCount > maleCount && femaleCount >= 2 -> {
-                if (femaleCount >= 3) lockedGenderByKey[key] = SharedGender.FEMALE
+                if (femaleCount >= 3 && maleCount == 0 || femaleCount >= maleCount + 2) {
+                    lockedGenderByKey[key] = SharedGender.FEMALE
+                }
                 SharedGender.FEMALE
             }
             maleCount > femaleCount && maleCount >= 2 -> {
-                if (maleCount >= 3) lockedGenderByKey[key] = SharedGender.MALE
+                if (maleCount >= 3 && femaleCount == 0 || maleCount >= femaleCount + 2) {
+                    lockedGenderByKey[key] = SharedGender.MALE
+                }
                 SharedGender.MALE
             }
             region.gender != SharedGender.UNKNOWN -> region.gender
@@ -262,31 +266,35 @@ object SharedGenderHysteresis {
         }
 
         val prevLatched = prevState.latchedGender
-        val isDeeplyLocked = prevState.confirmedFrames >= 4 && prevLatched != SharedGender.UNKNOWN
-        val isOppositeStrong = !isDeeplyLocked && (
-            (prevLatched == SharedGender.FEMALE && rawConf <= 0.18f && !isSteepProfile && viewsConsistent) ||
-                (prevLatched == SharedGender.MALE && rawConf >= 0.82f && !isSteepProfile && viewsConsistent)
-            )
-
-        val alpha = when {
-            isOppositeStrong -> 0.82f
-            prevState.confirmedFrames == 0 -> 0.55f
-            isDeeplyLocked && rawVote == SharedGender.UNKNOWN -> 0.02f
-            isDeeplyLocked && rawVote != prevLatched -> 0.06f
-            isSteepProfile -> 0.14f
-            rawVote == SharedGender.UNKNOWN -> 0.20f
-            rawVote == prevLatched -> 0.45f
-            else -> 0.24f
-        }
-
-        val nextEma = (prevState.emaFemaleConf * (1f - alpha) + rawConf * alpha).coerceIn(0f, 1f)
+        val isDeeplyLocked = prevState.confirmedFrames >= 3 && prevLatched != SharedGender.UNKNOWN
         val updatedVotes = if (isDeeplyLocked && rawVote == SharedGender.UNKNOWN) {
             prevState.recentVotes
         } else {
-            (prevState.recentVotes + rawVote).takeLast(7)
+            (prevState.recentVotes + rawVote).takeLast(9)
         }
         val femaleVotes = updatedVotes.count { it == SharedGender.FEMALE }
         val maleVotes = updatedVotes.count { it == SharedGender.MALE }
+        val sustainedOppositeVotes = when (prevLatched) {
+            SharedGender.FEMALE -> maleVotes >= 3 && femaleVotes <= 1 && !isSteepProfile && viewsConsistent
+            SharedGender.MALE -> femaleVotes >= 3 && maleVotes <= 1 && !isSteepProfile && viewsConsistent
+            SharedGender.UNKNOWN -> false
+        }
+        // Strict majority-vote hysteresis: 1-2 noisy opposite readings barely move EMA;
+        // only sustained opposite consensus (3+ opposite vs <=1 matching) ramps convergence.
+        val alpha = when {
+            prevState.confirmedFrames == 0 -> 0.55f
+            isDeeplyLocked && rawVote == SharedGender.UNKNOWN -> 0.02f
+            rawVote != prevLatched && rawVote != SharedGender.UNKNOWN && sustainedOppositeVotes -> 0.28f
+            isDeeplyLocked && rawVote != prevLatched -> 0.05f
+            prevLatched != SharedGender.UNKNOWN && rawVote == SharedGender.UNKNOWN -> 0.08f
+            prevLatched != SharedGender.UNKNOWN && rawVote != prevLatched -> 0.10f
+            isSteepProfile -> 0.12f
+            rawVote == SharedGender.UNKNOWN -> 0.18f
+            rawVote == prevLatched -> 0.45f
+            else -> 0.20f
+        }
+
+        val nextEma = (prevState.emaFemaleConf * (1f - alpha) + rawConf * alpha).coerceIn(0f, 1f)
 
         val canSoftSeedOverride = prevState.confirmedFrames == 0 && (
             (viewsConsistent && (rawConf >= 0.62f || rawConf <= 0.38f)) ||
@@ -295,7 +303,6 @@ object SharedGenderHysteresis {
             )
 
         val nextLatched = when {
-            isOppositeStrong -> if (rawConf >= 0.5f) SharedGender.FEMALE else SharedGender.MALE
             prevLatched == SharedGender.UNKNOWN -> when {
                 canSoftSeedOverride -> if (rawConf >= 0.5f) SharedGender.FEMALE else SharedGender.MALE
                 femaleVotes >= 2 && maleVotes == 0 && nextEma >= 0.59f -> SharedGender.FEMALE
@@ -306,17 +313,17 @@ object SharedGenderHysteresis {
             }
             prevLatched == SharedGender.FEMALE -> {
                 val shouldReverse = if (isDeeplyLocked) {
-                    maleVotes >= 5 && femaleVotes <= 1 && nextEma <= 0.25f && !isSteepProfile && viewsConsistent
+                    maleVotes >= 6 && femaleVotes <= 1 && nextEma <= 0.24f && !isSteepProfile && viewsConsistent
                 } else {
-                    maleVotes >= 3 && femaleVotes <= 1 && nextEma <= 0.35f && !isSteepProfile
+                    maleVotes >= 4 && femaleVotes <= 1 && nextEma <= 0.30f && !isSteepProfile
                 }
                 if (shouldReverse) SharedGender.MALE else SharedGender.FEMALE
             }
             else -> {
                 val shouldReverse = if (isDeeplyLocked) {
-                    femaleVotes >= 5 && maleVotes <= 1 && nextEma >= 0.75f && !isSteepProfile && viewsConsistent
+                    femaleVotes >= 6 && maleVotes <= 1 && nextEma >= 0.76f && !isSteepProfile && viewsConsistent
                 } else {
-                    femaleVotes >= 3 && maleVotes <= 1 && nextEma >= 0.65f && !isSteepProfile
+                    femaleVotes >= 4 && maleVotes <= 1 && nextEma >= 0.70f && !isSteepProfile
                 }
                 if (shouldReverse) SharedGender.FEMALE else SharedGender.MALE
             }
