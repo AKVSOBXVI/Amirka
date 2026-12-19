@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -890,6 +891,8 @@ class GhaddViewModel(
     private val latestBrowserFrame = AtomicReference<PendingBrowserScan?>(null)
     private val lastLiveVideoQueuedNanos = AtomicLong(0L)
     private val lastLiveCameraQueuedNanos = AtomicLong(0L)
+    private val liveVideoQueueDroppedCount = AtomicLong(0L)
+    private val liveCameraQueueDroppedCount = AtomicLong(0L)
     private var lastLiveNonEmptyMs = 0L
     private var lastLiveDetectorRunMs = 0L
     private var lastLiveInferMs = 0L
@@ -1047,8 +1050,9 @@ class GhaddViewModel(
                 captureWallNanos = captureNanos
             )
         )
-        if (superseded != null && !superseded.frameBitmap.isRecycled) {
-            superseded.frameBitmap.recycle()
+        if (superseded != null) {
+            liveCameraQueueDroppedCount.incrementAndGet()
+            if (!superseded.frameBitmap.isRecycled) superseded.frameBitmap.recycle()
         }
         if (isLiveCameraScanning.compareAndSet(false, true)) {
             launchLiveCameraDrainLoop()
@@ -1141,26 +1145,6 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
                 }
                 val inCameraReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
-                val isStaticHold = !inCameraReacquireSweep &&
-                    !settingsChanged &&
-                    sceneChange == SceneChangeType.STATIC &&
-                    !regionOrEntryChanged &&
-                    !hasMissedCameraTrack &&
-                    !hasMovingCameraTrack &&
-                    _liveCameraOverlayBitmap.value != null &&
-                    lastLiveCameraDetectorRunMs > 0L &&
-                    (nowMs - lastLiveCameraDetectorRunMs) < maxStaticHoldMs
-
-                if (isStaticHold) {
-                    liveCameraConsecutiveSkips = 0
-                    liveCameraTracker.refreshHold(nowMs)
-                    if (liveCameraOverlayAnchorNanos <= 0L) {
-                        liveCameraOverlayAnchorNanos = captureNanos
-                    }
-                    return
-                }
-
                 liveCameraConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveCameraOverlayBitmap.value != null
                 lastLiveCameraDetectorRunMs = nowMs
@@ -1195,11 +1179,13 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val strictFaces = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                    stabilizedFaces
-                } else {
-                    filterSelection.acceptedRegions
-                }
+                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                    if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                        stabilizedFaces
+                    } else {
+                        filterSelection.acceptedRegions
+                    }
+                )
                 val oppositeCameraGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
@@ -1232,7 +1218,8 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
+                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                        (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN || strictFaces.isNotEmpty())
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForCameraEviction.isNotEmpty()) {
@@ -1407,7 +1394,8 @@ class GhaddViewModel(
                                 tightFacialFeaturesOnly = false,
                                 referenceGaussianStyle = true,
                                 faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
-                                aiAutoBlurStrength = false
+                                aiAutoBlurStrength = false,
+                                strictLockedEligibleOnly = true
                             )
                         }
                     }
@@ -1419,10 +1407,13 @@ class GhaddViewModel(
                 }
 
                 val inferStart = System.nanoTime() / 1_000_000L
-                val sweepCamBitmap = if (inCameraReacquireSweep &&
-                    maxOf(frameBitmap.width, frameBitmap.height) > PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
-                ) {
-                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+                val camScanCap = if (inCameraReacquireSweep) {
+                    PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                } else {
+                    PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                }
+                val sweepCamBitmap = if (maxOf(frameBitmap.width, frameBitmap.height) > camScanCap) {
+                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, camScanCap)
                 } else {
                     frameBitmap
                 }
@@ -1435,12 +1426,14 @@ class GhaddViewModel(
                         powerProfile = activeSettings.powerProfile,
                         streamMode = true,
                         personFilter = activeSettings.personFilter,
-                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                            activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
                         occludedNormalizedRegions = lastLiveCameraNormalizedRegions,
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                        facialFeaturesOnly = true,
+                        facialFeaturesOnly = false,
+                        maxScanDimensionPx = camScanCap,
                         onProvisionalResult = { provisional ->
                             val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
                                 result = provisional,
@@ -1463,6 +1456,16 @@ class GhaddViewModel(
                     targetHeight = frameBitmap.height
                 )
                 lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+                val camEligibleCount = scaledResult.faceRegions.count { it.isLockedEligible }
+                val camLockState = when {
+                    camEligibleCount > 0 -> "LOCKED"
+                    detector.isReacquisitionSweepActive() -> "SEARCHING"
+                    else -> "IDLE"
+                }
+                Log.d(
+                    "GhaddPerf",
+                    "detectMs=$lastLiveCameraInferMs queueDropped=${liveCameraQueueDroppedCount.get()} eligibleCount=$camEligibleCount lockState=$camLockState"
+                )
                 applyCameraDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
@@ -1516,8 +1519,9 @@ class GhaddViewModel(
                 captureWallNanos = captureNanos
             )
         )
-        if (superseded != null && !superseded.frameBitmap.isRecycled) {
-            superseded.frameBitmap.recycle()
+        if (superseded != null) {
+            liveVideoQueueDroppedCount.incrementAndGet()
+            if (!superseded.frameBitmap.isRecycled) superseded.frameBitmap.recycle()
         }
         if (isLiveVideoScanning.compareAndSet(false, true)) {
             launchLiveVideoDrainLoop()
@@ -1653,25 +1657,6 @@ class GhaddViewModel(
                     abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f
                 }
                 val inVideoReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
-                val maxStaticHoldMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
-                val isStaticHold = !inVideoReacquireSweep &&
-                    !liveSettingsChanged &&
-                    sceneChange == SceneChangeType.STATIC &&
-                    !regionOrEntryChanged &&
-                    !hasMissedLiveTrack &&
-                    !hasMovingLiveTrack &&
-                    _liveVideoOverlayBitmap.value != null &&
-                    lastLiveDetectorRunMs > 0L &&
-                    (nowMs - lastLiveDetectorRunMs) < maxStaticHoldMs
-
-                if (isStaticHold) {
-                    liveConsecutiveSkips = 0
-                    liveVideoTracker.refreshHold(nowMs)
-                    if (liveVideoOverlayAnchorNanos <= 0L) {
-                        liveVideoOverlayAnchorNanos = effectiveCaptureNanos
-                    }
-                    return
-                }
 
                 liveConsecutiveSkips = 0
                 val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveVideoOverlayBitmap.value != null
@@ -1707,11 +1692,13 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val strictFaces = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                    stabilizedFaces
-                } else {
-                    filterSelection.acceptedRegions
-                }
+                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                    if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                        stabilizedFaces
+                    } else {
+                        filterSelection.acceptedRegions
+                    }
+                )
                 val oppositeLiveGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
@@ -1744,7 +1731,8 @@ class GhaddViewModel(
                     target = activeSettings.blurTarget,
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
-                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
+                    allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                        (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN || strictFaces.isNotEmpty())
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForLiveEviction.isNotEmpty()) {
@@ -1914,7 +1902,8 @@ class GhaddViewModel(
                                 tightFacialFeaturesOnly = true,
                                 referenceGaussianStyle = true,
                                 faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
-                                aiAutoBlurStrength = false
+                                aiAutoBlurStrength = false,
+                                strictLockedEligibleOnly = true
                             )
                         }
                     }
@@ -1926,10 +1915,13 @@ class GhaddViewModel(
                 }
 
                 val inferStart = System.nanoTime() / 1_000_000L
-                val sweepVideoBitmap = if (inVideoReacquireSweep &&
-                    maxOf(frameBitmap.width, frameBitmap.height) > PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
-                ) {
-                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+                val videoScanCap = if (inVideoReacquireSweep) {
+                    PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                } else {
+                    PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                }
+                val sweepVideoBitmap = if (maxOf(frameBitmap.width, frameBitmap.height) > videoScanCap) {
+                    MediaStorageHelper.scaleBitmapIfNeeded(frameBitmap, videoScanCap)
                 } else {
                     frameBitmap
                 }
@@ -1942,12 +1934,14 @@ class GhaddViewModel(
                         powerProfile = activeSettings.powerProfile,
                         streamMode = true,
                         personFilter = activeSettings.personFilter,
-                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                            activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
                         occludedNormalizedRegions = _liveVideoRegions.value,
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                        facialFeaturesOnly = true,
+                        facialFeaturesOnly = false,
+                        maxScanDimensionPx = videoScanCap,
                         onProvisionalResult = { provisional ->
                             val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
                                 result = provisional,
@@ -1970,6 +1964,16 @@ class GhaddViewModel(
                     targetHeight = frameBitmap.height
                 )
                 lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
+                val videoEligibleCount = scaledResult.faceRegions.count { it.isLockedEligible }
+                val videoLockState = when {
+                    videoEligibleCount > 0 -> "LOCKED"
+                    detector.isReacquisitionSweepActive() -> "SEARCHING"
+                    else -> "IDLE"
+                }
+                Log.d(
+                    "GhaddPerf",
+                    "detectMs=$lastLiveInferMs queueDropped=${liveVideoQueueDroppedCount.get()} eligibleCount=$videoEligibleCount lockState=$videoLockState"
+                )
                 applyVideoDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()

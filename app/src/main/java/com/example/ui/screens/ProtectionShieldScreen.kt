@@ -416,7 +416,7 @@ private fun ProtectedBrowserPane(
 
     LaunchedEffect(autoScanEnabled, scanIntervalMs, webViewRef, rendererCrashed) {
         while (isActive && autoScanEnabled && !rendererCrashed && webViewRef != null) {
-            delay(scanIntervalMs.coerceIn(16L, 65L))
+            delay(16L)
             captureAndScanWebView()
         }
     }

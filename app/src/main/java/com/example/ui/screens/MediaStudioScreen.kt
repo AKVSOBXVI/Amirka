@@ -1838,11 +1838,7 @@ private fun VideoStudioContent(
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
                                 scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
-                                maxCaptureSide = when (settings.powerProfile) {
-                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 640
-                                    com.example.domain.model.PowerProfile.BALANCED -> 512
-                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 416
-                                },
+                                maxCaptureSide = com.example.ai.PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX,
                                 canScanFrame = canScanLiveVideoFrame,
                                 onScanFrame = onScanLiveVideoFrame,
                                 onScanFrameSynced = onScanLiveVideoFrameSynced,
@@ -2641,8 +2637,7 @@ private fun LiveTrackedVideoPreviewBox(
                     }
                 }
             }
-            val effectiveStep = effectiveScanStepMs.coerceAtLeast(16L)
-            delay(if (submitted) effectiveStep else 8L)
+            delay(if (submitted) PersonMotionTracker.TARGET_FRAME_INTERVAL_MS else 2L)
         }
     }
 

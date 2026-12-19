@@ -5343,7 +5343,7 @@ class PersonTrackingAndBlurTest {
     @Test
     fun reacquisitionSweepArmsOnSceneResetAndScalesCompactFrameResults() {
         assertEquals(1000L, PersonDetectorEngine.REACQUISITION_WINDOW_MS)
-        assertEquals(576, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+        assertEquals(288, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
 
         val engine = PersonDetectorEngine(context = null)
         // Fresh engine with zero deadline must not report an active sweep even at t=0
@@ -5429,6 +5429,88 @@ class PersonTrackingAndBlurTest {
         assertEquals(30f, scaled.limbRegions.single().halfThickness, 0.01f)
         assertEquals(com.example.domain.model.TrackMatchState.MATCHED_LOCKED, scaledRegion.matchState)
         assertTrue(scaledRegion.isEligibleMatch)
+    }
+
+    @Test
+    fun strictEligibilityGateAndCompactScanCapsEnforceZeroLeak() {
+        assertTrue(PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX in 240..320)
+        assertTrue(PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX in 240..320)
+        assertEquals(320, PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX)
+        assertEquals(288, PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX)
+        assertEquals(1000L, PersonDetectorEngine.REACQUISITION_WINDOW_MS)
+
+        val locked = DetectedFaceRegion(
+            trackingId = 1,
+            bounds = RectF(40f, 30f, 110f, 120f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.91f,
+            matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+            isEligibleMatch = true
+        )
+        val pending = DetectedFaceRegion(
+            trackingId = 2,
+            bounds = RectF(130f, 30f, 200f, 120f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.65f,
+            matchState = com.example.domain.model.TrackMatchState.PENDING_TRIAGE,
+            isEligibleMatch = true
+        )
+        val excluded = DetectedFaceRegion(
+            trackingId = 3,
+            bounds = RectF(210f, 30f, 280f, 120f),
+            gender = DetectedGender.MALE,
+            femaleConfidence = 0.12f,
+            matchState = com.example.domain.model.TrackMatchState.EXCLUDED,
+            isEligibleMatch = false
+        )
+        assertTrue(locked.isLockedEligible)
+        assertFalse(pending.isLockedEligible)
+        assertFalse(excluded.isLockedEligible)
+
+        val kept = com.example.domain.model.StrictPersonFilterEngine.filterStrictlyLockedEligible(listOf(locked, pending, excluded))
+        assertEquals(1, kept.size)
+        assertEquals(1, kept.single().trackingId)
+
+        // Zero-Leak in BlurRenderer: unverified faces + raw silhouette mask with no locked track produce null overlay
+        val src = Bitmap.createBitmap(320, 240, Bitmap.Config.ARGB_8888)
+        val rawMask = Bitmap.createBitmap(320, 240, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(Color.WHITE)
+        }
+        val unverifiedDetection = DetectionMaskResult(
+            maskBitmap = rawMask,
+            faceBounds = listOf(pending.bounds),
+            personCoveragePercent = 40,
+            detectedFacesCount = 1,
+            processingTimeMs = 8L,
+            faceRegions = listOf(pending, excluded)
+        )
+        val leakedOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = src,
+            detection = unverifiedDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_PERSON,
+            intensity = 0.8f,
+            strictLockedEligibleOnly = true
+        )
+        org.junit.Assert.assertNull("Zero-Leak gate must never draw blur for non-locked/ineligible subjects", leakedOverlay)
+
+        // Locked eligible face DOES render an overlay immediately
+        val lockedDetection = unverifiedDetection.copy(
+            faceRegions = listOf(locked),
+            faceBounds = listOf(locked.bounds)
+        )
+        val validOverlay = BlurRenderer.renderSelectiveOverlayOnly(
+            source = src,
+            detection = lockedDetection,
+            style = BlurStyle.GAUSSIAN,
+            target = BlurTarget.FULL_FACE,
+            intensity = 0.8f,
+            strictLockedEligibleOnly = true
+        )
+        assertNotNull("Locked eligible subject must receive blur overlay", validOverlay)
+        validOverlay?.recycle()
+        rawMask.recycle()
+        src.recycle()
     }
 }
 

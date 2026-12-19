@@ -75,7 +75,10 @@ data class DetectedFaceRegion(
     val isFullBodyFallback: Boolean = false,
     val matchState: TrackMatchState = TrackMatchState.PENDING_TRIAGE,
     val isEligibleMatch: Boolean = false
-)
+) {
+    val isLockedEligible: Boolean
+        get() = isEligibleMatch && matchState == TrackMatchState.MATCHED_LOCKED
+}
 
 /**
  * نتيجة الفلترة الصارمة حسب خيار المستخدم (النساء فقط / الرجال فقط / كلاهما)
@@ -233,6 +236,14 @@ object StrictPersonFilterEngine {
             }
         }
     }
+
+    /**
+     * Zero-leak eligibility gate: returns only subjects that both match the selected
+     * filter and are firmly locked (isLockedEligible == true).
+     */
+    fun filterStrictlyLockedEligible(
+        regions: List<DetectedFaceRegion>
+    ): List<DetectedFaceRegion> = regions.filter { it.isLockedEligible }
 }
 
 /**

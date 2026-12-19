@@ -561,8 +561,13 @@ object BlurRenderer {
 
     private fun hasRenderableTargets(
         detection: DetectionMaskResult,
-        trackedNormalizedRegions: List<RectF>
+        trackedNormalizedRegions: List<RectF>,
+        strictLockedEligibleOnly: Boolean = false
     ): Boolean {
+        if (strictLockedEligibleOnly) {
+            return detection.faceRegions.any { it.isLockedEligible } ||
+                trackedNormalizedRegions.isNotEmpty()
+        }
         return detection.faceRegions.isNotEmpty() ||
             detection.faceBounds.isNotEmpty() ||
             detection.limbRegions.isNotEmpty() ||
@@ -699,7 +704,8 @@ object BlurRenderer {
             FaceMaskShape.STANDARD_CONTOUR
         },
         trackedAnglesDeg: List<Float> = emptyList(),
-        aiAutoBlurStrength: Boolean = false
+        aiAutoBlurStrength: Boolean = false,
+        strictLockedEligibleOnly: Boolean = false
     ): Bitmap {
         val safeSource = if (source.config == Bitmap.Config.ARGB_8888) {
             source
@@ -707,7 +713,7 @@ object BlurRenderer {
             source.copy(Bitmap.Config.ARGB_8888, false)
         }
 
-        val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
+        val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions, strictLockedEligibleOnly)
         if (!hasAnyRegion) {
             val cleanCopy = safeSource.copy(Bitmap.Config.ARGB_8888, false)
             if (safeSource !== source) safeSource.recycle()
@@ -745,7 +751,8 @@ object BlurRenderer {
             faceMaskShape = faceMaskShape,
             trackedAnglesDeg = trackedAnglesDeg,
             outEyeBars = eyeBarSpecs,
-            pool = pool
+            pool = pool,
+            strictLockedEligibleOnly = strictLockedEligibleOnly
         )
 
         val pixelCount = width * height
@@ -820,10 +827,11 @@ object BlurRenderer {
             FaceMaskShape.STANDARD_CONTOUR
         },
         trackedAnglesDeg: List<Float> = emptyList(),
-        aiAutoBlurStrength: Boolean = false
+        aiAutoBlurStrength: Boolean = false,
+        strictLockedEligibleOnly: Boolean = false
     ): Bitmap? {
         if (source.isRecycled || source.width <= 0 || source.height <= 0) return null
-        val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions)
+        val hasAnyRegion = hasRenderableTargets(detection, trackedNormalizedRegions, strictLockedEligibleOnly)
         if (!hasAnyRegion) return null
 
         val width = source.width
@@ -859,7 +867,8 @@ object BlurRenderer {
             faceMaskShape = faceMaskShape,
             trackedAnglesDeg = trackedAnglesDeg,
             outEyeBars = eyeBarSpecs,
-            pool = pool
+            pool = pool,
+            strictLockedEligibleOnly = strictLockedEligibleOnly
         )
 
         val pixelCount = width * height
@@ -917,7 +926,8 @@ object BlurRenderer {
         },
         trackedAnglesDeg: List<Float> = emptyList(),
         outEyeBars: MutableList<EyeBarSpec>? = null,
-        pool: RenderBufferPool = acquirePool()
+        pool: RenderBufferPool = acquirePool(),
+        strictLockedEligibleOnly: Boolean = false
     ): Bitmap {
         val (combinedMask, maskCanvas) = pool.obtainMaskBitmapAndCanvas(width, height)
         val scratch = pool.featherScratch
@@ -925,7 +935,9 @@ object BlurRenderer {
         val renderedMaskBlobs = pool.maskBlobRects
         renderedMaskBlobs.clear()
 
-        val regionsToRender: List<DetectedFaceRegion> = if (detection.faceRegions.isNotEmpty()) {
+        val regionsToRender: List<DetectedFaceRegion> = if (strictLockedEligibleOnly) {
+            detection.faceRegions.filter { it.isLockedEligible }
+        } else if (detection.faceRegions.isNotEmpty()) {
             detection.faceRegions
         } else {
             detection.faceBounds.map { DetectedFaceRegion(trackingId = null, bounds = it) }
@@ -934,7 +946,9 @@ object BlurRenderer {
         val maskBmp = detection.maskBitmap?.takeUnless { it.isRecycled }
         val includePersonMask = (target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES) &&
             (regionsToRender.isNotEmpty() ||
-                (detection.personCoveragePercent >= 2 && detection.rejectedFaceBounds.isEmpty()))
+                (!strictLockedEligibleOnly &&
+                    detection.personCoveragePercent >= 2 &&
+                    detection.rejectedFaceBounds.isEmpty()))
 
         if (includePersonMask && maskBmp != null) {
             maskCanvas.drawBitmap(

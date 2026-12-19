@@ -263,7 +263,6 @@ class PersonDetectorEngine(
         facialFeaturesOnly: Boolean = false
     ): FaceDetector = when {
         !streamMode -> accurateFaceDetector
-        (facialFeaturesOnly || powerProfile != PowerProfile.BATTERY_SAVER) -> streamFaceDetector
         target == BlurTarget.EYES_ONLY || personFilter != PersonFilter.WOMEN_AND_MEN -> fastEyeLandmarkDetector
         else -> fastBoxFaceDetector
     }
@@ -282,6 +281,7 @@ class PersonDetectorEngine(
         blurLimbHandsArms: Boolean = false,
         blurLimbLegsFeet: Boolean = false,
         facialFeaturesOnly: Boolean = false,
+        maxScanDimensionPx: Int? = null,
         onProvisionalResult: (suspend (DetectionMaskResult) -> Unit)? = null
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
@@ -295,15 +295,30 @@ class PersonDetectorEngine(
         val highScrutiny = aiObservationLevel != AiObservationLevel.FAST_RESPONSE ||
             personFilter != PersonFilter.WOMEN_AND_MEN
 
-        // Downscale inference input in streamMode for real-time speed with minimal CPU/memory load,
+        // Enforce compact 240-320px inference cap in streamMode for real-time responsiveness,
         // while keeping returned face/eye/contour coordinates accurately rescaled back to caller bitmap size.
-        val (iw, ih) = computeInferenceDimensions(
-            srcW = bitmap.width,
-            srcH = bitmap.height,
-            powerProfile = powerProfile,
-            streamMode = streamMode,
-            facialFeaturesOnly = facialFeaturesOnly
-        )
+        val (iw, ih) = if (streamMode) {
+            val streamCap = (maxScanDimensionPx ?: if (isReacquisitionSweepActive(safeElapsedRealtime())) {
+                REACQUISITION_MAX_SIDE_PX
+            } else {
+                FAST_SCAN_MAX_SIDE_PX
+            }).coerceIn(240, 320)
+            val srcMax = max(bitmap.width.coerceAtLeast(1), bitmap.height.coerceAtLeast(1))
+            if (srcMax <= streamCap) {
+                bitmap.width.coerceAtLeast(1) to bitmap.height.coerceAtLeast(1)
+            } else {
+                val scale = streamCap.toFloat() / srcMax.toFloat()
+                max(64, (bitmap.width * scale).roundToInt()) to max(64, (bitmap.height * scale).roundToInt())
+            }
+        } else {
+            computeInferenceDimensions(
+                srcW = bitmap.width,
+                srcH = bitmap.height,
+                powerProfile = powerProfile,
+                streamMode = false,
+                facialFeaturesOnly = facialFeaturesOnly
+            )
+        }
         val inferBitmap = if (iw != bitmap.width || ih != bitmap.height) {
             Bitmap.createScaledBitmap(bitmap, iw, ih, true)
         } else {
@@ -422,11 +437,9 @@ class PersonDetectorEngine(
                     target == BlurTarget.PERSONS_AND_FACES ||
                     candidates.isEmpty()
             } else {
-                inReacquisitionSweep ||
-                    candidates.isEmpty() ||
-                    (powerProfile != PowerProfile.BATTERY_SAVER &&
-                        candidates.size <= 3 &&
-                        (candidates.any { it.inferFaceWidthPx < 92f } || (scanSeq and 1) == 0))
+                // Keep stream mode strictly single-pass fast; only retry tiles when empty inside a sweep
+                // (or rare every-4th empty frame) to eliminate multi-pass latency spikes.
+                candidates.isEmpty() && (inReacquisitionSweep || (scanSeq and 3) == 0)
             }
 
             if (shouldRunStreamTilePass) {
@@ -438,7 +451,11 @@ class PersonDetectorEngine(
                     candidates = candidates
                 )
             }
-            if (streamMode && occludedNormalizedRegions.isNotEmpty()) {
+            if (streamMode &&
+                candidates.isEmpty() &&
+                occludedNormalizedRegions.isNotEmpty() &&
+                (inReacquisitionSweep || (scanSeq and 3) == 0)
+            ) {
                 augmentOccludedRegionsWithUpscaledFaces(
                     bitmap = bitmap,
                     occludedNormalizedRegions = occludedNormalizedRegions,
@@ -452,13 +469,10 @@ class PersonDetectorEngine(
                     target == BlurTarget.PERSONS_AND_FACES ||
                     candidates.isEmpty()
             } else {
-                candidates.any { c ->
-                    c.region.facialFeaturesContour.size < 6 ||
-                        c.region.facialFeaturesBounds == null ||
-                        c.region.leftEyeCenter == null ||
-                        c.region.rightEyeCenter == null ||
-                        c.inferFaceWidthPx < 96f
-                }
+                target == BlurTarget.EYES_ONLY &&
+                    candidates.any { c ->
+                        c.region.leftEyeCenter == null || c.region.rightEyeCenter == null
+                    }
             }
             if (needsLandmarkRefinement) {
                 refineCandidatesWithUpscaledLandmarks(
@@ -933,7 +947,7 @@ class PersonDetectorEngine(
                                 } else {
                                     TrackMatchState.PENDING_TRIAGE
                                 },
-                                isEligibleMatch = true
+                                isEligibleMatch = (matchesTrackMomentum || isHardLockedCandidate)
                             )
                             if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
                                 (isHardLockedCandidate ||
@@ -1526,7 +1540,7 @@ class PersonDetectorEngine(
             if (personFilter == PersonFilter.WOMEN_AND_MEN) {
                 provisionalAccepted.add(
                     baseRegion.copy(
-                        matchState = TrackMatchState.PENDING_TRIAGE,
+                        matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
                     )
                 )
@@ -1542,7 +1556,7 @@ class PersonDetectorEngine(
             val cachedState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
                 ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
 
-            if (cachedState != null && cachedState.latchedGender == expectedGender) {
+            if (cachedState != null && cachedState.latchedGender == expectedGender && cachedState.isIdentityLocked) {
                 provisionalAccepted.add(
                     baseRegion.copy(
                         gender = expectedGender,
@@ -1551,11 +1565,7 @@ class PersonDetectorEngine(
                         } else {
                             minOf(cachedState.emaFemaleConf, maxFemForMale)
                         },
-                        matchState = if (cachedState.isIdentityLocked) {
-                            TrackMatchState.MATCHED_LOCKED
-                        } else {
-                            TrackMatchState.PENDING_TRIAGE
-                        },
+                        matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
                     )
                 )
@@ -1565,6 +1575,7 @@ class PersonDetectorEngine(
                 continue
             }
 
+            // Zero-Leak gate: never emit an unverified/non-locked face provisionally under WOMEN_ONLY/MEN_ONLY.
             val classifier = genderClassifier ?: continue
             val crop = extractAlignedFaceCrop(bitmap, baseRegion) ?: continue
             val quickPred = try {
@@ -1574,20 +1585,12 @@ class PersonDetectorEngine(
             }
             if (!quickPred.hasModelScore) continue
             val quickConf = quickPred.femaleConfidence
-            val compatible = when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> quickConf >= if (inSweep) {
-                    maxOf(0.58f, minFemConf - 0.16f)
-                } else {
-                    maxOf(0.62f, minFemConf - 0.14f)
-                }
-                PersonFilter.MEN_ONLY -> quickConf <= if (inSweep) {
-                    minOf(0.42f, maxFemForMale + 0.16f)
-                } else {
-                    minOf(0.38f, maxFemForMale + 0.14f)
-                }
+            val strongLockMatch = when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> quickConf >= minFemConf
+                PersonFilter.MEN_ONLY -> quickConf <= maxFemForMale
                 PersonFilter.WOMEN_AND_MEN -> true
             }
-            if (compatible) {
+            if (strongLockMatch) {
                 provisionalAccepted.add(
                     baseRegion.copy(
                         gender = expectedGender,
@@ -1596,7 +1599,7 @@ class PersonDetectorEngine(
                         } else {
                             minOf(quickConf, maxFemForMale)
                         },
-                        matchState = TrackMatchState.PENDING_TRIAGE,
+                        matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
                     )
                 )
@@ -2631,8 +2634,9 @@ class PersonDetectorEngine(
         const val SINGLE_FRAME_OVERRIDE_MALE_CONF = 0.10f
         const val FAST_TRIAGE_WINDOW_MS = 1000L
         const val FAST_TRIAGE_POLL_MS = 45L
+        const val FAST_SCAN_MAX_SIDE_PX = 320
         const val REACQUISITION_WINDOW_MS = 1000L
-        const val REACQUISITION_MAX_SIDE_PX = 576
+        const val REACQUISITION_MAX_SIDE_PX = 288
         private const val SPATIAL_SNAPSHOT_TTL_MS = 12_000L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"

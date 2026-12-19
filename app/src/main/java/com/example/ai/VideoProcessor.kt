@@ -230,13 +230,7 @@ object VideoProcessor {
 
                     val currentVideoTracks = motionTracker.currentTracks()
                     val hasMissedTrack = currentVideoTracks.any { it.framesMissed > 0 }
-                    val maxStaticHoldWithoutVerifyMs = if (settings.immediateClearOnAbsence) 45L else 85L
-                    val canStaticHold = sceneChange == SceneChangeType.STATIC &&
-                        !regionOrEntryChanged &&
-                        !hasMissedTrack &&
-                        lastDetectorRunMs >= 0L &&
-                        (frameTimeMs - lastDetectorRunMs) < maxStaticHoldWithoutVerifyMs &&
-                        currentVideoTracks.none { abs(it.velocityX) > 0.002f || abs(it.velocityY) > 0.002f }
+                    val canStaticHold = false
 
                     val detection: DetectionMaskResult
                     val predictedRects: List<RectF>
@@ -292,12 +286,14 @@ object VideoProcessor {
                             powerProfile = settings.powerProfile,
                             streamMode = true,
                             personFilter = settings.personFilter,
-                            silhouetteFallbackWhenNoFaces = settings.blurTarget != BlurTarget.EYES_ONLY,
+                            silhouetteFallbackWhenNoFaces = settings.blurTarget != BlurTarget.EYES_ONLY &&
+                                settings.personFilter == PersonFilter.WOMEN_AND_MEN,
                             occludedNormalizedRegions = lastPredictedRects,
                             aiObservationLevel = settings.aiObservationLevel,
                             confidenceThreshold = settings.confidenceThreshold,
                             immediateClearOnAbsence = settings.immediateClearOnAbsence,
-                            facialFeaturesOnly = true
+                            facialFeaturesOnly = false,
+                            maxScanDimensionPx = PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
@@ -327,11 +323,13 @@ object VideoProcessor {
                             minFemaleConfidence = minFemConf,
                             maxFemaleConfidenceForMale = maxFemForMale
                         )
-                        val strictFaces = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            stabilizedFaces
-                        } else {
-                            filterSelection.acceptedRegions
-                        }
+                        val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                            if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                                stabilizedFaces
+                            } else {
+                                filterSelection.acceptedRegions
+                            }
+                        )
                         val oppositeGenderForFilter = when (settings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
                             PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
@@ -365,7 +363,8 @@ object VideoProcessor {
                             target = settings.blurTarget,
                             frameWidth = encWidth,
                             frameHeight = encHeight,
-                            allowSilhouetteFallback = settings.blurTarget != BlurTarget.EYES_ONLY
+                            allowSilhouetteFallback = settings.blurTarget != BlurTarget.EYES_ONLY &&
+                                (settings.personFilter == PersonFilter.WOMEN_AND_MEN || strictFaces.isNotEmpty())
                         )
                         val normalizedDetections = extracted.normalizedBounds
                         val rejectedNorm = if (settings.personFilter != PersonFilter.WOMEN_AND_MEN &&
@@ -517,7 +516,8 @@ object VideoProcessor {
                         tightFacialFeaturesOnly = true,
                         referenceGaussianStyle = true,
                         faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
-                        aiAutoBlurStrength = false
+                        aiAutoBlurStrength = false,
+                        strictLockedEligibleOnly = true
                     )
                     if (scaledFrame !== processedFrame) scaledFrame.recycle()
 

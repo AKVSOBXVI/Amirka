@@ -44,6 +44,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
@@ -195,9 +196,11 @@ class ScreenShieldService : Service() {
     private var mlWorkChannel = Channel<PendingMlFrame>(
         capacity = Channel.CONFLATED,
         onUndeliveredElement = { dropped ->
+            mlQueueDroppedCount.incrementAndGet()
             if (!dropped.bitmap.isRecycled) dropped.bitmap.recycle()
         }
     )
+    private val mlQueueDroppedCount = AtomicLong(0L)
     private val isMlWorkerBusy = AtomicBoolean(false)
     private val lastDetectorRunMsAtomic = AtomicLong(0L)
     private val captureScratchLock = Any()
@@ -458,9 +461,11 @@ class ScreenShieldService : Service() {
         mlWorkChannel = Channel(
             capacity = Channel.CONFLATED,
             onUndeliveredElement = { dropped ->
+                mlQueueDroppedCount.incrementAndGet()
                 if (!dropped.bitmap.isRecycled) dropped.bitmap.recycle()
             }
         )
+        mlQueueDroppedCount.set(0L)
         isMlWorkerBusy.set(false)
         hasLockedOverlayBitmap = false
         lastDetectorRunMsAtomic.set(0L)
@@ -531,11 +536,13 @@ class ScreenShieldService : Service() {
                             minFemaleConfidence = minFemConf,
                             maxFemaleConfidenceForMale = maxFemForMale
                         )
-                        val filteredRegions = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            stabilizedRegions
-                        } else {
-                            filterSelection.acceptedRegions
-                        }
+                        val filteredRegions = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                            if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
+                                stabilizedRegions
+                            } else {
+                                filterSelection.acceptedRegions
+                            }
+                        )
                         val oppositeShieldGender = when (activeSettings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
                             PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
@@ -564,12 +571,14 @@ class ScreenShieldService : Service() {
                             rejectedFaceBounds = allRejected
                         )
 
+                        val allowBodySilhouette = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                            (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN || filteredRegions.isNotEmpty())
                         val extracted = PersonMotionTracker.extractTargetBounds(
                             result = result,
                             target = activeSettings.blurTarget,
                             frameWidth = frameBitmap.width,
                             frameHeight = frameBitmap.height,
-                            allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY
+                            allowSilhouetteFallback = allowBodySilhouette
                         )
 
                         if (isProvisional && extracted.normalizedBounds.isEmpty()) {
@@ -811,21 +820,40 @@ class ScreenShieldService : Service() {
                         }
                     }
 
+                    val detectStartMs = SystemClock.elapsedRealtime()
+                    val scanCapPx = if (detector.isReacquisitionSweepActive(detectStartMs)) {
+                        PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                    } else {
+                        PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                    }
                     val rawDetection = detector.detect(
                         bitmap = frameBitmap,
                         target = activeSettings.blurTarget,
                         powerProfile = activeSettings.powerProfile,
                         streamMode = true,
                         personFilter = activeSettings.personFilter,
-                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY,
+                        silhouetteFallbackWhenNoFaces = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
+                            activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
                         occludedNormalizedRegions = pending.activeRegionsSnapshot,
                         aiObservationLevel = activeSettings.aiObservationLevel,
                         confidenceThreshold = activeSettings.confidenceThreshold,
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
-                        facialFeaturesOnly = true,
+                        facialFeaturesOnly = false,
+                        maxScanDimensionPx = scanCapPx,
                         onProvisionalResult = { provisional ->
                             processShieldDetection(provisional, isProvisional = true)
                         }
+                    )
+                    val detectMs = (SystemClock.elapsedRealtime() - detectStartMs).coerceAtLeast(0L)
+                    val eligibleCount = rawDetection.faceRegions.count { it.isLockedEligible }
+                    val lockState = when {
+                        eligibleCount > 0 -> "LOCKED"
+                        detector.isReacquisitionSweepActive() -> "SEARCHING"
+                        else -> "IDLE"
+                    }
+                    Log.d(
+                        "GhaddPerf",
+                        "detectMs=$detectMs queueDropped=${mlQueueDroppedCount.get()} eligibleCount=$eligibleCount lockState=$lockState"
                     )
                     processShieldDetection(rawDetection, isProvisional = false)
                 } finally {
@@ -930,34 +958,13 @@ class ScreenShieldService : Service() {
                         }
 
                         val inReacquireSweep = detector.isReacquisitionSweepActive(loopStart)
-                        val currentTracks = motionTracker.currentTracks()
-                        val hasMissedTrack = currentTracks.any { it.framesMissed > 0 }
-                        val maxStaticHoldWithoutVerifyMs = if (activeSettings.immediateClearOnAbsence) 45L else 85L
-                        val sinceLastDetect = loopStart - lastDetectorRunMsAtomic.get()
-                        val holdStaticOnly = !inReacquireSweep &&
-                            dispatchedSceneChange == SceneChangeType.STATIC &&
-                            !styleChanged &&
-                            !regionOrEntryChanged &&
-                            !hasMissedTrack &&
-                            hasActiveDetections &&
-                            hasLockedOverlayBitmap &&
-                            sinceLastDetect < maxStaticHoldWithoutVerifyMs
-
-                        if (holdStaticOnly) {
-                            motionTracker.refreshHold(loopStart)
-                        } else if (inReacquireSweep || !isMlWorkerBusy.get() || (loopStart - lastMlDispatchMs) >= 4L) {
-                            lastMlDispatchMs = loopStart
-                            val mlMaxSide = if (inReacquireSweep) {
-                                PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
-                            } else {
-                                when (activeSettings.powerProfile) {
-                                    com.example.domain.model.PowerProfile.HIGH_PRECISION -> 960
-                                    com.example.domain.model.PowerProfile.BALANCED -> 840
-                                    com.example.domain.model.PowerProfile.BATTERY_SAVER -> 680
-                                }
-                            }
-                            dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
+                        lastMlDispatchMs = loopStart
+                        val mlMaxSide = if (inReacquireSweep) {
+                            PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                        } else {
+                            PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
                         }
+                        dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
                     }
 
                     if (dispatchBitmap != null) {
@@ -971,8 +978,9 @@ class ScreenShieldService : Service() {
                                 settingsSnapshot = activeSettings
                             )
                         )
-                        if (sent.isFailure && !dispatchBitmap.isRecycled) {
-                            dispatchBitmap.recycle()
+                        if (sent.isFailure) {
+                            mlQueueDroppedCount.incrementAndGet()
+                            if (!dispatchBitmap.isRecycled) dispatchBitmap.recycle()
                         }
                     }
 
@@ -1009,7 +1017,7 @@ class ScreenShieldService : Service() {
                             abs(it.velocityPerSecX) > 0.004f || abs(it.velocityPerSecY) > 0.004f
                         }
                         val uiMoved = computeMaxDisplacement(lastUiPushedNorm, predictedNorm) >= 0.0012f
-                        if (loopStart - lastUiPushMs >= 6L && (hasVelocity || uiMoved || dispatchedSceneChange != SceneChangeType.STATIC)) {
+                        if (hasVelocity || uiMoved || dispatchedSceneChange != SceneChangeType.STATIC) {
                             lastUiPushMs = loopStart
                             lastUiPushedNorm = predictedNorm
                             val vel = interpolatedTracks.map { it.velocityX to it.velocityY }
