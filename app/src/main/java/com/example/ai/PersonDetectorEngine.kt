@@ -640,17 +640,21 @@ class PersonDetectorEngine(
                 )
 
                 val minLockedFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 3 else 2
+                val expectedFilterGender = when (personFilter) {
+                    PersonFilter.WOMEN_ONLY -> DetectedGender.FEMALE
+                    PersonFilter.MEN_ONLY -> DetectedGender.MALE
+                    PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+                }
                 val hasVerifiedLockUnderOverlay = prevGenderState != null &&
-                    ((prevGenderState.confirmedFrames >= minLockedFrames &&
-                        prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
-                        (prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
-                            prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))) ||
+                    (((prevGenderState.isIdentityLocked || prevGenderState.audioConfirmedMatch) &&
+                        prevGenderState.confirmedFrames >= 1 &&
+                        prevGenderState.latchedGender == expectedFilterGender) ||
+                        (prevGenderState.confirmedFrames >= minLockedFrames &&
+                            prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
+                            (prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                                prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))) ||
                         (isHardLockedCandidate && prevGenderState.confirmedFrames >= 1 &&
-                            prevGenderState.latchedGender == when (personFilter) {
-                                PersonFilter.WOMEN_ONLY -> DetectedGender.FEMALE
-                                PersonFilter.MEN_ONLY -> DetectedGender.MALE
-                                PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
-                            }))
+                            prevGenderState.latchedGender == expectedFilterGender))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
                 val skipLockedReinterrogation = shouldSkipReinterrogationForLockedIdentity(
@@ -767,7 +771,10 @@ class PersonDetectorEngine(
                                     )
                                     val calibratedConf = avFusion.boostedFemaleConf
                                     val isJuvenileBlocked = avFusion.suppressChildAmbiguity
-                                    val audioConflictBlocked = avFusion.audioConflictDampened && !hasVerifiedLockUnderOverlay
+                                    val alreadyLockedOrAudioConfirmed = prevGenderState?.isIdentityLocked == true ||
+                                        prevGenderState?.audioConfirmedMatch == true ||
+                                        hasVerifiedLockUnderOverlay
+                                    val audioConflictBlocked = avFusion.audioConflictDampened && !alreadyLockedOrAudioConfirmed
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
                                         rawPrediction.lowerFaceMaleCueScore >= 0.28f &&
                                         calibratedConf < 0.85f
@@ -1126,7 +1133,25 @@ class PersonDetectorEngine(
                             if (matchesHardLockById && confirmedOppositeGender && oppositeMajorityConfirmed) {
                                 evictLockedFilterTrack(trackingId ?: prevLockedTrackId)
                             }
-                            rejectedBounds.add(RectF(resolvedRegion.bounds))
+                            val overlapsAccepted = acceptedRegions.any { acc ->
+                                val interL = max(resolvedRegion.bounds.left, acc.bounds.left)
+                                val interT = max(resolvedRegion.bounds.top, acc.bounds.top)
+                                val interR = min(resolvedRegion.bounds.right, acc.bounds.right)
+                                val interB = min(resolvedRegion.bounds.bottom, acc.bounds.bottom)
+                                if (interR > interL && interB > interT) {
+                                    val interArea = (interR - interL) * (interB - interT)
+                                    val minArea = min(
+                                        (resolvedRegion.bounds.width() * resolvedRegion.bounds.height()).coerceAtLeast(1f),
+                                        (acc.bounds.width() * acc.bounds.height()).coerceAtLeast(1f)
+                                    )
+                                    interArea / minArea >= 0.25f
+                                } else {
+                                    false
+                                }
+                            }
+                            if (!overlapsAccepted) {
+                                rejectedBounds.add(RectF(resolvedRegion.bounds))
+                            }
                         }
                     }
                 }
@@ -2962,9 +2987,9 @@ class PersonDetectorEngine(
             )
             return when (personFilter) {
                 PersonFilter.WOMEN_ONLY -> {
-                    val lockedFemaleHold = state.isIdentityLocked &&
+                    val lockedFemaleHold = (state.isIdentityLocked || state.audioConfirmedMatch) &&
                         state.latchedGender == DetectedGender.FEMALE &&
-                        state.confirmedFrames >= 2 &&
+                        state.confirmedFrames >= 1 &&
                         !(maleVotes >= 6 && femaleVotes <= 1 && state.emaFemaleConf <= 0.24f)
                     if (lockedFemaleHold) return true
                     if (state.audioConfirmedMatch &&
@@ -3005,9 +3030,9 @@ class PersonDetectorEngine(
                     }
                 }
                 PersonFilter.MEN_ONLY -> {
-                    val lockedMaleHold = state.isIdentityLocked &&
+                    val lockedMaleHold = (state.isIdentityLocked || state.audioConfirmedMatch) &&
                         state.latchedGender == DetectedGender.MALE &&
-                        state.confirmedFrames >= 2 &&
+                        state.confirmedFrames >= 1 &&
                         !(femaleVotes >= 6 && maleVotes <= 1 && state.emaFemaleConf >= 0.76f)
                     if (lockedMaleHold) return true
                     if (state.audioConfirmedMatch &&
@@ -3163,6 +3188,10 @@ class PersonDetectorEngine(
                     (sharedNext.confirmedFrames >= 3 && nextLatched != DetectedGender.UNKNOWN &&
                         matchingVotes >= 3 && oppositeVotes == 0)
             }
+            val preserveLockOnSilentOrMissingScore = prevState != null &&
+                (prevState.isIdentityLocked || prevState.audioConfirmedMatch) &&
+                !flippedByConsensus &&
+                !prediction.hasModelScore
             return TrackedGenderState(
                 emaFemaleConf = sharedNext.emaFemaleConf,
                 latchedGender = nextLatched,
@@ -3171,9 +3200,13 @@ class PersonDetectorEngine(
                 lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
                 recentVotes = sharedNext.recentVotes.map { it.toAndroid() },
                 firstSeenAtMs = preservedFirstSeen,
-                isIdentityLocked = if (prediction.isLikelyJuvenile) false else becameLocked,
+                isIdentityLocked = when {
+                    preserveLockOnSilentOrMissingScore -> prevState.isIdentityLocked
+                    prediction.isLikelyJuvenile -> false
+                    else -> becameLocked
+                },
                 unifiedTrackId = prevState?.unifiedTrackId,
-                isLikelyJuvenile = prediction.isLikelyJuvenile,
+                isLikelyJuvenile = if (preserveLockOnSilentOrMissingScore) false else prediction.isLikelyJuvenile,
                 audioConfirmedMatch = prevState?.audioConfirmedMatch == true
             )
         }

@@ -6053,6 +6053,83 @@ class PersonTrackingAndBlurTest {
     }
 
     @Test
+    fun fullFaceBoundsCoverageRejectsHalfFaceContour() {
+        val fullFace = RectF(100f, 100f, 300f, 340f)
+        // Half-face contour (only left half detected) MUST be rejected so BlurRenderer falls back to full bounds
+        val leftHalfOnly = RectF(100f, 110f, 200f, 330f)
+        assertFalse(BlurRenderer.isFullFaceBoundsCoverage(leftHalfOnly, fullFace))
+
+        // Off-center narrow contour MUST be rejected
+        val offCenterNarrow = RectF(165f, 110f, 300f, 330f)
+        assertFalse(BlurRenderer.isFullFaceBoundsCoverage(offCenterNarrow, fullFace))
+
+        // Symmetric full-face contour MUST be accepted
+        val symmetricFull = RectF(112f, 114f, 288f, 330f)
+        assertTrue(BlurRenderer.isFullFaceBoundsCoverage(symmetricFull, fullFace))
+    }
+
+    @Test
+    fun safeZeroLeakCarveRectsNeverSlicesMatchedFaceInHalf() {
+        val matchedWoman = RectF(100f, 100f, 260f, 300f)
+
+        // 1. Overlapping duplicate detection shifted slightly right MUST produce ZERO carve rects
+        val overlappingDuplicate = RectF(170f, 105f, 320f, 295f)
+        val noCut = BlurRenderer.computeSafeZeroLeakCarveRects(
+            rejectedBounds = listOf(overlappingDuplicate),
+            matchedBounds = listOf(matchedWoman),
+            canvasWidth = 640f,
+            canvasHeight = 480f,
+            isBodyMode = false
+        )
+        assertTrue("Overlapping duplicate must never carve into matched face", noCut.isEmpty())
+
+        // 2. Adjacent distinct rejected man next to matched woman: carve rect MUST stay strictly right of woman's full box + margin
+        val adjacentMan = RectF(285f, 100f, 440f, 300f)
+        val safeCarves = BlurRenderer.computeSafeZeroLeakCarveRects(
+            rejectedBounds = listOf(adjacentMan),
+            matchedBounds = listOf(matchedWoman),
+            canvasWidth = 640f,
+            canvasHeight = 480f,
+            isBodyMode = false
+        )
+        assertEquals(1, safeCarves.size)
+        assertTrue(
+            "Carve rect left (${safeCarves[0].left}) must stay strictly outside matched woman's right (${matchedWoman.right})",
+            safeCarves[0].left >= matchedWoman.right
+        )
+    }
+
+    @Test
+    fun lockedTargetPersistsWhenAudioStopsOrGoesSilent() {
+        val womanRegion = DetectedFaceRegion(
+            trackingId = 91,
+            bounds = RectF(120f, 80f, 280f, 290f),
+            gender = DetectedGender.UNKNOWN,
+            femaleConfidence = 0.58f
+        )
+        // Confirmed & locked on frame 1 via audio-visual match, then audio goes silent on frame 2
+        val lockedState = TrackedGenderState(
+            emaFemaleConf = 0.78f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 1,
+            lastClassifiedAtMs = 1000L,
+            recentVotes = listOf(DetectedGender.FEMALE),
+            isIdentityLocked = true,
+            audioConfirmedMatch = true
+        )
+        assertTrue(
+            "Audio-confirmed/locked target must stay blurred even after audio goes silent",
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = womanRegion,
+                genderState = lockedState,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+            )
+        )
+    }
+
+    @Test
     fun juvenileFaceExclusionEnforcesZeroLeakUnderStrictFilters() {
         val juvenileRegion = DetectedFaceRegion(
             trackingId = 77,

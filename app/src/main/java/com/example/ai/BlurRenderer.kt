@@ -980,8 +980,9 @@ object BlurRenderer {
         fun isCloserToRejected(pixelRect: RectF): Boolean {
             if (rejectedBounds.isEmpty()) return false
             val cx = pixelRect.centerX()
+            val pixelArea = (pixelRect.width() * pixelRect.height()).coerceAtLeast(1f)
             var minRejDist = Float.MAX_VALUE
-            var rejOverlaps = false
+            var maxRejOverlap = 0f
             for (rej in rejectedBounds) {
                 val dist = abs(cx - rej.centerX())
                 if (dist < minRejDist) minRejDist = dist
@@ -992,16 +993,31 @@ object BlurRenderer {
                 if (interR > interL && interB > interT) {
                     val interArea = (interR - interL) * (interB - interT)
                     val rejArea = (rej.width() * rej.height()).coerceAtLeast(1f)
-                    if (interArea / rejArea >= 0.20f) rejOverlaps = true
+                    val ratio = interArea / min(rejArea, pixelArea)
+                    if (ratio > maxRejOverlap) maxRejOverlap = ratio
                 }
             }
             if (regionsToRender.isEmpty()) return true
             var minAccDist = Float.MAX_VALUE
+            var maxAccOverlap = 0f
             for (acc in regionsToRender) {
-                val dist = abs(cx - acc.bounds.centerX())
+                val ab = acc.bounds
+                val dist = abs(cx - ab.centerX())
                 if (dist < minAccDist) minAccDist = dist
+                val interL = max(ab.left, pixelRect.left)
+                val interT = max(ab.top, pixelRect.top)
+                val interR = min(ab.right, pixelRect.right)
+                val interB = min(ab.bottom, pixelRect.bottom)
+                if (interR > interL && interB > interT) {
+                    val interArea = (interR - interL) * (interB - interT)
+                    val accArea = (ab.width() * ab.height()).coerceAtLeast(1f)
+                    val ratio = interArea / min(accArea, pixelArea)
+                    if (ratio > maxAccOverlap) maxAccOverlap = ratio
+                }
             }
-            return rejOverlaps && minRejDist <= minAccDist * 1.15f
+            // Never discard a mask region that clearly belongs to a matched person
+            if (maxAccOverlap >= 0.25f && maxAccOverlap >= maxRejOverlap * 0.85f) return false
+            return maxRejOverlap >= 0.20f && minRejDist <= minAccDist * 1.15f
         }
 
         if (includePersonMask && maskBmp != null) {
@@ -1302,46 +1318,26 @@ object BlurRenderer {
             }
         }
 
-        // Explicit Zero-Leak carve-out: guarantee zero alpha blur/residue on unmatched/rejected subjects
-        // in group photos while stopping at the midpoint toward any adjacent matched neighbor.
-        if (rejectedBounds.isNotEmpty()) {
+        // Safe Zero-Leak carve-out: ONLY clear genuinely separate unmatched/rejected subjects.
+        // Never slice through a matched face/body with a hard vertical edge or duplicate overlap!
+        val safeCarveRects = computeSafeZeroLeakCarveRects(
+            rejectedBounds = rejectedBounds,
+            matchedBounds = regionsToRender.map { it.bounds },
+            canvasWidth = width.toFloat(),
+            canvasHeight = height.toFloat(),
+            isBodyMode = isBodyMode
+        )
+        if (safeCarveRects.isNotEmpty()) {
             val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
             }
-            val wF = width.toFloat()
-            val hF = height.toFloat()
-            for (rej in rejectedBounds) {
-                var carveL = (rej.left - rej.width() * 0.08f).coerceIn(0f, wF)
-                var carveR = (rej.right + rej.width() * 0.08f).coerceIn(carveL, wF)
-                var carveT = (rej.top - rej.height() * 0.08f).coerceIn(0f, hF)
-                var carveB = if (isBodyMode) {
-                    hF
-                } else {
-                    (rej.bottom + rej.height() * 0.08f).coerceIn(carveT, hF)
-                }
-                if (isBodyMode) {
-                    val colPad = max(rej.width() * 0.35f, wF * 0.02f)
-                    carveL = (rej.left - colPad).coerceIn(0f, wF)
-                    carveR = (rej.right + colPad).coerceIn(carveL, wF)
-                }
-                // Respect midpoint boundary toward any matched neighbor so matched subjects stay intact
-                for (acc in regionsToRender) {
-                    val accBounds = acc.bounds
-                    val sameRow = accBounds.bottom >= rej.top - rej.height() * 0.5f &&
-                        accBounds.top <= rej.bottom + rej.height() * 0.5f
-                    if (!sameRow && !isBodyMode) continue
-                    val midX = (rej.centerX() + accBounds.centerX()) * 0.5f
-                    if (accBounds.centerX() < rej.centerX()) {
-                        carveL = max(carveL, midX)
-                    } else if (accBounds.centerX() > rej.centerX()) {
-                        carveR = min(carveR, midX)
-                    }
-                }
-                if (carveR > carveL + 1f && carveB > carveT + 1f) {
-                    maskCanvas.drawRect(carveL, carveT, carveR, carveB, clearPaint)
-                }
+            for (carve in safeCarveRects) {
+                val featherPx = (min(carve.width(), carve.height()) * 0.14f).coerceIn(3f, 18f)
+                clearPaint.maskFilter = BlurMaskFilter(featherPx, BlurMaskFilter.Blur.NORMAL)
+                maskCanvas.drawRoundRect(carve, featherPx, featherPx, clearPaint)
             }
+            clearPaint.maskFilter = null
         }
 
         return combinedMask
@@ -1654,7 +1650,7 @@ object BlurRenderer {
             }
             FaceMaskShape.FACIAL_FEATURES_TIGHT -> {
                 val featuresContour = region.facialFeaturesContour
-                if (featuresContour.size >= 6) {
+                if (featuresContour.size >= 8) {
                     var minX = Float.MAX_VALUE
                     var maxX = -Float.MAX_VALUE
                     var minY = Float.MAX_VALUE
@@ -1665,26 +1661,33 @@ object BlurRenderer {
                         if (pt.y < minY) minY = pt.y
                         if (pt.y > maxY) maxY = pt.y
                     }
-                    val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.42f)
-                    val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.42f)
-                    val cx = (minX + maxX) * 0.5f
-                    val cy = (minY + maxY) * 0.5f
-                    drawFeatheredFaceContourPath(
-                        canvas = canvas,
-                        contour = featuresContour,
-                        cx = cx,
-                        cy = cy,
-                        contourW = cw,
-                        contourH = ch,
-                        outerScale = 1.07f,
-                        featherRatio = 0.14f,
-                        solidCoreFloor = 0.90f,
-                        scratch = scratch
-                    )
-                    return
+                    val subRect = RectF(minX, minY, maxX, maxY)
+                    if (isFullFaceBoundsCoverage(subRect, region.bounds)) {
+                        val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.72f)
+                        val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.68f)
+                        val cx = (minX + maxX) * 0.5f
+                        val cy = (minY + maxY) * 0.5f
+                        drawFeatheredFaceContourPath(
+                            canvas = canvas,
+                            contour = featuresContour,
+                            cx = cx,
+                            cy = cy,
+                            contourW = cw,
+                            contourH = ch,
+                            outerScale = 1.07f,
+                            featherRatio = 0.14f,
+                            solidCoreFloor = 0.90f,
+                            scratch = scratch
+                        )
+                        return
+                    }
                 }
                 val featuresRect = region.facialFeaturesBounds
-                if (featuresRect != null && featuresRect.width() >= 6f && featuresRect.height() >= 6f) {
+                if (featuresRect != null &&
+                    featuresRect.width() >= 6f &&
+                    featuresRect.height() >= 6f &&
+                    isFullFaceBoundsCoverage(featuresRect, region.bounds)
+                ) {
                     val anatomical = buildAnatomicalFaceContourPoints(
                         bounds = featuresRect,
                         headEulerAngleZ = region.headEulerAngleZ
@@ -1704,7 +1707,7 @@ object BlurRenderer {
                     return
                 }
                 val contour = region.faceContour
-                if (contour.size >= 6) {
+                if (contour.size >= 10) {
                     var minX = Float.MAX_VALUE
                     var maxX = -Float.MAX_VALUE
                     var minY = Float.MAX_VALUE
@@ -1715,23 +1718,26 @@ object BlurRenderer {
                         if (pt.y < minY) minY = pt.y
                         if (pt.y > maxY) maxY = pt.y
                     }
-                    val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.68f)
-                    val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.72f)
-                    val cx = (minX + maxX) * 0.5f
-                    val cy = (minY + maxY) * 0.5f + ch * 0.025f
-                    drawFeatheredFaceContourPath(
-                        canvas = canvas,
-                        contour = contour,
-                        cx = cx,
-                        cy = cy,
-                        contourW = cw,
-                        contourH = ch,
-                        outerScale = 1.03f,
-                        featherRatio = 0.14f,
-                        solidCoreFloor = 0.90f,
-                        scratch = scratch
-                    )
-                    return
+                    val subRect = RectF(minX, minY, maxX, maxY)
+                    if (isFullFaceBoundsCoverage(subRect, region.bounds)) {
+                        val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.72f)
+                        val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.72f)
+                        val cx = (minX + maxX) * 0.5f
+                        val cy = (minY + maxY) * 0.5f + ch * 0.025f
+                        drawFeatheredFaceContourPath(
+                            canvas = canvas,
+                            contour = contour,
+                            cx = cx,
+                            cy = cy,
+                            contourW = cw,
+                            contourH = ch,
+                            outerScale = 1.03f,
+                            featherRatio = 0.14f,
+                            solidCoreFloor = 0.90f,
+                            scratch = scratch
+                        )
+                        return
+                    }
                 }
                 val b = region.bounds
                 val insetRect = RectF(
@@ -1761,7 +1767,7 @@ object BlurRenderer {
             FaceMaskShape.PERIPHERAL_FACE_SOFT, FaceMaskShape.STANDARD_CONTOUR -> {
                 val isPeripheral = faceMaskShape == FaceMaskShape.PERIPHERAL_FACE_SOFT
                 val contour = region.faceContour
-                if (contour.size >= 6) {
+                if (contour.size >= 10) {
                     var minX = Float.MAX_VALUE
                     var maxX = -Float.MAX_VALUE
                     var minY = Float.MAX_VALUE
@@ -1772,22 +1778,25 @@ object BlurRenderer {
                         if (pt.y < minY) minY = pt.y
                         if (pt.y > maxY) maxY = pt.y
                     }
-                    val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.72f)
-                    val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.76f)
-                    val cx = (minX + maxX) * 0.5f
-                    val cy = (minY + maxY) * 0.5f
-                    drawFeatheredFaceContourPath(
-                        canvas = canvas,
-                        contour = contour,
-                        cx = cx,
-                        cy = cy,
-                        contourW = cw,
-                        contourH = ch,
-                        outerScale = if (isPeripheral) 1.15f else 1.04f,
-                        featherRatio = if (isPeripheral) 0.20f else 0.21f,
-                        scratch = scratch
-                    )
-                    return
+                    val subRect = RectF(minX, minY, maxX, maxY)
+                    if (isFullFaceBoundsCoverage(subRect, region.bounds)) {
+                        val cw = (maxX - minX).coerceAtLeast(region.bounds.width() * 0.72f)
+                        val ch = (maxY - minY).coerceAtLeast(region.bounds.height() * 0.76f)
+                        val cx = (minX + maxX) * 0.5f
+                        val cy = (minY + maxY) * 0.5f
+                        drawFeatheredFaceContourPath(
+                            canvas = canvas,
+                            contour = contour,
+                            cx = cx,
+                            cy = cy,
+                            contourW = cw,
+                            contourH = ch,
+                            outerScale = if (isPeripheral) 1.15f else 1.04f,
+                            featherRatio = if (isPeripheral) 0.20f else 0.21f,
+                            scratch = scratch
+                        )
+                        return
+                    }
                 }
                 val fallbackRect = region.bounds
                 val anatomical = buildAnatomicalFaceContourPoints(
@@ -1898,6 +1907,90 @@ object BlurRenderer {
             canvas.drawPath(scratch.outerPath, paint)
         }
         canvas.restore()
+    }
+
+    /**
+     * Verifies that a sub-contour or facial-features rect covers the full face bounding box
+     * symmetrically (prevents half-face clipping when ML Kit only detects landmarks on one side).
+     */
+    fun isFullFaceBoundsCoverage(subRect: RectF, fullBounds: RectF): Boolean {
+        val fullW = fullBounds.width()
+        val fullH = fullBounds.height()
+        if (fullW <= 1f || fullH <= 1f) return false
+        val coversWidth = subRect.width() >= fullW * 0.72f
+        val coversHeight = subRect.height() >= fullH * 0.68f
+        val centerDx = abs(subRect.centerX() - fullBounds.centerX())
+        val centerDy = abs(subRect.centerY() - fullBounds.centerY())
+        return coversWidth && coversHeight && centerDx <= fullW * 0.18f && centerDy <= fullH * 0.20f
+    }
+
+    /**
+     * Computes safe Zero-Leak carve rectangles for rejected subjects that NEVER overlap or slice
+     * vertically into any matched face/body bounding box.
+     */
+    fun computeSafeZeroLeakCarveRects(
+        rejectedBounds: List<RectF>,
+        matchedBounds: List<RectF>,
+        canvasWidth: Float,
+        canvasHeight: Float,
+        isBodyMode: Boolean
+    ): List<RectF> {
+        if (rejectedBounds.isEmpty() || canvasWidth <= 1f || canvasHeight <= 1f) return emptyList()
+        val out = ArrayList<RectF>(rejectedBounds.size)
+        for (rej in rejectedBounds) {
+            val rejArea = (rej.width() * rej.height()).coerceAtLeast(1f)
+            // Skip duplicate/overlapping detections belonging to a matched subject (prevents half-face cut!)
+            val duplicatesMatchedSubject = matchedBounds.any { acc ->
+                val interL = max(rej.left, acc.left)
+                val interT = max(rej.top, acc.top)
+                val interR = min(rej.right, acc.right)
+                val interB = min(rej.bottom, acc.bottom)
+                val interArea = if (interR > interL && interB > interT) {
+                    (interR - interL) * (interB - interT)
+                } else {
+                    0f
+                }
+                val accArea = (acc.width() * acc.height()).coerceAtLeast(1f)
+                val overlapRatio = interArea / min(rejArea, accArea)
+                overlapRatio >= 0.20f ||
+                    acc.contains(rej.centerX(), rej.centerY()) ||
+                    rej.contains(acc.centerX(), acc.centerY())
+            }
+            if (duplicatesMatchedSubject) continue
+
+            var carveL = (rej.left - rej.width() * 0.06f).coerceIn(0f, canvasWidth)
+            var carveR = (rej.right + rej.width() * 0.06f).coerceIn(carveL, canvasWidth)
+            val carveT = (rej.top - rej.height() * 0.06f).coerceIn(0f, canvasHeight)
+            val carveB = if (isBodyMode) {
+                canvasHeight
+            } else {
+                (rej.bottom + rej.height() * 0.06f).coerceIn(carveT, canvasHeight)
+            }
+            if (isBodyMode) {
+                val colPad = max(rej.width() * 0.28f, canvasWidth * 0.015f)
+                carveL = (rej.left - colPad).coerceIn(0f, canvasWidth)
+                carveR = (rej.right + colPad).coerceIn(carveL, canvasWidth)
+            }
+
+            // Strictly protect every matched subject's FULL bounding box + safe margin
+            for (acc in matchedBounds) {
+                val sameRow = acc.bottom >= carveT - rej.height() * 0.35f &&
+                    acc.top <= carveB + rej.height() * 0.35f
+                if (!sameRow && !isBodyMode) continue
+                val protectPad = acc.width() * 0.08f
+                val accLeft = acc.left - protectPad
+                val accRight = acc.right + protectPad
+                if (acc.centerX() < rej.centerX()) {
+                    carveL = max(carveL, accRight)
+                } else if (acc.centerX() > rej.centerX()) {
+                    carveR = min(carveR, accLeft)
+                }
+            }
+            if (carveR > carveL + 4f && carveB > carveT + 4f) {
+                out.add(RectF(carveL, carveT, carveR, carveB))
+            }
+        }
+        return out
     }
 
     /**
