@@ -16,6 +16,7 @@ import com.example.ads.AdMobManager
 import com.example.ads.UnityAdsManager
 import com.example.ads.UnityAdsUiState
 import com.example.ads.UnityInterstitialPolicy
+import com.example.ai.AudioGenderHint
 import com.example.ai.BlurRenderer
 import com.example.ai.FaceMaskShape
 import com.example.ai.FrameSceneAnalyzer
@@ -919,6 +920,10 @@ class GhaddViewModel(
     private var lastLiveCameraTimestampMs = -1L
     @Volatile
     private var pendingLiveVideoTimestampMs = -1L
+    @Volatile
+    private var latestLiveVideoAudioHint: AudioGenderHint = AudioGenderHint.NONE
+    @Volatile
+    private var latestLiveCameraAudioHint: AudioGenderHint = AudioGenderHint.NONE
     private var lastLiveVideoTimestampMs = -1L
     private var lastBrowserNonEmptyMs = 0L
     private var lastBrowserDetectorRunMs = 0L
@@ -1006,6 +1011,14 @@ class GhaddViewModel(
         if (timestampMs >= 0L) {
             pendingLiveCameraTimestampMs = timestampMs
         }
+    }
+
+    fun reportLiveVideoAudioHint(hint: AudioGenderHint) {
+        latestLiveVideoAudioHint = hint
+    }
+
+    fun reportLiveCameraAudioHint(hint: AudioGenderHint) {
+        latestLiveCameraAudioHint = hint
     }
 
     fun resetLiveCameraTracking() {
@@ -1441,6 +1454,7 @@ class GhaddViewModel(
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
                         facialFeaturesOnly = false,
                         maxScanDimensionPx = camScanCap,
+                        audioGenderHint = latestLiveCameraAudioHint,
                         onProvisionalResult = { provisional ->
                             val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
                                 result = provisional,
@@ -1499,6 +1513,7 @@ class GhaddViewModel(
         liveConsecutiveEmpty = 0
         lastLiveAnglesDeg = emptyList()
         smoothedLiveVideoAiIntensity = null
+        latestLiveVideoAudioHint = AudioGenderHint.NONE
         _liveVideoRegions.value = emptyList()
         _liveVideoOverlayBitmap.value = null
     }
@@ -1950,6 +1965,7 @@ class GhaddViewModel(
                         immediateClearOnAbsence = activeSettings.immediateClearOnAbsence,
                         facialFeaturesOnly = false,
                         maxScanDimensionPx = videoScanCap,
+                        audioGenderHint = latestLiveVideoAudioHint,
                         onProvisionalResult = { provisional ->
                             val scaledProvisional = PersonDetectorEngine.scaleDetectionResultToDimensions(
                                 result = provisional,

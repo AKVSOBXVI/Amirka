@@ -15,6 +15,7 @@ import android.os.Build
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
+import com.example.ai.AudioGenderHint
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -184,6 +185,8 @@ fun ProtectionShieldScreen(
         val (dx, dy) = onSampleLiveVideoSubframeDelta()
         SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
     },
+    onReportLiveCameraAudioHint: (AudioGenderHint) -> Unit = {},
+    onReportLiveVideoAudioHint: (AudioGenderHint) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -293,7 +296,9 @@ fun ProtectionShieldScreen(
                         onScanLiveCameraFrameSynced = onScanLiveCameraFrameSynced,
                         onScanLiveVideoFrameSynced = onScanLiveVideoFrameSynced,
                         onSampleLiveCameraSubframeTransform = onSampleLiveCameraSubframeTransform,
-                        onSampleLiveVideoSubframeTransform = onSampleLiveVideoSubframeTransform
+                        onSampleLiveVideoSubframeTransform = onSampleLiveVideoSubframeTransform,
+                        onReportLiveCameraAudioHint = onReportLiveCameraAudioHint,
+                        onReportLiveVideoAudioHint = onReportLiveVideoAudioHint
                     )
 
                     ShieldTab.BROWSER -> ProtectedBrowserPane(

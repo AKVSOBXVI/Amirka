@@ -33,7 +33,8 @@ data class FacialDetailReport(
     val detailQualityOk: Boolean,
     val lightingSkewed: Boolean,
     val lowerFaceMaleCueScore: Float,
-    val detailBias: Float
+    val detailBias: Float,
+    val isLikelyJuvenileTexture: Boolean = false
 )
 
 object FacialDetailAnalyzer {
@@ -147,6 +148,14 @@ object FacialDetailAnalyzer {
             0f
         }
 
+        // Juvenile/child smoothness cue: very uniform smooth cheek & chin texture with zero stubble/jawline contrast
+        val isLikelyJuvenileTexture = sharpnessScore >= 5.0f &&
+            !lightingSkewed &&
+            rawMaleCue < 0.05f &&
+            textureRatio in 0.72f..1.16f &&
+            lowerGradMean < 6.2f &&
+            lowerDarkDrop < 0.045f
+
         return FacialDetailReport(
             lowerFaceTextureContrast = lowerFaceTextureContrast,
             lightingAsymmetry = lightingAsymmetry,
@@ -154,7 +163,8 @@ object FacialDetailAnalyzer {
             detailQualityOk = detailQualityOk,
             lightingSkewed = lightingSkewed,
             lowerFaceMaleCueScore = rawMaleCue,
-            detailBias = detailBias
+            detailBias = detailBias,
+            isLikelyJuvenileTexture = isLikelyJuvenileTexture
         )
     }
 
@@ -173,13 +183,15 @@ data class GenderPrediction(
     val viewsConsistent: Boolean = true,
     val detailQualityOk: Boolean = true,
     val lightingSkewed: Boolean = false,
-    val lowerFaceMaleCueScore: Float = 0f
+    val lowerFaceMaleCueScore: Float = 0f,
+    val isLikelyJuvenile: Boolean = false
 ) {
     val isAmbiguous: Boolean
         get() = !hasModelScore ||
             gender == DetectedGender.UNKNOWN ||
             !viewsConsistent ||
             femaleConfidence in 0.39f..0.61f ||
+            (isLikelyJuvenile && femaleConfidence in 0.16f..0.84f) ||
             ((!detailQualityOk || lightingSkewed) && femaleConfidence in 0.25f..0.78f)
 
     fun matchesFilter(personFilter: PersonFilter): Boolean =
@@ -281,7 +293,12 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     femaleProb = (femaleProb + detailReport.detailBias).coerceIn(0f, 1f)
                 }
 
+                // Young children/boys frequently produce borderline/inconsistent adult gender scores
+                // when facial texture is uniformly smooth and free of adult jawline/stubble contrast.
+                val likelyJuvenileFace = detailReport.isLikelyJuvenileTexture &&
+                    (hasScaleDisagreement || femaleProb in 0.18f..0.82f)
                 val gender = when {
+                    likelyJuvenileFace && femaleProb in 0.16f..0.84f -> DetectedGender.UNKNOWN
                     hasScaleDisagreement && femaleProb in 0.26f..0.76f -> DetectedGender.UNKNOWN
                     highScrutiny && (!detailReport.detailQualityOk || detailReport.lightingSkewed) && femaleProb in 0.28f..0.78f ->
                         DetectedGender.UNKNOWN
@@ -296,7 +313,8 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                     viewsConsistent = !hasScaleDisagreement,
                     detailQualityOk = detailReport.detailQualityOk,
                     lightingSkewed = detailReport.lightingSkewed,
-                    lowerFaceMaleCueScore = detailReport.lowerFaceMaleCueScore
+                    lowerFaceMaleCueScore = detailReport.lowerFaceMaleCueScore,
+                    isLikelyJuvenile = likelyJuvenileFace
                 )
             } catch (_: Throwable) {
                 GenderPrediction(DetectedGender.UNKNOWN, 0.5f, hasModelScore = false)

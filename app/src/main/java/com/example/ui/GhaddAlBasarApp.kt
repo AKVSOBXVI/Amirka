@@ -562,6 +562,8 @@ fun GhaddAlBasarApp(
                                     onResetLiveVideoTracking = viewModel::resetLiveVideoTracking,
                                     onSampleLiveVideoSubframeDelta = viewModel::sampleLiveVideoSubframeDelta,
                                     onSampleLiveVideoSubframeTransform = viewModel::sampleLiveVideoSubframeTransform,
+                                    onReportLiveCameraAudioHint = viewModel::reportLiveCameraAudioHint,
+                                    onReportLiveVideoAudioHint = viewModel::reportLiveVideoAudioHint,
                                     onStartVideoBlur = {
                                         if (shieldTab == ShieldTab.MEDIA && studioMode == StudioMode.VIDEO) {
                                             viewModel.startVideoBlurring(

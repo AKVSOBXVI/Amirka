@@ -5,7 +5,9 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
+import android.graphics.SurfaceTexture
 import android.net.Uri
+import android.util.Log
 import android.util.Size
 import android.view.TextureView
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -54,6 +56,7 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Compare
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
@@ -113,11 +116,18 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.R
+import com.example.ai.AudioGenderHint
+import com.example.ai.AudioGenderHintType
 import com.example.ai.InAppVideoRecorder
+import com.example.ai.LiveAudioVadHintSource
 import com.example.ai.PersonMotionTracker
+import com.example.ai.VideoAudioHintExtractor
+import com.example.ai.VideoPlaybackHealthAction
+import com.example.ai.VideoPlaybackHealthGuard
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
@@ -192,6 +202,8 @@ fun MediaStudioScreen(
         val (dx, dy) = onSampleLiveVideoSubframeDelta()
         SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
     },
+    onReportLiveCameraAudioHint: (AudioGenderHint) -> Unit = {},
+    onReportLiveVideoAudioHint: (AudioGenderHint) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -495,6 +507,8 @@ fun MediaStudioScreen(
                         onScanLiveVideoFrame = onScanLiveVideoFrame,
                         onScanLiveVideoFrameSynced = onScanLiveVideoFrameSynced,
                         onResetLiveVideoTracking = onResetLiveVideoTracking,
+                        onReportLiveCameraAudioHint = onReportLiveCameraAudioHint,
+                        onReportLiveVideoAudioHint = onReportLiveVideoAudioHint,
                         onStartVideoBlur = {
                             if (selectedMode == StudioMode.VIDEO) {
                                 onStartVideoBlur()
@@ -1648,7 +1662,9 @@ private fun VideoStudioContent(
     onSampleLiveVideoSubframeTransform: () -> SharedSubframeMotionDelta = {
         val (dx, dy) = onSampleLiveVideoSubframeDelta()
         SharedSubframeMotionDelta(dxNorm = dx, dyNorm = dy)
-    }
+    },
+    onReportLiveCameraAudioHint: (AudioGenderHint) -> Unit = {},
+    onReportLiveVideoAudioHint: (AudioGenderHint) -> Unit = {}
 ) {
     val activeVideoContent: @Composable () -> Unit = {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1694,6 +1710,7 @@ private fun VideoStudioContent(
                     onScanFrameSynced = onScanLiveRecorderFrameSynced,
                     onResetTracking = onResetLiveRecorderTracking,
                     onSampleSubframeTransform = onSampleLiveRecorderSubframeTransform,
+                    onAudioHintUpdate = onReportLiveCameraAudioHint,
                     onVideoRecordedFile = onVideoRecordedFile,
                     onFallbackSystemCapture = onFallbackSystemVideoCapture,
                     onClose = onCloseVideoRecorder
@@ -1846,6 +1863,7 @@ private fun VideoStudioContent(
                                 uri = Uri.parse(sourceUriString),
                                 liveTrackingEnabled = liveTrackingEnabled,
                                 overlayBitmap = liveVideoOverlayBitmap,
+                                trackedRegionsCount = liveVideoRegions.size,
                                 scanIntervalMs = PersonMotionTracker.TARGET_FRAME_INTERVAL_MS,
                                 maxCaptureSide = com.example.ai.PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX,
                                 canScanFrame = canScanLiveVideoFrame,
@@ -1854,7 +1872,8 @@ private fun VideoStudioContent(
                                 onResetTracking = onResetLiveVideoTracking,
                                 onSampleSubframeDelta = onSampleLiveVideoSubframeDelta,
                                 onSampleSubframeTransform = onSampleLiveVideoSubframeTransform,
-                                onReportFrameTimestamp = onReportLiveVideoFrameTimestamp
+                                onReportFrameTimestamp = onReportLiveVideoFrameTimestamp,
+                                onAudioHintUpdate = onReportLiveVideoAudioHint
                             )
 
                             var showSaveVideoConfirmDialog by remember(sourceUriString) { mutableStateOf(false) }
@@ -2101,6 +2120,7 @@ private fun LiveVideoRecorderBox(
     onScanFrameSynced: (Bitmap, Long, Long) -> Unit,
     onResetTracking: () -> Unit,
     onSampleSubframeTransform: () -> SharedSubframeMotionDelta,
+    onAudioHintUpdate: (AudioGenderHint) -> Unit = {},
     onVideoRecordedFile: (java.io.File) -> Unit,
     onFallbackSystemCapture: () -> Unit,
     onClose: () -> Unit
@@ -2118,6 +2138,48 @@ private fun LiveVideoRecorderBox(
     var boxWidthPx by remember { mutableIntStateOf(0) }
     var boxHeightPx by remember { mutableIntStateOf(0) }
     var recorderTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
+    var activeMicHint by remember { mutableStateOf(AudioGenderHint.NONE) }
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val liveAudioVad = remember(context) { LiveAudioVadHintSource(context) }
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        if (granted) {
+            liveAudioVad.start()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (hasMicPermission) {
+            liveAudioVad.start()
+        } else {
+            runCatching { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        }
+    }
+
+    LaunchedEffect(hasMicPermission) {
+        if (!hasMicPermission) {
+            activeMicHint = AudioGenderHint.NONE
+            onAudioHintUpdate(AudioGenderHint.NONE)
+            return@LaunchedEffect
+        }
+        liveAudioVad.start()
+        while (isActive) {
+            val h = liveAudioVad.currentHint()
+            if (h != activeMicHint) {
+                activeMicHint = h
+                onAudioHintUpdate(h)
+            }
+            delay(180L)
+        }
+    }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val recorder = remember(context) {
@@ -2174,6 +2236,8 @@ private fun LiveVideoRecorderBox(
 
     DisposableEffect(Unit) {
         onDispose {
+            liveAudioVad.stop()
+            onAudioHintUpdate(AudioGenderHint.NONE)
             recorder.abortAndRelease()
             analysisExecutor.shutdownNow()
             onResetTracking()
@@ -2413,6 +2477,36 @@ private fun LiveVideoRecorderBox(
                         )
                     }
 
+                    val micLabel = activeMicHint.arabicStatusLabel()
+                    if (micLabel.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .testTag("live_recorder_audio_hint_badge"),
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = micLabel,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
@@ -2525,6 +2619,7 @@ private fun LiveTrackedVideoPreviewBox(
     uri: Uri,
     liveTrackingEnabled: Boolean,
     overlayBitmap: Bitmap?,
+    trackedRegionsCount: Int = 0,
     scanIntervalMs: Long,
     maxCaptureSide: Int = 512,
     canScanFrame: () -> Boolean,
@@ -2532,6 +2627,7 @@ private fun LiveTrackedVideoPreviewBox(
     onResetTracking: () -> Unit,
     onSampleSubframeDelta: () -> Pair<Float, Float> = { 0f to 0f },
     onReportFrameTimestamp: (Long) -> Unit = {},
+    onAudioHintUpdate: (AudioGenderHint) -> Unit = {},
     onScanFrameSynced: (Bitmap, Long, Long) -> Unit = { bmp, _, _ -> onScanFrame(bmp) },
     onSampleSubframeTransform: () -> SharedSubframeMotionDelta = {
         val (dx, dy) = onSampleSubframeDelta()
@@ -2543,15 +2639,37 @@ private fun LiveTrackedVideoPreviewBox(
     var textureViewRef by remember { mutableStateOf<TextureView?>(null) }
     var boxWidthPx by remember { mutableIntStateOf(0) }
     var boxHeightPx by remember { mutableIntStateOf(0) }
-    var videoAspectRatio by remember(uri) { mutableFloatStateOf(16f / 10f) }
+    var videoAspectRatio by remember(uri) { mutableFloatStateOf(4f / 3f) }
     var lastCapturedMediaTsMs by remember(uri) { mutableLongStateOf(-1L) }
     var subframeTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
 
-    LaunchedEffect(uri) {
+    // Playback health recovery state to guarantee zero silent black screens
+    var retryNonce by remember(uri) { mutableIntStateOf(0) }
+    var hasRetriedPlayer by remember(uri) { mutableStateOf(false) }
+    var firstFrameRendered by remember(uri, retryNonce) { mutableStateOf(false) }
+    var consecutiveBlackFrames by remember(uri, retryNonce) { mutableIntStateOf(0) }
+    var playerErrorMessage by remember(uri, retryNonce) { mutableStateOf<String?>(null) }
+    var playbackErrorUiText by remember(uri) { mutableStateOf<String?>(null) }
+    var videoWidthPx by remember(uri) { mutableIntStateOf(0) }
+    var videoHeightPx by remember(uri) { mutableIntStateOf(0) }
+    var videoRotationDeg by remember(uri) { mutableIntStateOf(0) }
+    var waitStartMs by remember(uri, retryNonce) { mutableLongStateOf(System.nanoTime() / 1_000_000L) }
+    var activeAudioHint by remember(uri) { mutableStateOf(AudioGenderHint.NONE) }
+    var surfaceReadyTick by remember { mutableIntStateOf(0) }
+
+    // Non-blocking background audio extractor (zero microphone permission required)
+    val videoAudioExtractor = remember(context) { VideoAudioHintExtractor(context) }
+    DisposableEffect(uri) {
         onResetTracking()
+        videoAudioExtractor.startForUri(uri)
+        onDispose {
+            videoAudioExtractor.stop()
+            onAudioHintUpdate(AudioGenderHint.NONE)
+        }
     }
 
     val latestVideoOverlay by rememberUpdatedState(overlayBitmap)
+    val latestTrackedCount by rememberUpdatedState(trackedRegionsCount)
     val hasActiveVideoOverlay = overlayBitmap != null && !overlayBitmap.isRecycled
     LaunchedEffect(liveTrackingEnabled, isPlaying, hasActiveVideoOverlay) {
         if (!liveTrackingEnabled || !hasActiveVideoOverlay) {
@@ -2559,7 +2677,6 @@ private fun LiveTrackedVideoPreviewBox(
             return@LaunchedEffect
         }
         if (!isPlaying) {
-            // Keep paused blur frozen right on the face instead of snapping backward to (0, 0)
             return@LaunchedEffect
         }
         while (isActive) {
@@ -2583,7 +2700,8 @@ private fun LiveTrackedVideoPreviewBox(
         }
     }
 
-    val exoPlayer = remember(uri) {
+    val exoPlayer = remember(uri, retryNonce) {
+        Log.d("GhaddVideo", "Creating ExoPlayer for uri=$uri retry=$retryNonce")
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(uri))
             repeatMode = ExoPlayer.REPEAT_MODE_ALL
@@ -2592,14 +2710,52 @@ private fun LiveTrackedVideoPreviewBox(
         }
     }
 
+    // CRITICAL FIX: Always bind the active TextureView whenever uri/exoPlayer/surface changes!
+    // Previously setVideoTextureView ran only in AndroidView.factory, leaving recreated ExoPlayers
+    // with no output surface (100% black screen while duration=8s and size=640x480 reported normally).
+    LaunchedEffect(exoPlayer, textureViewRef, surfaceReadyTick, retryNonce) {
+        val tv = textureViewRef ?: return@LaunchedEffect
+        runCatching {
+            exoPlayer.clearVideoTextureView(tv)
+            exoPlayer.setVideoTextureView(tv)
+            if (isPlaying && !exoPlayer.isPlaying) {
+                exoPlayer.play()
+            }
+            Log.d("GhaddVideo", "Bound TextureView (${tv.width}x${tv.height}, avail=${tv.isAvailable}) to ExoPlayer retry=$retryNonce")
+        }.onFailure { err ->
+            Log.e("GhaddVideo", "Failed to bind TextureView: ${err.message}", err)
+        }
+    }
+
     DisposableEffect(exoPlayer) {
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidthPx = videoSize.width
+                    videoHeightPx = videoSize.height
+                    videoRotationDeg = videoSize.unappliedRotationDegrees
                     val aspect = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) /
                         videoSize.height.toFloat()
                     videoAspectRatio = aspect.coerceIn(0.56f, 1.85f)
+                    Log.d(
+                        "GhaddVideo",
+                        "Video size ready: ${videoSize.width}x${videoSize.height} rot=${videoSize.unappliedRotationDegrees} aspect=$videoAspectRatio"
+                    )
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                firstFrameRendered = true
+                consecutiveBlackFrames = 0
+                playbackErrorUiText = null
+                playerErrorMessage = null
+                Log.d("GhaddVideo", "First video frame rendered (${videoWidthPx}x${videoHeightPx}, rot=$videoRotationDeg)")
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val msg = error.message ?: error.errorCodeName
+                playerErrorMessage = msg
+                Log.e("GhaddVideo", "ExoPlayer error code=${error.errorCodeName} msg=$msg uri=$uri", error)
             }
 
             override fun onPositionDiscontinuity(
@@ -2627,19 +2783,69 @@ private fun LiveTrackedVideoPreviewBox(
         }
         exoPlayer.addListener(listener)
         onDispose {
+            val tv = textureViewRef
             exoPlayer.removeListener(listener)
+            if (tv != null) {
+                runCatching { exoPlayer.clearVideoTextureView(tv) }
+            }
             exoPlayer.release()
             onResetTracking()
         }
     }
 
-    LaunchedEffect(liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide) {
+    // Health watchdog: re-initialize ExoPlayer once if black frames persist or first frame stalls
+    LaunchedEffect(exoPlayer, isPlaying, retryNonce, firstFrameRendered, consecutiveBlackFrames, playerErrorMessage) {
+        while (isActive) {
+            val elapsedMs = (System.nanoTime() / 1_000_000L) - waitStartMs
+            val action = VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = firstFrameRendered,
+                elapsedWaitingMs = if (isPlaying) elapsedMs else 0L,
+                consecutiveBlackFrames = consecutiveBlackFrames,
+                hasRetried = hasRetriedPlayer,
+                playerError = playerErrorMessage
+            )
+            when (action) {
+                VideoPlaybackHealthAction.RETRY -> {
+                    Log.w(
+                        "GhaddVideo",
+                        "Triggering automatic ExoPlayer recovery: firstFrame=$firstFrameRendered blackFrames=$consecutiveBlackFrames tracked=$latestTrackedCount err=$playerErrorMessage"
+                    )
+                    hasRetriedPlayer = true
+                    consecutiveBlackFrames = 0
+                    lastCapturedMediaTsMs = -1L
+                    onResetTracking()
+                    retryNonce++
+                    return@LaunchedEffect
+                }
+                VideoPlaybackHealthAction.ERROR -> {
+                    val detail = playerErrorMessage ?: "إطارات سوداء متتالية (${videoWidthPx}x${videoHeightPx})"
+                    Log.e(
+                        "GhaddVideo",
+                        "Video preview failed after retry: detail=$detail tracked=$latestTrackedCount uri=$uri"
+                    )
+                    playbackErrorUiText = "تعذّر عرض إطارات الفيديو ($detail). أعد المحاولة أو اختر مقطعاً آخر."
+                    return@LaunchedEffect
+                }
+                VideoPlaybackHealthAction.OK -> Unit
+            }
+            delay(350L)
+        }
+    }
+
+    LaunchedEffect(exoPlayer, liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide, retryNonce) {
         val tv = textureViewRef ?: return@LaunchedEffect
-        val effectiveScanStepMs = scanIntervalMs.coerceAtLeast(PersonMotionTracker.TARGET_FRAME_INTERVAL_MS)
+        var zeroLogCounter = 0
         while (isActive && liveTrackingEnabled && isPlaying) {
             var submitted = false
             if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
                 val frameTimestampMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(-1L)
+                // Query non-blocking background audio gender hint synced to media timestamp
+                val audioHint = videoAudioExtractor.hintAt(frameTimestampMs)
+                if (audioHint != activeAudioHint) {
+                    activeAudioHint = audioHint
+                    onAudioHintUpdate(audioHint)
+                }
+
                 val sameFrameStalled = frameTimestampMs >= 0L &&
                     frameTimestampMs == lastCapturedMediaTsMs &&
                     latestVideoOverlay != null
@@ -2652,16 +2858,45 @@ private fun LiveTrackedVideoPreviewBox(
                     val captureWallNanos = System.nanoTime()
                     val frame = runCatching { tv.getBitmap(capW, capH) }.getOrNull()
                     if (frame != null) {
-                        if (frameTimestampMs >= 0L) {
-                            lastCapturedMediaTsMs = frameTimestampMs
-                            onReportFrameTimestamp(frameTimestampMs)
+                        val px = IntArray(frame.width * frame.height)
+                        frame.getPixels(px, 0, frame.width, 0, 0, frame.width, frame.height)
+                        val isVisible = InAppVideoRecorder.hasVisibleFrameContent(px, frame.width, frame.height)
+                        if (!isVisible) {
+                            consecutiveBlackFrames++
+                            zeroLogCounter++
+                            if (zeroLogCounter % 5 == 1) {
+                                Log.w(
+                                    "GhaddVideo",
+                                    "Sampled black frame #$consecutiveBlackFrames size=${frame.width}x${frame.height} video=${videoWidthPx}x${videoHeightPx} rot=$videoRotationDeg ts=${frameTimestampMs}ms tracked=$latestTrackedCount"
+                                )
+                            }
+                            frame.recycle()
+                        } else {
+                            consecutiveBlackFrames = 0
+                            firstFrameRendered = true
+                            playbackErrorUiText = null
+                            if (latestTrackedCount == 0) {
+                                zeroLogCounter++
+                                if (zeroLogCounter % 15 == 1) {
+                                    Log.d(
+                                        "GhaddVideo",
+                                        "Visible frame ${frame.width}x${frame.height} (rot=$videoRotationDeg) ts=${frameTimestampMs}ms tracked=0 audio=${audioHint.type}"
+                                    )
+                                }
+                            } else {
+                                zeroLogCounter = 0
+                            }
+                            if (frameTimestampMs >= 0L) {
+                                lastCapturedMediaTsMs = frameTimestampMs
+                                onReportFrameTimestamp(frameTimestampMs)
+                            }
+                            onScanFrameSynced(frame, frameTimestampMs, captureWallNanos)
+                            submitted = true
                         }
-                        onScanFrameSynced(frame, frameTimestampMs, captureWallNanos)
-                        submitted = true
                     }
                 }
             }
-            delay(if (submitted) PersonMotionTracker.TARGET_FRAME_INTERVAL_MS else 2L)
+            delay(if (submitted) PersonMotionTracker.TARGET_FRAME_INTERVAL_MS else 8L)
         }
     }
 
@@ -2679,17 +2914,37 @@ private fun LiveTrackedVideoPreviewBox(
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).also { tv ->
+                    tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                            lastCapturedMediaTsMs = -1L
+                            surfaceReadyTick++
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                            lastCapturedMediaTsMs = -1L
+                            surfaceReadyTick++
+                        }
+
+                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+
+                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                    }
                     textureViewRef = tv
-                    exoPlayer.setVideoTextureView(tv)
+                    runCatching { exoPlayer.setVideoTextureView(tv) }
                 }
             },
             update = { tv ->
-                textureViewRef = tv
+                if (textureViewRef !== tv) {
+                    textureViewRef = tv
+                }
+                if (tv.isAvailable) {
+                    runCatching { exoPlayer.setVideoTextureView(tv) }
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
 
-        if (liveTrackingEnabled && overlayBitmap != null && !overlayBitmap.isRecycled) {
+        if (liveTrackingEnabled && overlayBitmap != null && !overlayBitmap.isRecycled && playbackErrorUiText == null) {
             Image(
                 bitmap = overlayBitmap.asImageBitmap(),
                 contentDescription = "تمويه ملامح الأشخاص المتتبعين",
@@ -2706,24 +2961,93 @@ private fun LiveTrackedVideoPreviewBox(
             )
         }
 
-        FilledTonalIconButton(
-            onClick = {
-                if (isPlaying) {
-                    exoPlayer.pause()
-                } else {
-                    exoPlayer.play()
+        val audioBadgeLabel = activeAudioHint.arabicStatusLabel()
+        if (audioBadgeLabel.isNotBlank() && playbackErrorUiText == null) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp)
+                    .testTag("video_audio_hint_badge"),
+                shape = RoundedCornerShape(50),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.88f)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = audioBadgeLabel,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
-                isPlaying = !isPlaying
-            },
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(8.dp)
-                .minimumInteractiveComponentSize()
-        ) {
-            Icon(
-                imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                contentDescription = if (isPlaying) "إيقاف مؤقت" else "تشغيل"
-            )
+            }
+        }
+
+        val errorUi = playbackErrorUiText
+        if (errorUi != null) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.88f))
+                    .padding(16.dp)
+                    .testTag("video_playback_error_overlay"),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = errorUi,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                FilledTonalButton(
+                    onClick = {
+                        hasRetriedPlayer = false
+                        playbackErrorUiText = null
+                        playerErrorMessage = null
+                        consecutiveBlackFrames = 0
+                        lastCapturedMediaTsMs = -1L
+                        onResetTracking()
+                        retryNonce++
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("retry_video_preview_button")
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("إعادة المحاولة")
+                }
+            }
+        } else {
+            FilledTonalIconButton(
+                onClick = {
+                    if (isPlaying) {
+                        exoPlayer.pause()
+                    } else {
+                        exoPlayer.play()
+                    }
+                    isPlaying = !isPlaying
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+                    .minimumInteractiveComponentSize()
+            ) {
+                Icon(
+                    imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (isPlaying) "إيقاف مؤقت" else "تشغيل"
+                )
+            }
         }
     }
 }

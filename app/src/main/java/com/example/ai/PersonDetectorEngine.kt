@@ -62,7 +62,9 @@ data class TrackedGenderState(
     val recentVotes: List<DetectedGender> = emptyList(),
     val firstSeenAtMs: Long = lastClassifiedAtMs,
     val isIdentityLocked: Boolean = false,
-    val unifiedTrackId: Int? = null
+    val unifiedTrackId: Int? = null,
+    val isLikelyJuvenile: Boolean = false,
+    val audioConfirmedMatch: Boolean = false
 )
 
 class PersonDetectorEngine(
@@ -286,6 +288,7 @@ class PersonDetectorEngine(
         blurLimbLegsFeet: Boolean = false,
         facialFeaturesOnly: Boolean = false,
         maxScanDimensionPx: Int? = null,
+        audioGenderHint: AudioGenderHint = AudioGenderHint.NONE,
         onProvisionalResult: (suspend (DetectionMaskResult) -> Unit)? = null
     ): DetectionMaskResult = withContext(Dispatchers.Default) {
         val start = SystemClock.elapsedRealtime()
@@ -650,28 +653,45 @@ class PersonDetectorEngine(
                                 }
 
                                 if (isHuman) {
-                                    val calibratedConf = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
+                                    val rawCalibratedConf = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
                                         (rawPrediction.femaleConfidence + totalBias).coerceIn(0f, 1f)
                                     } else {
                                         rawPrediction.femaleConfidence
                                     }
 
-                                    val suppressLowQualitySingleLock = shouldSuppressLowQualityLock(
-                                        streamMode = streamMode,
-                                        aiObservationLevel = aiObservationLevel,
+                                    // Non-blocking Audio-Visual Gender Confirmation (Streaming VAD / Voice Hint)
+                                    // Never delays visual blur; boosts & locks matching targets and blocks false
+                                    // blur on ambiguous young boys/children.
+                                    val avFusion = AudioVisualFusionEngine.fuse(
+                                        visualFemaleConf = rawCalibratedConf,
+                                        hasVisualModelScore = rawPrediction.hasModelScore,
+                                        isHuman = isHuman,
                                         personFilter = personFilter,
-                                        landmarksCoherent = landmarksCoherent,
-                                        rawPrediction = rawPrediction,
-                                        calibratedConf = calibratedConf
+                                        audioHint = audioGenderHint,
+                                        nowMs = nowMs,
+                                        isLikelyJuvenile = rawPrediction.isLikelyJuvenile
                                     )
+                                    val calibratedConf = avFusion.boostedFemaleConf
+                                    val isJuvenileBlocked = avFusion.suppressChildAmbiguity
+
+                                    val suppressLowQualitySingleLock = isJuvenileBlocked ||
+                                        shouldSuppressLowQualityLock(
+                                            streamMode = streamMode,
+                                            aiObservationLevel = aiObservationLevel,
+                                            personFilter = personFilter,
+                                            landmarksCoherent = landmarksCoherent,
+                                            rawPrediction = rawPrediction,
+                                            calibratedConf = calibratedConf
+                                        )
 
                                     val calibratedPrediction = when {
                                         suppressLowQualitySingleLock -> rawPrediction.copy(
                                             gender = DetectedGender.UNKNOWN,
                                             femaleConfidence = calibratedConf,
-                                            viewsConsistent = false
+                                            viewsConsistent = false,
+                                            isLikelyJuvenile = isJuvenileBlocked || rawPrediction.isLikelyJuvenile
                                         )
-                                        abs(totalBias) > 0.001f && rawPrediction.hasModelScore -> {
+                                        abs(totalBias) > 0.001f || abs(avFusion.appliedBoostDelta) > 0.001f -> {
                                             val calibratedGender = when {
                                                 !rawPrediction.viewsConsistent && calibratedConf in 0.28f..0.72f -> DetectedGender.UNKNOWN
                                                 calibratedConf >= 0.64f -> DetectedGender.FEMALE
@@ -680,11 +700,14 @@ class PersonDetectorEngine(
                                             }
                                             rawPrediction.copy(
                                                 gender = calibratedGender,
-                                                femaleConfidence = calibratedConf
+                                                femaleConfidence = calibratedConf,
+                                                isLikelyJuvenile = isJuvenileBlocked || rawPrediction.isLikelyJuvenile
                                             )
                                         }
                                         else -> rawPrediction
                                     }
+                                    val avForceLock = avFusion.shouldForceIdentityLock && !isJuvenileBlocked
+                                    val avConfirmedMatch = avFusion.audioConfirmedMatch && !isJuvenileBlocked
 
                                     nextGenderState = if (hasVerifiedLockUnderOverlay &&
                                         prevGenderState != null &&
@@ -763,13 +786,19 @@ class PersonDetectorEngine(
                                     }
 
                                     if (streamMode && trackingId != null && nextGenderState != null) {
-                                        val lockedNow = nextGenderState.confirmedFrames >= minLockedFrames &&
-                                            nextGenderState.latchedGender != DetectedGender.UNKNOWN &&
-                                            (nextGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
-                                                nextGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
+                                        val lockedNow = !isJuvenileBlocked && (
+                                            avForceLock || (
+                                                nextGenderState.confirmedFrames >= minLockedFrames &&
+                                                    nextGenderState.latchedGender != DetectedGender.UNKNOWN &&
+                                                    (nextGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                                                        nextGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
+                                                )
+                                            )
                                         val finalizedState = nextGenderState.copy(
-                                            isIdentityLocked = nextGenderState.isIdentityLocked || lockedNow,
-                                            unifiedTrackId = nextGenderState.unifiedTrackId ?: trackingId
+                                            isIdentityLocked = if (isJuvenileBlocked) false else (nextGenderState.isIdentityLocked || lockedNow),
+                                            unifiedTrackId = nextGenderState.unifiedTrackId ?: trackingId,
+                                            isLikelyJuvenile = isJuvenileBlocked || rawPrediction.isLikelyJuvenile,
+                                            audioConfirmedMatch = nextGenderState.audioConfirmedMatch || avConfirmedMatch
                                         )
                                         nextGenderState = finalizedState
                                         synchronized(genderTrackStates) {
@@ -2787,6 +2816,24 @@ class PersonDetectorEngine(
                 !strongDirectionalScore
         }
 
+        /**
+         * Zero-Leak child / young-boy false-blur exclusion guard.
+         * When juvenile/smooth-child features or high-pitched child voice cues are flagged,
+         * reject ambiguous/moderate adult gender predictions unless overwhelmingly separated.
+         */
+        fun isLikelyChildOrAmbiguousMatch(
+            genderState: TrackedGenderState,
+            personFilter: PersonFilter
+        ): Boolean {
+            if (personFilter == PersonFilter.WOMEN_AND_MEN) return false
+            if (!genderState.isLikelyJuvenile) return false
+            return when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> genderState.emaFemaleConf < 0.86f
+                PersonFilter.MEN_ONLY -> genderState.emaFemaleConf > 0.14f
+                PersonFilter.WOMEN_AND_MEN -> false
+            }
+        }
+
         fun shouldAcceptStreamTarget(
             region: DetectedFaceRegion,
             genderState: TrackedGenderState?,
@@ -2796,6 +2843,7 @@ class PersonDetectorEngine(
         ): Boolean {
             if (personFilter == PersonFilter.WOMEN_AND_MEN) return true
             val state = genderState ?: return false
+            if (isLikelyChildOrAmbiguousMatch(state, personFilter)) return false
             val femaleVotes = state.recentVotes.count { it == DetectedGender.FEMALE }
             val maleVotes = state.recentVotes.count { it == DetectedGender.MALE }
             val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
@@ -2815,6 +2863,11 @@ class PersonDetectorEngine(
                         state.confirmedFrames >= 2 &&
                         !(maleVotes >= 6 && femaleVotes <= 1 && state.emaFemaleConf <= 0.24f)
                     if (lockedFemaleHold) return true
+                    if (state.audioConfirmedMatch &&
+                        state.latchedGender == DetectedGender.FEMALE &&
+                        state.emaFemaleConf >= maxOf(0.68f, minFemConf - 0.04f) &&
+                        maleVotes == 0
+                    ) return true
                     if (strictGender != DetectedGender.FEMALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
@@ -2853,6 +2906,11 @@ class PersonDetectorEngine(
                         state.confirmedFrames >= 2 &&
                         !(femaleVotes >= 6 && maleVotes <= 1 && state.emaFemaleConf >= 0.76f)
                     if (lockedMaleHold) return true
+                    if (state.audioConfirmedMatch &&
+                        state.latchedGender == DetectedGender.MALE &&
+                        state.emaFemaleConf <= minOf(0.32f, maxFemForMale + 0.04f) &&
+                        femaleVotes == 0
+                    ) return true
                     if (strictGender != DetectedGender.MALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {
@@ -3009,8 +3067,10 @@ class PersonDetectorEngine(
                 lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
                 recentVotes = sharedNext.recentVotes.map { it.toAndroid() },
                 firstSeenAtMs = preservedFirstSeen,
-                isIdentityLocked = becameLocked,
-                unifiedTrackId = prevState?.unifiedTrackId
+                isIdentityLocked = if (prediction.isLikelyJuvenile) false else becameLocked,
+                unifiedTrackId = prevState?.unifiedTrackId,
+                isLikelyJuvenile = prediction.isLikelyJuvenile,
+                audioConfirmedMatch = prevState?.audioConfirmedMatch == true
             )
         }
 

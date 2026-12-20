@@ -5864,6 +5864,199 @@ class PersonTrackingAndBlurTest {
         overlayBmp.recycle()
         merged.recycle()
     }
+
+    @Test
+    fun audioVisualVoiceAnalyzerClassifiesMaleFemaleChildAndRejectsSilence() {
+        val sampleRate = 16000
+        fun synthSine(freqHz: Float, amp: Float = 0.45f, len: Int = 720): ShortArray {
+            return ShortArray(len) { i ->
+                val v = kotlin.math.sin(2.0 * kotlin.math.PI * freqHz * i / sampleRate) * amp * Short.MAX_VALUE
+                v.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+            }
+        }
+
+        val silence = ShortArray(720) { 0 }
+        val maleAnalyzer = com.example.ai.VoiceGenderAnalyzer(minConsistentFrames = 3)
+        val silenceHint = maleAnalyzer.analyzePcm16(silence, sampleRateHz = sampleRate, timestampMs = 100L)
+        assertFalse(silenceHint.isSpeechActive)
+        assertEquals(com.example.ai.AudioGenderHintType.UNKNOWN, silenceHint.type)
+
+        var maleHint = com.example.ai.AudioGenderHint.NONE
+        val maleWave = synthSine(120f)
+        repeat(4) { idx ->
+            maleHint = maleAnalyzer.analyzePcm16(maleWave, sampleRateHz = sampleRate, timestampMs = 200L + idx * 45L)
+        }
+        assertEquals(com.example.ai.AudioGenderHintType.LIKELY_MALE, maleHint.type)
+        assertTrue(maleHint.confidence >= 0.55f)
+
+        val femaleAnalyzer = com.example.ai.VoiceGenderAnalyzer(minConsistentFrames = 3)
+        var femaleHint = com.example.ai.AudioGenderHint.NONE
+        val femaleWave = synthSine(220f)
+        repeat(4) { idx ->
+            femaleHint = femaleAnalyzer.analyzePcm16(femaleWave, sampleRateHz = sampleRate, timestampMs = 200L + idx * 45L)
+        }
+        assertEquals(com.example.ai.AudioGenderHintType.LIKELY_FEMALE, femaleHint.type)
+        assertTrue(femaleHint.confidence >= 0.55f)
+
+        val childAnalyzer = com.example.ai.VoiceGenderAnalyzer(minConsistentFrames = 3)
+        var childHint = com.example.ai.AudioGenderHint.NONE
+        val childWave = synthSine(310f)
+        repeat(4) { idx ->
+            childHint = childAnalyzer.analyzePcm16(childWave, sampleRateHz = sampleRate, timestampMs = 200L + idx * 45L)
+        }
+        assertEquals(com.example.ai.AudioGenderHintType.LIKELY_CHILD, childHint.type)
+    }
+
+    @Test
+    fun audioVisualFusionBoostsMatchingAndBlocksOppositeAndChild() {
+        val femaleVoice = com.example.ai.AudioGenderHint(
+            type = com.example.ai.AudioGenderHintType.LIKELY_FEMALE,
+            f0Hz = 225f,
+            confidence = 0.85f,
+            isSpeechActive = true,
+            timestampMs = 1000L
+        )
+        // Matching woman gets boosted & identity-locked
+        val boostWoman = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.68f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = femaleVoice,
+            nowMs = 1100L
+        )
+        assertTrue(boostWoman.audioConfirmedMatch)
+        assertTrue(boostWoman.shouldForceIdentityLock)
+        assertTrue(boostWoman.boostedFemaleConf > 0.78f)
+
+        // Zero-Leak: female voice in background must NEVER turn a clearly male face into a match
+        val maleFaceWithFemaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.18f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = femaleVoice,
+            nowMs = 1100L
+        )
+        assertFalse(maleFaceWithFemaleVoice.audioConfirmedMatch)
+        assertFalse(maleFaceWithFemaleVoice.shouldForceIdentityLock)
+        assertEquals(0.18f, maleFaceWithFemaleVoice.boostedFemaleConf, 0.001f)
+
+        // High-pitched child voice suppresses ambiguous young-boy blur
+        val childVoice = com.example.ai.AudioGenderHint(
+            type = com.example.ai.AudioGenderHintType.LIKELY_CHILD,
+            f0Hz = 315f,
+            confidence = 0.80f,
+            isSpeechActive = true,
+            timestampMs = 1000L
+        )
+        val youngBoy = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.66f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = childVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = true
+        )
+        assertFalse(youngBoy.audioConfirmedMatch)
+        assertTrue(youngBoy.suppressChildAmbiguity)
+        assertFalse(youngBoy.shouldForceIdentityLock)
+    }
+
+    @Test
+    fun juvenileFaceExclusionEnforcesZeroLeakUnderStrictFilters() {
+        val juvenileRegion = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = RectF(100f, 100f, 200f, 220f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.72f
+        )
+        val juvenileState = TrackedGenderState(
+            emaFemaleConf = 0.72f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            lastClassifiedAtMs = 500L,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE),
+            isIdentityLocked = false,
+            isLikelyJuvenile = true
+        )
+        assertTrue(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(juvenileState, PersonFilter.WOMEN_ONLY))
+        assertFalse(
+            "Ambiguous young boy/child must stay unblurred (Zero-Leak) under WOMEN_ONLY",
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = juvenileRegion,
+                genderState = juvenileState,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+
+        val adultWomanState = juvenileState.copy(emaFemaleConf = 0.84f, isLikelyJuvenile = false, isIdentityLocked = true)
+        val adultWomanRegion = juvenileRegion.copy(femaleConfidence = 0.84f)
+        assertTrue(
+            "Confirmed adult woman must remain accepted & locked under WOMEN_ONLY",
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = adultWomanRegion,
+                genderState = adultWomanState,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+    }
+
+    @Test
+    fun videoPlaybackHealthGuardRecoversOnceBeforeError() {
+        assertEquals(
+            com.example.ai.VideoPlaybackHealthAction.OK,
+            com.example.ai.VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = true,
+                elapsedWaitingMs = 5000L,
+                consecutiveBlackFrames = 0,
+                hasRetried = false,
+                playerError = null
+            )
+        )
+        assertEquals(
+            com.example.ai.VideoPlaybackHealthAction.RETRY,
+            com.example.ai.VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = false,
+                elapsedWaitingMs = 2000L,
+                consecutiveBlackFrames = 0,
+                hasRetried = false,
+                playerError = null
+            )
+        )
+        assertEquals(
+            com.example.ai.VideoPlaybackHealthAction.RETRY,
+            com.example.ai.VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = true,
+                elapsedWaitingMs = 500L,
+                consecutiveBlackFrames = 4,
+                hasRetried = false,
+                playerError = null
+            )
+        )
+        assertEquals(
+            com.example.ai.VideoPlaybackHealthAction.ERROR,
+            com.example.ai.VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = false,
+                elapsedWaitingMs = 2200L,
+                consecutiveBlackFrames = 4,
+                hasRetried = true,
+                playerError = null
+            )
+        )
+        assertEquals(
+            com.example.ai.VideoPlaybackHealthAction.ERROR,
+            com.example.ai.VideoPlaybackHealthGuard.evaluate(
+                firstFrameRendered = false,
+                elapsedWaitingMs = 100L,
+                consecutiveBlackFrames = 0,
+                hasRetried = true,
+                playerError = "DECODER_INIT_FAILED"
+            )
+        )
+    }
 }
 
 

@@ -6,8 +6,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
-    <!-- Camera permission for live in-memory blur preview inside Media Mode (no files saved) -->
+    <!-- Camera & optional microphone permissions for live in-memory blur preview and voice gender hint -->
     <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- Optional Android Screen Shield (MediaProjection + Overlay) permissions -->

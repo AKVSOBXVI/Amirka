@@ -215,7 +215,9 @@ class InAppVideoRecorder(
             val totalPx = encWidth * encHeight
             if (compositedBuffer == null || compositedBuffer?.width != encWidth || compositedBuffer?.height != encHeight) {
                 compositedBuffer?.recycle()
-                compositedBuffer = Bitmap.createBitmap(encWidth, encHeight, Bitmap.Config.ARGB_8888)
+                compositedBuffer = Bitmap.createBitmap(encWidth, encHeight, Bitmap.Config.ARGB_8888).apply {
+                    setHasAlpha(false)
+                }
             }
             if (compositedPixels.size != totalPx) {
                 compositedPixels = IntArray(totalPx)
@@ -637,12 +639,21 @@ class InAppVideoRecorder(
          * 0-frame or completely black MP4 files before displaying them to the user.
          */
         fun hasVisibleDecodedFrame(videoFile: File): Boolean {
-            if (!videoFile.exists() || videoFile.length() <= MIN_VALID_FILE_BYTES) return false
+            if (!videoFile.exists() || videoFile.length() <= MIN_VALID_FILE_BYTES) {
+                Log.w(TAG, "hasVisibleDecodedFrame: missing or too small file=${videoFile.absolutePath} bytes=${videoFile.length()}")
+                return false
+            }
             val retriever = MediaMetadataRetriever()
             return try {
                 retriever.setDataSource(videoFile.absolutePath)
                 val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                     ?.toLongOrNull() ?: 0L
+                val videoW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull() ?: 0
+                val videoH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull() ?: 0
+                val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    ?.toIntOrNull() ?: 0
                 val sampleTimesUs = if (durationMs > 200L) {
                     listOf(0L, (durationMs / 2L) * 1000L)
                 } else {
@@ -663,6 +674,7 @@ class InAppVideoRecorder(
                             val px = IntArray(safe.width * safe.height)
                             safe.getPixels(px, 0, safe.width, 0, 0, safe.width, safe.height)
                             if (hasVisibleFrameContent(px, safe.width, safe.height)) {
+                                Log.d(TAG, "Decoded visible frame ok: ${videoW}x$videoH rot=$rotation dur=${durationMs}ms at=${timeUs / 1000}ms")
                                 return true
                             }
                         } finally {
@@ -672,8 +684,10 @@ class InAppVideoRecorder(
                         if (!bmp.isRecycled) bmp.recycle()
                     }
                 }
+                Log.w(TAG, "All decoded frames black/missing: ${videoW}x$videoH rot=$rotation dur=${durationMs}ms bytes=${videoFile.length()}")
                 false
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.e(TAG, "hasVisibleDecodedFrame failed: ${t.message}", t)
                 false
             } finally {
                 runCatching { retriever.release() }
