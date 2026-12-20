@@ -60,6 +60,7 @@ class InAppVideoRecorder(
     private val encodeExecutor = Executors.newSingleThreadExecutor()
     private val isRecording = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
+    private val handedOff = AtomicBoolean(false)
     private val pendingFrame = AtomicReference<PendingFrame?>(null)
 
     private var encoder: MediaCodec? = null
@@ -91,6 +92,7 @@ class InAppVideoRecorder(
     fun start(): Boolean {
         if (!isRecording.compareAndSet(false, true)) return true
         isStopping.set(false)
+        handedOff.set(false)
         pendingFrame.getAndSet(null)?.recycle()
         encodedFrameCount = 0
         visibleFrameCount = 0
@@ -494,31 +496,53 @@ class InAppVideoRecorder(
         isRecording.set(false)
         encodeExecutor.execute {
             var finishedFile: File? = null
+            var candidateFile: File? = null
             try {
-                // Flush the final queued frame so the ending moment isn't dropped
+                // 1. Flush the final queued frame so the ending moment isn't dropped
                 encodePendingFrame(allowWhileStopping = true)
                 if (encodedFrameCount > 0 && encoder != null) {
                     drainEncoder(endOfStream = true)
                 }
-                val out = outputFile
+
+                // 2. Capture stats & detach outputFile BEFORE releasing muxer so moov header is
+                //    completely flushed to disk before we measure file size or decode frames,
+                //    and so no later abortAndRelease() can ever delete a handed-off clip.
+                val hadMuxerStarted = muxerStarted
+                val totalEncoded = encodedFrameCount
+                val totalVisible = visibleFrameCount
+                candidateFile = outputFile
+                outputFile = null
+
+                // Flush encoder & finalize MP4 moov header (muxer.stop() + muxer.release())
+                releaseInternal(deleteOutput = false)
+
+                val fileBytes = candidateFile?.takeIf { it.exists() }?.length() ?: 0L
                 val basicValid = validateRecordedStats(
-                    muxerStarted = muxerStarted,
-                    encodedFrames = encodedFrameCount,
-                    visibleFrames = visibleFrameCount,
-                    fileSizeBytes = out?.takeIf { it.exists() }?.length() ?: 0L
+                    muxerStarted = hadMuxerStarted,
+                    encodedFrames = totalEncoded,
+                    visibleFrames = totalVisible,
+                    fileSizeBytes = fileBytes
                 )
-                releaseInternal(deleteOutput = !basicValid)
-                if (basicValid && out != null && hasVisibleDecodedFrame(out)) {
-                    Log.d(TAG, "Recording validated: frames=$encodedFrameCount visible=$visibleFrameCount bytes=${out.length()}")
-                    finishedFile = out
+                if (basicValid && candidateFile != null && hasVisibleDecodedFrame(candidateFile)) {
+                    handedOff.set(true)
+                    Log.d(
+                        TAG,
+                        "Recording finalized & handed off: path=${candidateFile.absolutePath} frames=$totalEncoded visible=$totalVisible bytes=$fileBytes"
+                    )
+                    finishedFile = candidateFile
                 } else {
-                    Log.w(TAG, "Rejected invalid/black recording: frames=$encodedFrameCount visible=$visibleFrameCount")
-                    runCatching { out?.delete() }
+                    Log.w(
+                        TAG,
+                        "Rejected invalid/black recording: exists=${candidateFile?.exists()} bytes=$fileBytes muxerStarted=$hadMuxerStarted frames=$totalEncoded visible=$totalVisible"
+                    )
+                    runCatching { candidateFile?.delete() }
                     finishedFile = null
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "Safe stop failed: ${t.message}", t)
-                releaseInternal(deleteOutput = true)
+                outputFile = null
+                releaseInternal(deleteOutput = false)
+                runCatching { candidateFile?.delete() }
                 finishedFile = null
             } finally {
                 isRecording.set(false)
@@ -528,25 +552,47 @@ class InAppVideoRecorder(
         }
     }
 
+    /**
+     * Releases encoder resources and shuts down the background executor WITHOUT deleting any
+     * finalized/handed-off MP4 file. Use this in DisposableEffect after handing a recorded file
+     * to the video preview player.
+     */
+    fun releaseAfterHandoff() {
+        isRecording.set(false)
+        isStopping.set(true)
+        pendingFrame.getAndSet(null)?.recycle()
+        runCatching {
+            encodeExecutor.execute {
+                releaseInternal(deleteOutput = false)
+                encodeExecutor.shutdown()
+            }
+        }
+    }
+
     fun abortAndRelease() {
         isRecording.set(false)
         isStopping.set(true)
         pendingFrame.getAndSet(null)?.recycle()
-        encodeExecutor.execute {
-            releaseInternal(deleteOutput = true)
-            encodeExecutor.shutdownNow()
+        val shouldDelete = canDeleteOnAbort(handedOff.get())
+        runCatching {
+            encodeExecutor.execute {
+                releaseInternal(deleteOutput = shouldDelete)
+                encodeExecutor.shutdownNow()
+            }
         }
     }
 
     private fun releaseInternal(deleteOutput: Boolean) {
         try {
             runCatching { encoder?.stop() }
+                .onFailure { Log.w(TAG, "encoder.stop() warning: ${it.message}") }
             runCatching { encoder?.release() }
             encoder = null
             runCatching { inputSurface?.release() }
             inputSurface = null
             if (muxerStarted) {
                 runCatching { muxer?.stop() }
+                    .onFailure { Log.e(TAG, "muxer.stop() failed (moov header may be incomplete): ${it.message}", it) }
             }
             runCatching { muxer?.release() }
             muxer = null
@@ -556,9 +602,13 @@ class InAppVideoRecorder(
             compositedBuffer = null
         } finally {
             if (deleteOutput) {
-                runCatching { outputFile?.delete() }
-                outputFile = null
+                val doomed = outputFile
+                if (doomed != null) {
+                    Log.d(TAG, "Deleting aborted temp recording: ${doomed.absolutePath}")
+                    runCatching { doomed.delete() }
+                }
             }
+            outputFile = null
         }
     }
 
@@ -620,6 +670,24 @@ class InAppVideoRecorder(
             }
             if (sampled == 0) return false
             return (visible.toFloat() / sampled.toFloat()) >= MIN_VISIBLE_SAMPLE_FRACTION
+        }
+
+        fun canDeleteOnAbort(handedOff: Boolean): Boolean = !handedOff
+
+        fun diagnoseLocalVideoSource(
+            uriString: String?,
+            fileExists: Boolean,
+            canRead: Boolean,
+            sizeBytes: Long
+        ): String? {
+            if (uriString.isNullOrBlank()) return "URI فارغ"
+            if (uriString.startsWith("file://")) {
+                if (!fileExists) return "ملف غير موجود"
+                if (!canRead) return "صلاحيات قراءة غير متاحة"
+                if (sizeBytes <= 0L) return "حجم الملف صفر بايت"
+                if (sizeBytes <= MIN_VALID_FILE_BYTES) return "ملف ناقص أو تالف ($sizeBytes بايت)"
+            }
+            return null
         }
 
         fun validateRecordedStats(

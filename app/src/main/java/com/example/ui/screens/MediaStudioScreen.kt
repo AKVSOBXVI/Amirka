@@ -6,10 +6,12 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.Log
 import android.util.Size
 import android.view.TextureView
+import java.io.File
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -141,8 +143,10 @@ import com.example.ui.components.EmeraldCardSurface
 import com.example.ui.components.InfoBannerCard
 import com.example.ui.components.PrivacyBadgePill
 import com.example.ui.theme.GhaddTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -2131,6 +2135,7 @@ private fun LiveVideoRecorderBox(
     var lensFacing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_FRONT) }
     var isRecording by remember { mutableStateOf(false) }
     var isFinalizing by remember { mutableStateOf(false) }
+    var handedOffCompletedFile by remember { mutableStateOf(false) }
     var elapsedSec by remember { mutableIntStateOf(0) }
     var previewAspectRatio by remember { mutableFloatStateOf(3f / 4f) }
     var cameraError by remember { mutableStateOf<String?>(null) }
@@ -2238,7 +2243,12 @@ private fun LiveVideoRecorderBox(
         onDispose {
             liveAudioVad.stop()
             onAudioHintUpdate(AudioGenderHint.NONE)
-            recorder.abortAndRelease()
+            if (handedOffCompletedFile) {
+                Log.d("GhaddVideo", "Recorder disposed after valid handoff — preserving MP4 file")
+                recorder.releaseAfterHandoff()
+            } else {
+                recorder.abortAndRelease()
+            }
             analysisExecutor.shutdownNow()
             onResetTracking()
         }
@@ -2554,8 +2564,17 @@ private fun LiveVideoRecorderBox(
                                         mainExecutor.execute {
                                             isFinalizing = false
                                             if (file != null && file.exists() && file.length() > 1024L) {
+                                                handedOffCompletedFile = true
+                                                Log.d(
+                                                    "GhaddVideo",
+                                                    "Passing finalized recording to preview: path=${file.absolutePath} bytes=${file.length()} canRead=${file.canRead()}"
+                                                )
                                                 onVideoRecordedFile(file)
                                             } else {
+                                                Log.e(
+                                                    "GhaddVideo",
+                                                    "Recorder stop returned invalid file: file=${file?.absolutePath} exists=${file?.exists()} bytes=${file?.length()}"
+                                                )
                                                 cameraError = "لم يُحفظ مقطع صالح أو ظهرت إطارات سوداء؛ جرّب التصوير لمدة أطول قليلاً."
                                             }
                                         }
@@ -2643,8 +2662,14 @@ private fun LiveTrackedVideoPreviewBox(
     var lastCapturedMediaTsMs by remember(uri) { mutableLongStateOf(-1L) }
     var subframeTransform by remember { mutableStateOf(SharedSubframeMotionDelta()) }
 
-    // Playback health recovery state to guarantee zero silent black screens
+    // Playback health recovery & multi-step source fallback:
+    // 0: Original URI in ExoPlayer
+    // 1: Re-open via FileProvider URI (if file://) or fresh ExoPlayer
+    // 2: MediaMetadataRetriever in-memory frame playback + live tracking fallback
     var retryNonce by remember(uri) { mutableIntStateOf(0) }
+    var useFileProviderFallback by remember(uri) { mutableStateOf(false) }
+    var useRetrieverFallback by remember(uri) { mutableStateOf(false) }
+    var retrieverFrameBitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
     var hasRetriedPlayer by remember(uri) { mutableStateOf(false) }
     var firstFrameRendered by remember(uri, retryNonce) { mutableStateOf(false) }
     var consecutiveBlackFrames by remember(uri, retryNonce) { mutableIntStateOf(0) }
@@ -2657,14 +2682,89 @@ private fun LiveTrackedVideoPreviewBox(
     var activeAudioHint by remember(uri) { mutableStateOf(AudioGenderHint.NONE) }
     var surfaceReadyTick by remember { mutableIntStateOf(0) }
 
-    // Non-blocking background audio extractor (zero microphone permission required)
+    val effectiveUri = remember(uri, useFileProviderFallback) {
+        if (useFileProviderFallback && uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            val f = File(uri.path!!)
+            if (f.exists() && f.length() > 0L) {
+                runCatching {
+                    com.example.ai.MediaStorageHelper.createShareFileUri(context, f)
+                }.getOrElse { uri }
+            } else {
+                uri
+            }
+        } else {
+            uri
+        }
+    }
+
+    // Immediate source validation + Logcat diagnosis + first-frame instant tracking bootstrap
     val videoAudioExtractor = remember(context) { VideoAudioHintExtractor(context) }
+    LaunchedEffect(uri) {
+        val rawPath = uri.path
+        val localFile = if (uri.scheme == "file" && !rawPath.isNullOrBlank()) File(rawPath) else null
+        val diag = InAppVideoRecorder.diagnoseLocalVideoSource(
+            uriString = uri.toString(),
+            fileExists = localFile?.exists() ?: true,
+            canRead = localFile?.canRead() ?: true,
+            sizeBytes = localFile?.length() ?: 2048L
+        )
+        if (diag != null) {
+            Log.e("GhaddVideo", "Invalid video source uri=$uri reason=$diag path=$rawPath exists=${localFile?.exists()} bytes=${localFile?.length()}")
+            playbackErrorUiText = "تعذّر فتح مصدر الفيديو: $diag"
+        } else {
+            Log.d("GhaddVideo", "Opening valid video source uri=$uri scheme=${uri.scheme} exists=${localFile?.exists()} bytes=${localFile?.length()}")
+            // Kick off immediate first-frame scan via MediaMetadataRetriever so trackedRegionsCount populates right away
+            if (liveTrackingEnabled) {
+                val bootstrap = withContext(Dispatchers.IO) {
+                    val mmr = MediaMetadataRetriever()
+                    try {
+                        if (localFile != null && localFile.exists()) {
+                            mmr.setDataSource(localFile.absolutePath)
+                        } else {
+                            mmr.setDataSource(context, uri)
+                        }
+                        val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+                        val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                        val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                        val frame = mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST)
+                        Triple(Triple(w, h, rot), frame, null as String?)
+                    } catch (t: Throwable) {
+                        Triple(Triple(0, 0, 0), null, t.message ?: t.javaClass.simpleName)
+                    } finally {
+                        runCatching { mmr.release() }
+                    }
+                }
+                val (dims, firstBmp, mmrErr) = bootstrap
+                if (dims.first > 0 && dims.second > 0) {
+                    videoWidthPx = dims.first
+                    videoHeightPx = dims.second
+                    videoRotationDeg = dims.third
+                    val effW = if (dims.third == 90 || dims.third == 270) dims.second else dims.first
+                    val effH = if (dims.third == 90 || dims.third == 270) dims.first else dims.second
+                    videoAspectRatio = (effW.toFloat() / effH.coerceAtLeast(1).toFloat()).coerceIn(0.56f, 1.85f)
+                }
+                if (firstBmp != null && !firstBmp.isRecycled) {
+                    Log.d("GhaddVideo", "Bootstrap first frame decoded ok (${firstBmp.width}x${firstBmp.height}, rot=${dims.third}) -> immediate scan")
+                    val scaled = com.example.ai.MediaStorageHelper.scaleBitmapIfNeeded(firstBmp, maxCaptureSide)
+                    if (scaled !== firstBmp && !firstBmp.isRecycled) firstBmp.recycle()
+                    onReportFrameTimestamp(0L)
+                    onScanFrameSynced(scaled, 0L, System.nanoTime())
+                } else if (mmrErr != null) {
+                    Log.w("GhaddVideo", "Bootstrap first-frame MMR decode warning: $mmrErr uri=$uri")
+                }
+            }
+        }
+    }
+
     DisposableEffect(uri) {
         onResetTracking()
         videoAudioExtractor.startForUri(uri)
         onDispose {
             videoAudioExtractor.stop()
             onAudioHintUpdate(AudioGenderHint.NONE)
+            retrieverFrameBitmap?.takeIf { !it.isRecycled }?.recycle()
+            retrieverFrameBitmap = null
         }
     }
 
@@ -2700,26 +2800,30 @@ private fun LiveTrackedVideoPreviewBox(
         }
     }
 
-    val exoPlayer = remember(uri, retryNonce) {
-        Log.d("GhaddVideo", "Creating ExoPlayer for uri=$uri retry=$retryNonce")
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(uri))
-            repeatMode = ExoPlayer.REPEAT_MODE_ALL
-            prepare()
-            playWhenReady = true
+    // Only build ExoPlayer when NOT in MediaMetadataRetriever fallback mode and source is valid
+    val exoPlayer = remember(effectiveUri, retryNonce, useRetrieverFallback) {
+        if (useRetrieverFallback) {
+            null
+        } else {
+            Log.d("GhaddVideo", "Creating ExoPlayer uri=$effectiveUri retry=$retryNonce fileProvider=$useFileProviderFallback")
+            ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.fromUri(effectiveUri))
+                repeatMode = ExoPlayer.REPEAT_MODE_ALL
+                prepare()
+                playWhenReady = true
+            }
         }
     }
 
-    // CRITICAL FIX: Always bind the active TextureView whenever uri/exoPlayer/surface changes!
-    // Previously setVideoTextureView ran only in AndroidView.factory, leaving recreated ExoPlayers
-    // with no output surface (100% black screen while duration=8s and size=640x480 reported normally).
+    // Always bind the active TextureView whenever uri/exoPlayer/surface changes
     LaunchedEffect(exoPlayer, textureViewRef, surfaceReadyTick, retryNonce) {
+        val player = exoPlayer ?: return@LaunchedEffect
         val tv = textureViewRef ?: return@LaunchedEffect
         runCatching {
-            exoPlayer.clearVideoTextureView(tv)
-            exoPlayer.setVideoTextureView(tv)
-            if (isPlaying && !exoPlayer.isPlaying) {
-                exoPlayer.play()
+            player.clearVideoTextureView(tv)
+            player.setVideoTextureView(tv)
+            if (isPlaying && !player.isPlaying) {
+                player.play()
             }
             Log.d("GhaddVideo", "Bound TextureView (${tv.width}x${tv.height}, avail=${tv.isAvailable}) to ExoPlayer retry=$retryNonce")
         }.onFailure { err ->
@@ -2728,19 +2832,19 @@ private fun LiveTrackedVideoPreviewBox(
     }
 
     DisposableEffect(exoPlayer) {
+        val player = exoPlayer ?: return@DisposableEffect onDispose {}
         val listener = object : androidx.media3.common.Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     videoWidthPx = videoSize.width
                     videoHeightPx = videoSize.height
-                    videoRotationDeg = videoSize.unappliedRotationDegrees
+                    @Suppress("DEPRECATION")
+                    val rot = videoSize.unappliedRotationDegrees
+                    videoRotationDeg = rot
                     val aspect = (videoSize.width.toFloat() * videoSize.pixelWidthHeightRatio) /
                         videoSize.height.toFloat()
                     videoAspectRatio = aspect.coerceIn(0.56f, 1.85f)
-                    Log.d(
-                        "GhaddVideo",
-                        "Video size ready: ${videoSize.width}x${videoSize.height} rot=${videoSize.unappliedRotationDegrees} aspect=$videoAspectRatio"
-                    )
+                    Log.d("GhaddVideo", "Video size ready: ${videoSize.width}x${videoSize.height} rot=$rot aspect=$videoAspectRatio")
                 }
             }
 
@@ -2753,9 +2857,11 @@ private fun LiveTrackedVideoPreviewBox(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                val msg = error.message ?: error.errorCodeName
+                val rootCause = generateSequence<Throwable>(error) { it.cause }.lastOrNull()
+                val causeDetail = rootCause?.let { "${it.javaClass.simpleName}: ${it.message}" } ?: error.errorCodeName
+                val msg = "${error.message ?: error.errorCodeName} ($causeDetail)"
                 playerErrorMessage = msg
-                Log.e("GhaddVideo", "ExoPlayer error code=${error.errorCodeName} msg=$msg uri=$uri", error)
+                Log.e("GhaddVideo", "ExoPlayer error code=${error.errorCodeName} uri=$effectiveUri detail=$msg", error)
             }
 
             override fun onPositionDiscontinuity(
@@ -2781,20 +2887,20 @@ private fun LiveTrackedVideoPreviewBox(
                 }
             }
         }
-        exoPlayer.addListener(listener)
+        player.addListener(listener)
         onDispose {
             val tv = textureViewRef
-            exoPlayer.removeListener(listener)
+            player.removeListener(listener)
             if (tv != null) {
-                runCatching { exoPlayer.clearVideoTextureView(tv) }
+                runCatching { player.clearVideoTextureView(tv) }
             }
-            exoPlayer.release()
-            onResetTracking()
+            player.release()
         }
     }
 
-    // Health watchdog: re-initialize ExoPlayer once if black frames persist or first frame stalls
-    LaunchedEffect(exoPlayer, isPlaying, retryNonce, firstFrameRendered, consecutiveBlackFrames, playerErrorMessage) {
+    // Health watchdog: Step 1 -> reopen with FileProvider URI; Step 2 -> MediaMetadataRetriever fallback
+    LaunchedEffect(exoPlayer, isPlaying, retryNonce, firstFrameRendered, consecutiveBlackFrames, playerErrorMessage, useRetrieverFallback) {
+        if (useRetrieverFallback) return@LaunchedEffect
         while (isActive) {
             val elapsedMs = (System.nanoTime() / 1_000_000L) - waitStartMs
             val action = VideoPlaybackHealthGuard.evaluate(
@@ -2808,22 +2914,21 @@ private fun LiveTrackedVideoPreviewBox(
                 VideoPlaybackHealthAction.RETRY -> {
                     Log.w(
                         "GhaddVideo",
-                        "Triggering automatic ExoPlayer recovery: firstFrame=$firstFrameRendered blackFrames=$consecutiveBlackFrames tracked=$latestTrackedCount err=$playerErrorMessage"
+                        "Triggering ExoPlayer FileProvider/reopen recovery: firstFrame=$firstFrameRendered blackFrames=$consecutiveBlackFrames tracked=$latestTrackedCount err=$playerErrorMessage"
                     )
                     hasRetriedPlayer = true
+                    useFileProviderFallback = (uri.scheme == "file")
                     consecutiveBlackFrames = 0
                     lastCapturedMediaTsMs = -1L
-                    onResetTracking()
                     retryNonce++
                     return@LaunchedEffect
                 }
                 VideoPlaybackHealthAction.ERROR -> {
-                    val detail = playerErrorMessage ?: "إطارات سوداء متتالية (${videoWidthPx}x${videoHeightPx})"
-                    Log.e(
+                    Log.w(
                         "GhaddVideo",
-                        "Video preview failed after retry: detail=$detail tracked=$latestTrackedCount uri=$uri"
+                        "Switching to MediaMetadataRetriever in-memory playback fallback after ExoPlayer error: err=$playerErrorMessage uri=$uri"
                     )
-                    playbackErrorUiText = "تعذّر عرض إطارات الفيديو ($detail). أعد المحاولة أو اختر مقطعاً آخر."
+                    useRetrieverFallback = true
                     return@LaunchedEffect
                 }
                 VideoPlaybackHealthAction.OK -> Unit
@@ -2832,13 +2937,98 @@ private fun LiveTrackedVideoPreviewBox(
         }
     }
 
-    LaunchedEffect(exoPlayer, liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide, retryNonce) {
+    // MediaMetadataRetriever in-memory frame playback & tracking fallback (survives ExoPlayer Source errors)
+    LaunchedEffect(useRetrieverFallback, uri, isPlaying, liveTrackingEnabled, maxCaptureSide) {
+        if (!useRetrieverFallback) return@LaunchedEffect
+        val localFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        withContext(Dispatchers.IO) {
+            val mmr = MediaMetadataRetriever()
+            try {
+                if (localFile != null && localFile.exists()) {
+                    mmr.setDataSource(localFile.absolutePath)
+                } else {
+                    mmr.setDataSource(context, uri)
+                }
+                val durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()?.coerceAtLeast(1000L) ?: 1000L
+                val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 640
+                val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 480
+                val rot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                withContext(Dispatchers.Main) {
+                    videoWidthPx = w
+                    videoHeightPx = h
+                    videoRotationDeg = rot
+                    val effW = if (rot == 90 || rot == 270) h else w
+                    val effH = if (rot == 90 || rot == 270) w else h
+                    videoAspectRatio = (effW.toFloat() / effH.coerceAtLeast(1).toFloat()).coerceIn(0.56f, 1.85f)
+                    playbackErrorUiText = null
+                }
+                var cursorMs = 0L
+                val stepMs = 100L
+                var decodedAny = false
+                while (isActive) {
+                    if (isPlaying) {
+                        val bmp = runCatching {
+                            mmr.getFrameAtTime(cursorMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                ?: mmr.getFrameAtTime(cursorMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                        }.getOrNull()
+                        if (bmp != null && !bmp.isRecycled) {
+                            decodedAny = true
+                            val audioHint = videoAudioExtractor.hintAt(cursorMs)
+                            withContext(Dispatchers.Main) {
+                                val old = retrieverFrameBitmap
+                                retrieverFrameBitmap = bmp
+                                if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+                                if (audioHint != activeAudioHint) {
+                                    activeAudioHint = audioHint
+                                    onAudioHintUpdate(audioHint)
+                                }
+                            }
+                            if (liveTrackingEnabled && canScanFrame()) {
+                                val scanCopy = com.example.ai.MediaStorageHelper.scaleBitmapIfNeeded(
+                                    bmp.copy(Bitmap.Config.ARGB_8888, false),
+                                    maxCaptureSide
+                                )
+                                onReportFrameTimestamp(cursorMs)
+                                onScanFrameSynced(scanCopy, cursorMs, System.nanoTime())
+                            }
+                        } else if (!decodedAny) {
+                            Log.e("GhaddVideo", "MMR fallback could not decode frame at ${cursorMs}ms uri=$uri")
+                            withContext(Dispatchers.Main) {
+                                playbackErrorUiText = "تعذّر عرض إطارات الفيديو (${playerErrorMessage ?: "فشل فك الترميز"})."
+                            }
+                            break
+                        }
+                        cursorMs = (cursorMs + stepMs) % durationMs
+                    }
+                    delay(stepMs)
+                }
+            } catch (t: Throwable) {
+                Log.e("GhaddVideo", "MMR fallback failed: ${t.message} uri=$uri path=${localFile?.absolutePath} exists=${localFile?.exists()} bytes=${localFile?.length()}", t)
+                val diag = InAppVideoRecorder.diagnoseLocalVideoSource(
+                    uriString = uri.toString(),
+                    fileExists = localFile?.exists() ?: true,
+                    canRead = localFile?.canRead() ?: true,
+                    sizeBytes = localFile?.length() ?: 0L
+                ) ?: t.message ?: "خطأ قراءة/فك ترميز"
+                withContext(Dispatchers.Main) {
+                    playbackErrorUiText = "تعذّر عرض إطارات الفيديو ($diag)."
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer, liveTrackingEnabled, isPlaying, textureViewRef, scanIntervalMs, maxCaptureSide, retryNonce, useRetrieverFallback) {
+        if (useRetrieverFallback) return@LaunchedEffect
+        val player = exoPlayer ?: return@LaunchedEffect
         val tv = textureViewRef ?: return@LaunchedEffect
         var zeroLogCounter = 0
         while (isActive && liveTrackingEnabled && isPlaying) {
             var submitted = false
             if (tv.isAvailable && tv.width > 0 && tv.height > 0 && canScanFrame()) {
-                val frameTimestampMs = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(-1L)
+                val frameTimestampMs = runCatching { player.currentPosition.coerceAtLeast(0L) }.getOrDefault(-1L)
                 // Query non-blocking background audio gender hint synced to media timestamp
                 val audioHint = videoAudioExtractor.hintAt(frameTimestampMs)
                 if (audioHint != activeAudioHint) {
@@ -2911,38 +3101,50 @@ private fun LiveTrackedVideoPreviewBox(
                 boxHeightPx = it.height
             }
     ) {
-        AndroidView(
-            factory = { ctx ->
-                TextureView(ctx).also { tv ->
-                    tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-                            lastCapturedMediaTsMs = -1L
-                            surfaceReadyTick++
+        if (useRetrieverFallback) {
+            val fallbackBmp = retrieverFrameBitmap
+            if (fallbackBmp != null && !fallbackBmp.isRecycled) {
+                Image(
+                    bitmap = fallbackBmp.asImageBitmap(),
+                    contentDescription = "معاينة الفيديو عبر القارئ الاحتياطي",
+                    contentScale = ContentScale.FillBounds,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    TextureView(ctx).also { tv ->
+                        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                                lastCapturedMediaTsMs = -1L
+                                surfaceReadyTick++
+                            }
+
+                            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                                lastCapturedMediaTsMs = -1L
+                                surfaceReadyTick++
+                            }
+
+                            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
+
+                            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
                         }
-
-                        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-                            lastCapturedMediaTsMs = -1L
-                            surfaceReadyTick++
-                        }
-
-                        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean = true
-
-                        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                        textureViewRef = tv
+                        exoPlayer?.let { p -> runCatching { p.setVideoTextureView(tv) } }
                     }
-                    textureViewRef = tv
-                    runCatching { exoPlayer.setVideoTextureView(tv) }
-                }
-            },
-            update = { tv ->
-                if (textureViewRef !== tv) {
-                    textureViewRef = tv
-                }
-                if (tv.isAvailable) {
-                    runCatching { exoPlayer.setVideoTextureView(tv) }
-                }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+                },
+                update = { tv ->
+                    if (textureViewRef !== tv) {
+                        textureViewRef = tv
+                    }
+                    if (tv.isAvailable) {
+                        exoPlayer?.let { p -> runCatching { p.setVideoTextureView(tv) } }
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         if (liveTrackingEnabled && overlayBitmap != null && !overlayBitmap.isRecycled && playbackErrorUiText == null) {
             Image(
@@ -3012,6 +3214,8 @@ private fun LiveTrackedVideoPreviewBox(
                 FilledTonalButton(
                     onClick = {
                         hasRetriedPlayer = false
+                        useFileProviderFallback = false
+                        useRetrieverFallback = false
                         playbackErrorUiText = null
                         playerErrorMessage = null
                         consecutiveBlackFrames = 0
@@ -3031,10 +3235,8 @@ private fun LiveTrackedVideoPreviewBox(
         } else {
             FilledTonalIconButton(
                 onClick = {
-                    if (isPlaying) {
-                        exoPlayer.pause()
-                    } else {
-                        exoPlayer.play()
+                    exoPlayer?.let { p ->
+                        if (isPlaying) p.pause() else p.play()
                     }
                     isPlaying = !isPlaying
                 },

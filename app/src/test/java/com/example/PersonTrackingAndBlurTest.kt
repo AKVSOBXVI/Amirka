@@ -6057,6 +6057,42 @@ class PersonTrackingAndBlurTest {
             )
         )
     }
+
+    @Test
+    fun recordedFileHandoffProtectionAndSourceDiagnostics() {
+        // Handed-off recordings MUST NEVER be deleted by abortAndRelease()/onDispose
+        assertFalse(com.example.ai.InAppVideoRecorder.canDeleteOnAbort(handedOff = true))
+        assertTrue(com.example.ai.InAppVideoRecorder.canDeleteOnAbort(handedOff = false))
+
+        // Source diagnostic catches empty URI, missing file, unreadable file, 0-byte, and truncated file
+        assertEquals(
+            "URI فارغ",
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource(null, true, true, 50_000L)
+        )
+        assertEquals(
+            "ملف غير موجود",
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("file:///cache/v.mp4", false, true, 0L)
+        )
+        assertEquals(
+            "صلاحيات قراءة غير متاحة",
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("file:///cache/v.mp4", true, false, 50_000L)
+        )
+        assertEquals(
+            "حجم الملف صفر بايت",
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("file:///cache/v.mp4", true, true, 0L)
+        )
+        assertTrue(
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("file:///cache/v.mp4", true, true, 512L) != null
+        )
+        assertEquals(
+            null,
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("file:///cache/v.mp4", true, true, 50_000L)
+        )
+        assertEquals(
+            null,
+            com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("content://media/video/1", true, true, 0L)
+        )
+    }
 }
 
 
