@@ -99,6 +99,10 @@ object VideoProcessor {
         val haloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
+        val audioHintExtractor = VideoAudioHintExtractor(context)
+        if (settings.personFilter != PersonFilter.WOMEN_AND_MEN) {
+            runCatching { audioHintExtractor.extractBlocking(sourceUri) }
+        }
         detector.resetTrackingState()
         var lastDetection: DetectionMaskResult? = null
         var lastPredictedRects: List<RectF> = emptyList()
@@ -312,7 +316,8 @@ object VideoProcessor {
                             confidenceThreshold = settings.confidenceThreshold,
                             immediateClearOnAbsence = settings.immediateClearOnAbsence,
                             facialFeaturesOnly = false,
-                            maxScanDimensionPx = PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                            maxScanDimensionPx = PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX,
+                            audioGenderHint = audioHintExtractor.hintAt(frameTimeMs)
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
 
@@ -597,6 +602,7 @@ object VideoProcessor {
                 detectedPeopleFrames = detectedPeopleFrames
             )
         } finally {
+            runCatching { audioHintExtractor.stop() }
             runCatching { retriever.release() }
             runCatching { encoder?.stop() }
             runCatching { encoder?.release() }

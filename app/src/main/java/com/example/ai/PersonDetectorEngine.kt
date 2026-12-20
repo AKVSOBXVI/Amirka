@@ -108,9 +108,89 @@ class PersonDetectorEngine(
     }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
     private var streamScanSeq = 0
+    private data class LockedFilterEntry(
+        val trackId: Int,
+        val normBounds: RectF,
+        val lastSeenMs: Long
+    )
+
+    private val lockedFilterTracks = LinkedHashMap<Int, LockedFilterEntry>()
     @Volatile private var lockedFilterTrackId: Int? = null
     @Volatile private var lockedFilterNormBounds: RectF? = null
     @Volatile private var lockedFilterLastSeenMs: Long = 0L
+
+    private fun pruneExpiredLockedTracks(nowMs: Long) {
+        synchronized(lockedFilterTracks) {
+            val it = lockedFilterTracks.entries.iterator()
+            while (it.hasNext()) {
+                val entry = it.next().value
+                if ((nowMs - entry.lastSeenMs) > PersonMotionTracker.PERSISTENCE_MS) {
+                    it.remove()
+                }
+            }
+        }
+    }
+
+    private fun findMatchingLockedTrack(trackingId: Int?, normRect: RectF, nowMs: Long): LockedFilterEntry? {
+        pruneExpiredLockedTracks(nowMs)
+        synchronized(lockedFilterTracks) {
+            if (trackingId != null) {
+                lockedFilterTracks[trackingId]?.let { return it }
+            }
+            var best: LockedFilterEntry? = null
+            var bestDist = Double.MAX_VALUE
+            for (entry in lockedFilterTracks.values) {
+                val b = entry.normBounds
+                val intersects = RectF.intersects(b, normRect)
+                val dist = hypot(
+                    (b.centerX() - normRect.centerX()).toDouble(),
+                    (b.centerY() - normRect.centerY()).toDouble()
+                )
+                val maxReach = max(0.20, max(b.width(), normRect.width()) * 1.25)
+                if ((intersects || dist <= maxReach) && dist < bestDist) {
+                    bestDist = dist
+                    best = entry
+                }
+            }
+            return best
+        }
+    }
+
+    private fun recordLockedFilterTrack(trackId: Int?, normRect: RectF, nowMs: Long, makePrimary: Boolean = false) {
+        if (trackId != null) {
+            synchronized(lockedFilterTracks) {
+                lockedFilterTracks[trackId] = LockedFilterEntry(trackId, RectF(normRect), nowMs)
+                while (lockedFilterTracks.size > 16) {
+                    val oldest = lockedFilterTracks.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
+                    lockedFilterTracks.remove(oldest)
+                }
+            }
+        }
+        if (makePrimary ||
+            lockedFilterTrackId == null ||
+            (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS
+        ) {
+            lockedFilterTrackId = trackId ?: lockedFilterTrackId
+            lockedFilterNormBounds = RectF(normRect)
+            lockedFilterLastSeenMs = nowMs
+        }
+    }
+
+    private fun evictLockedFilterTrack(trackId: Int?) {
+        if (trackId != null) {
+            synchronized(lockedFilterTracks) {
+                lockedFilterTracks.remove(trackId)
+            }
+        }
+        if (trackId != null && trackId == lockedFilterTrackId) {
+            val replacement = synchronized(lockedFilterTracks) {
+                lockedFilterTracks.values.maxByOrNull { it.lastSeenMs }
+            }
+            lockedFilterTrackId = replacement?.trackId
+            lockedFilterNormBounds = replacement?.normBounds?.let { RectF(it) }
+            lockedFilterLastSeenMs = replacement?.lastSeenMs ?: 0L
+        }
+    }
 
     private val singleImageSegmenter: Segmenter by lazy {
         ensureMlKitAccelerationStoreReady(appContext)
@@ -226,6 +306,7 @@ class PersonDetectorEngine(
         synchronized(faceHumanCache) { faceHumanCache.clear() }
         synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
+        synchronized(lockedFilterTracks) { lockedFilterTracks.clear() }
         streamScanSeq = 0
         lockedFilterTrackId = null
         lockedFilterNormBounds = null
@@ -501,13 +582,18 @@ class PersonDetectorEngine(
                 )
                 val trackingId = if (streamMode) baseRegion.trackingId else null
                 val spatialSeed = if (streamMode) findSpatialSnapshot(normRect, nowMs) else null
-                val prevLockedTrackId = lockedFilterTrackId
-                val prevLockedBounds = lockedFilterNormBounds
+                val matchedLockedEntry = if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN) {
+                    findMatchingLockedTrack(trackingId, normRect, nowMs)
+                } else {
+                    null
+                }
+                val prevLockedTrackId = matchedLockedEntry?.trackId ?: lockedFilterTrackId
+                val prevLockedBounds = matchedLockedEntry?.normBounds ?: lockedFilterNormBounds
                 val matchesHardLockById = streamMode &&
                     personFilter != PersonFilter.WOMEN_AND_MEN &&
                     trackingId != null &&
-                    prevLockedTrackId != null &&
-                    trackingId == prevLockedTrackId
+                    (matchedLockedEntry?.trackId == trackingId ||
+                        (prevLockedTrackId != null && trackingId == prevLockedTrackId))
                 val matchesHardLockByOverlap = streamMode &&
                     personFilter != PersonFilter.WOMEN_AND_MEN &&
                     prevLockedBounds != null &&
@@ -533,6 +619,9 @@ class PersonDetectorEngine(
                 val prevGenderState = if (streamMode) {
                     trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
                         ?: spatialSeed?.genderState?.takeIf { it.hasReliableScore }
+                        ?: matchedLockedEntry?.trackId?.let { lockedId ->
+                            synchronized(genderTrackStates) { genderTrackStates[lockedId] }
+                        }
                         ?: prevLockedTrackId?.takeIf { matchesHardLockByOverlap }?.let { lockedId ->
                             synchronized(genderTrackStates) { genderTrackStates[lockedId] }
                         }
@@ -659,9 +748,12 @@ class PersonDetectorEngine(
                                         rawPrediction.femaleConfidence
                                     }
 
-                                    // Non-blocking optional Audio-Visual Boost:
+                                    // Non-blocking Dual Audio-Visual Verification:
                                     // - Still images (!streamMode) and silent videos ALWAYS run purely visually.
-                                    // - Audio never cancels blur or flips an opposite-gender face.
+                                    // - In videos with audio, matching speech boosts & locks the target immediately.
+                                    // - In single-speaker scenes ONLY, strong opposite voice dampens borderline
+                                    //   faces to stop false blur on speaking men under WOMEN_ONLY (and vice versa).
+                                    // - In multi-person frames, audio never cancels blur on another matching person.
                                     val effectiveAudioHint = if (streamMode) audioGenderHint else AudioGenderHint.NONE
                                     val avFusion = AudioVisualFusionEngine.fuse(
                                         visualFemaleConf = rawCalibratedConf,
@@ -670,15 +762,18 @@ class PersonDetectorEngine(
                                         personFilter = personFilter,
                                         audioHint = effectiveAudioHint,
                                         nowMs = nowMs,
-                                        isLikelyJuvenile = rawPrediction.isLikelyJuvenile
+                                        isLikelyJuvenile = rawPrediction.isLikelyJuvenile,
+                                        frameHumanCount = candidates.size.coerceAtLeast(1)
                                     )
                                     val calibratedConf = avFusion.boostedFemaleConf
                                     val isJuvenileBlocked = avFusion.suppressChildAmbiguity
+                                    val audioConflictBlocked = avFusion.audioConflictDampened && !hasVerifiedLockUnderOverlay
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
                                         rawPrediction.lowerFaceMaleCueScore >= 0.28f &&
                                         calibratedConf < 0.85f
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
+                                        audioConflictBlocked ||
                                         clearMaleCueBlock ||
                                         shouldSuppressLowQualityLock(
                                             streamMode = streamMode,
@@ -890,16 +985,19 @@ class PersonDetectorEngine(
                             matchState = TrackMatchState.MATCHED_LOCKED,
                             isEligibleMatch = true
                         )
-                        if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
-                            (isHardLockedCandidate ||
-                                lockedFilterTrackId == null ||
-                                (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
-                        ) {
-                            lockedFilterTrackId = matchedRegion.trackingId ?: lockedFilterTrackId
-                            lockedFilterNormBounds = RectF(normRect)
-                            lockedFilterLastSeenMs = nowMs
+                        if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN) {
+                            recordLockedFilterTrack(
+                                trackId = matchedRegion.trackingId,
+                                normRect = normRect,
+                                nowMs = nowMs,
+                                makePrimary = isHardLockedCandidate
+                            )
                             clearReacquisitionSweep()
-                            acceptedRegions.add(0, matchedRegion)
+                            if (isHardLockedCandidate) {
+                                acceptedRegions.add(0, matchedRegion)
+                            } else {
+                                acceptedRegions.add(matchedRegion)
+                            }
                         } else {
                             clearReacquisitionSweep()
                             acceptedRegions.add(matchedRegion)
@@ -1006,16 +1104,18 @@ class PersonDetectorEngine(
                                 },
                                 isEligibleMatch = isStrictlyLocked
                             )
-                            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN &&
-                                isStrictlyLocked &&
-                                (isHardLockedCandidate ||
-                                    lockedFilterTrackId == null ||
-                                    (nowMs - lockedFilterLastSeenMs) > PersonMotionTracker.PERSISTENCE_MS)
-                            ) {
-                                lockedFilterTrackId = acceptedProvisionalOrLocked.trackingId ?: lockedFilterTrackId
-                                lockedFilterNormBounds = RectF(normRect)
-                                lockedFilterLastSeenMs = nowMs
-                                acceptedRegions.add(0, acceptedProvisionalOrLocked)
+                            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN && isStrictlyLocked) {
+                                recordLockedFilterTrack(
+                                    trackId = acceptedProvisionalOrLocked.trackingId,
+                                    normRect = normRect,
+                                    nowMs = nowMs,
+                                    makePrimary = isHardLockedCandidate
+                                )
+                                if (isHardLockedCandidate) {
+                                    acceptedRegions.add(0, acceptedProvisionalOrLocked)
+                                } else {
+                                    acceptedRegions.add(acceptedProvisionalOrLocked)
+                                }
                             } else if (isStrictlyLocked) {
                                 acceptedRegions.add(acceptedProvisionalOrLocked)
                             }
@@ -1024,8 +1124,7 @@ class PersonDetectorEngine(
                             }
                         } else if (!matchesTrackMomentum || oppositeMajorityConfirmed) {
                             if (matchesHardLockById && confirmedOppositeGender && oppositeMajorityConfirmed) {
-                                lockedFilterTrackId = null
-                                lockedFilterNormBounds = null
+                                evictLockedFilterTrack(trackingId ?: prevLockedTrackId)
                             }
                             rejectedBounds.add(RectF(resolvedRegion.bounds))
                         }

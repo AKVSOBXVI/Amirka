@@ -5927,7 +5927,7 @@ class PersonTrackingAndBlurTest {
         )
         assertTrue(boostWoman.audioConfirmedMatch)
         assertTrue(boostWoman.shouldForceIdentityLock)
-        assertTrue(boostWoman.boostedFemaleConf > 0.76f && boostWoman.boostedFemaleConf <= 0.78f)
+        assertTrue(boostWoman.boostedFemaleConf > 0.78f && boostWoman.boostedFemaleConf <= 0.81f)
 
         // Zero-Leak: female voice in background must NEVER turn a clearly male face into a match
         val maleFaceWithFemaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
@@ -5988,6 +5988,41 @@ class PersonTrackingAndBlurTest {
         assertFalse(borderlineWithFemaleVoice.audioConfirmedMatch)
         assertEquals(0.52f, borderlineWithFemaleVoice.boostedFemaleConf, 0.001f)
 
+        // Single-speaker conflict: strong male voice dampens borderline face (0.63) under WOMEN_ONLY
+        val maleVoice = com.example.ai.AudioGenderHint(
+            type = com.example.ai.AudioGenderHintType.LIKELY_MALE,
+            f0Hz = 120f,
+            confidence = 0.86f,
+            isSpeechActive = true,
+            timestampMs = 1000L
+        )
+        val singleSpeakerConflict = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.63f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = maleVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false,
+            frameHumanCount = 1
+        )
+        assertTrue(singleSpeakerConflict.audioConflictDampened)
+        assertTrue(singleSpeakerConflict.boostedFemaleConf < 0.60f)
+
+        // Multi-person scene safety: man speaking must NEVER dampen a matching woman in the same frame
+        val multiPersonSafe = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.63f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = maleVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false,
+            frameHumanCount = 2
+        )
+        assertFalse(multiPersonSafe.audioConflictDampened)
+        assertEquals(0.63f, multiPersonSafe.boostedFemaleConf, 0.001f)
+
         // Visually juvenile ambiguous boy stays suppressed (Zero-Leak) regardless of voice
         val youngBoy = com.example.ai.AudioVisualFusionEngine.fuse(
             visualFemaleConf = 0.66f,
@@ -6001,6 +6036,20 @@ class PersonTrackingAndBlurTest {
         assertFalse(youngBoy.audioConfirmedMatch)
         assertTrue(youngBoy.suppressChildAmbiguity)
         assertFalse(youngBoy.shouldForceIdentityLock)
+    }
+
+    @Test
+    fun smoothMonotonicPtsClampsJitterAndStalls() {
+        assertEquals(0L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(-1L, 0L))
+        // Duplicate / backwards timestamp advances cleanly by 33.3ms
+        assertEquals(33_333L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(0L, 0L))
+        assertEquals(66_666L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(33_333L, 10_000L))
+        // Burst frame delta (< 16.6ms) clamped to 16.6ms
+        assertEquals(116_667L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(100_000L, 104_000L))
+        // Large stall gap (> 66.6ms) smoothed to 33.3ms to avoid playback stutter
+        assertEquals(133_333L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(100_000L, 650_000L))
+        // Normal 33ms delta preserved faithfully
+        assertEquals(133_000L, com.example.ai.InAppVideoRecorder.smoothMonotonicPtsUs(100_000L, 133_000L))
     }
 
     @Test

@@ -62,21 +62,30 @@ data class AudioVisualFusionResult(
     val audioConfirmedMatch: Boolean,
     val shouldForceIdentityLock: Boolean,
     val suppressChildAmbiguity: Boolean,
-    val appliedBoostDelta: Float
+    val appliedBoostDelta: Float,
+    val audioConflictDampened: Boolean = false
 )
 
 /**
- * Pure Kotlin non-blocking fusion between vision gender score and streaming voice gender hint.
+ * Pure Kotlin non-blocking dual fusion between vision shape/landmark gender score and streaming
+ * voice gender cue.
  *
  * Rules:
+ * - Still images and silent videos ALWAYS run immediately on visual shape & strict audit.
  * - Visual tracking NEVER waits for audio.
  * - Background audio NEVER overrides a strongly-opposite visual face (Zero-Leak).
  * - Matching speech boosts confidence and locks the Unified Track ID immediately.
- * - High-pitched child speech (> 265 Hz) blocks ambiguous false blur on young boys/children.
+ * - In single-person scenes ONLY (frameHumanCount == 1), a strong opposite voice can dampen a
+ *   borderline/ambiguous visual face to stop false blur on a speaking man in WOMEN_ONLY mode
+ *   (or speaking woman in MEN_ONLY mode). In multi-person scenes, audio is strictly positive boost
+ *   only so one person's voice NEVER unblurs another matching person in the same frame.
+ * - High-pitched child speech never cancels blur on a visually adult face.
  */
 object AudioVisualFusionEngine {
-    const val MIN_AUDIO_CONF_FOR_BOOST = 0.58f
-    const val MAX_AUDIO_BOOST = 0.10f
+    const val MIN_AUDIO_CONF_FOR_BOOST = 0.55f
+    const val MIN_AUDIO_CONF_FOR_CONFLICT = 0.70f
+    const val MAX_AUDIO_BOOST = 0.12f
+    const val CONFLICT_DAMPEN_DELTA = 0.08f
 
     fun fuse(
         visualFemaleConf: Float,
@@ -85,7 +94,8 @@ object AudioVisualFusionEngine {
         personFilter: PersonFilter,
         audioHint: AudioGenderHint,
         nowMs: Long = 0L,
-        isLikelyJuvenile: Boolean = false
+        isLikelyJuvenile: Boolean = false,
+        frameHumanCount: Int = 1
     ): AudioVisualFusionResult {
         val baseConf = visualFemaleConf.coerceIn(0f, 1f)
         // Visual-only juvenile ambiguity flag: audio is NEVER allowed to cancel or block blur on
@@ -98,7 +108,8 @@ object AudioVisualFusionEngine {
                 audioConfirmedMatch = false,
                 shouldForceIdentityLock = false,
                 suppressChildAmbiguity = visualJuvenileAmbiguous,
-                appliedBoostDelta = 0f
+                appliedBoostDelta = 0f,
+                audioConflictDampened = false
             )
         }
 
@@ -113,60 +124,101 @@ object AudioVisualFusionEngine {
                 audioConfirmedMatch = false,
                 shouldForceIdentityLock = false,
                 suppressChildAmbiguity = visualJuvenileAmbiguous,
-                appliedBoostDelta = 0f
+                appliedBoostDelta = 0f,
+                audioConflictDampened = false
             )
         }
 
-        val scaledBoost = (0.04f + 0.06f * audioHint.confidence.coerceIn(0f, 1f))
+        val scaledBoost = (0.05f + 0.07f * audioHint.confidence.coerceIn(0f, 1f))
             .coerceAtMost(MAX_AUDIO_BOOST)
+        val isSingleSpeakerScene = frameHumanCount <= 1
 
         return when (personFilter) {
             PersonFilter.WOMEN_ONLY -> {
-                if (audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
-                    !isLikelyJuvenile &&
-                    baseConf >= 0.58f
-                ) {
-                    val boosted = (baseConf + scaledBoost).coerceIn(0f, 1f)
-                    AudioVisualFusionResult(
-                        boostedFemaleConf = boosted,
-                        audioConfirmedMatch = true,
-                        shouldForceIdentityLock = boosted >= 0.74f,
-                        suppressChildAmbiguity = false,
-                        appliedBoostDelta = boosted - baseConf
-                    )
-                } else {
-                    // Zero-Leak: female voice NEVER flips a male or ambiguous face into a match
-                    AudioVisualFusionResult(
-                        boostedFemaleConf = baseConf,
-                        audioConfirmedMatch = false,
-                        shouldForceIdentityLock = false,
-                        suppressChildAmbiguity = visualJuvenileAmbiguous,
-                        appliedBoostDelta = 0f
-                    )
+                when {
+                    audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
+                        !isLikelyJuvenile &&
+                        baseConf >= 0.56f -> {
+                        val boosted = (baseConf + scaledBoost).coerceIn(0f, 1f)
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = boosted,
+                            audioConfirmedMatch = true,
+                            shouldForceIdentityLock = boosted >= 0.73f,
+                            suppressChildAmbiguity = false,
+                            appliedBoostDelta = boosted - baseConf,
+                            audioConflictDampened = false
+                        )
+                    }
+                    audioHint.type == AudioGenderHintType.LIKELY_MALE &&
+                        audioHint.confidence >= MIN_AUDIO_CONF_FOR_CONFLICT &&
+                        isSingleSpeakerScene &&
+                        baseConf in 0.56f..0.71f -> {
+                        // Single speaking man with borderline lighting: dampen slightly to prevent
+                        // false opposite-gender blur under WOMEN_ONLY. Never triggers for clear women
+                        // (>= 0.72f) or multi-person frames.
+                        val dampened = (baseConf - CONFLICT_DAMPEN_DELTA).coerceIn(0f, 1f)
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = dampened,
+                            audioConfirmedMatch = false,
+                            shouldForceIdentityLock = false,
+                            suppressChildAmbiguity = visualJuvenileAmbiguous,
+                            appliedBoostDelta = dampened - baseConf,
+                            audioConflictDampened = true
+                        )
+                    }
+                    else -> {
+                        // Zero-Leak: female voice NEVER flips a male or ambiguous face into a match
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = baseConf,
+                            audioConfirmedMatch = false,
+                            shouldForceIdentityLock = false,
+                            suppressChildAmbiguity = visualJuvenileAmbiguous,
+                            appliedBoostDelta = 0f,
+                            audioConflictDampened = false
+                        )
+                    }
                 }
             }
             PersonFilter.MEN_ONLY -> {
-                if (audioHint.type == AudioGenderHintType.LIKELY_MALE &&
-                    !isLikelyJuvenile &&
-                    baseConf <= 0.42f
-                ) {
-                    val boosted = (baseConf - scaledBoost).coerceIn(0f, 1f)
-                    AudioVisualFusionResult(
-                        boostedFemaleConf = boosted,
-                        audioConfirmedMatch = true,
-                        shouldForceIdentityLock = boosted <= 0.26f,
-                        suppressChildAmbiguity = false,
-                        appliedBoostDelta = boosted - baseConf
-                    )
-                } else {
-                    // Zero-Leak: male voice NEVER flips a female or ambiguous face into a match
-                    AudioVisualFusionResult(
-                        boostedFemaleConf = baseConf,
-                        audioConfirmedMatch = false,
-                        shouldForceIdentityLock = false,
-                        suppressChildAmbiguity = visualJuvenileAmbiguous,
-                        appliedBoostDelta = 0f
-                    )
+                when {
+                    audioHint.type == AudioGenderHintType.LIKELY_MALE &&
+                        !isLikelyJuvenile &&
+                        baseConf <= 0.44f -> {
+                        val boosted = (baseConf - scaledBoost).coerceIn(0f, 1f)
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = boosted,
+                            audioConfirmedMatch = true,
+                            shouldForceIdentityLock = boosted <= 0.27f,
+                            suppressChildAmbiguity = false,
+                            appliedBoostDelta = boosted - baseConf,
+                            audioConflictDampened = false
+                        )
+                    }
+                    audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
+                        audioHint.confidence >= MIN_AUDIO_CONF_FOR_CONFLICT &&
+                        isSingleSpeakerScene &&
+                        baseConf in 0.29f..0.44f -> {
+                        val dampened = (baseConf + CONFLICT_DAMPEN_DELTA).coerceIn(0f, 1f)
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = dampened,
+                            audioConfirmedMatch = false,
+                            shouldForceIdentityLock = false,
+                            suppressChildAmbiguity = visualJuvenileAmbiguous,
+                            appliedBoostDelta = dampened - baseConf,
+                            audioConflictDampened = true
+                        )
+                    }
+                    else -> {
+                        // Zero-Leak: male voice NEVER flips a female or ambiguous face into a match
+                        AudioVisualFusionResult(
+                            boostedFemaleConf = baseConf,
+                            audioConfirmedMatch = false,
+                            shouldForceIdentityLock = false,
+                            suppressChildAmbiguity = visualJuvenileAmbiguous,
+                            appliedBoostDelta = 0f,
+                            audioConflictDampened = false
+                        )
+                    }
                 }
             }
             PersonFilter.WOMEN_AND_MEN -> AudioVisualFusionResult(
@@ -174,7 +226,8 @@ object AudioVisualFusionEngine {
                 audioConfirmedMatch = false,
                 shouldForceIdentityLock = false,
                 suppressChildAmbiguity = false,
-                appliedBoostDelta = 0f
+                appliedBoostDelta = 0f,
+                audioConflictDampened = false
             )
         }
     }
@@ -475,6 +528,19 @@ class VideoAudioHintExtractor(
         thread(name = "GhaddVideoAudioHint", isDaemon = true, priority = Thread.NORM_PRIORITY - 1) {
             extractInBackground(uri)
         }
+    }
+
+    /**
+     * Synchronously indexes audio gender hints for [uri] into memory (no microphone permission
+     * required). Gracefully leaves the timeline empty for silent videos.
+     */
+    fun extractBlocking(uri: Uri) {
+        stop()
+        activeUri = uri
+        active.set(true)
+        synchronized(timeline) { timeline.clear() }
+        currentHintRef.set(AudioGenderHint.NONE)
+        extractInBackground(uri)
     }
 
     fun hintAt(mediaTimestampMs: Long): AudioGenderHint {

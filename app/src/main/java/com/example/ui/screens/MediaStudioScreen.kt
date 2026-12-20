@@ -2187,6 +2187,9 @@ private fun LiveVideoRecorderBox(
     }
 
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val scanExecutor = remember { Executors.newSingleThreadExecutor() }
+    val pendingScanBusy = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val pendingScanFrame = remember { java.util.concurrent.atomic.AtomicReference<Triple<Bitmap, Long, Long>?>(null) }
     val recorder = remember(context) {
         InAppVideoRecorder(context) {
             ContextCompat.getMainExecutor(context).execute {
@@ -2249,6 +2252,8 @@ private fun LiveVideoRecorderBox(
             } else {
                 recorder.abortAndRelease()
             }
+            pendingScanFrame.getAndSet(null)?.first?.let { if (!it.isRecycled) it.recycle() }
+            scanExecutor.shutdownNow()
             analysisExecutor.shutdownNow()
             onResetTracking()
         }
@@ -2340,7 +2345,8 @@ private fun LiveVideoRecorderBox(
                                         }
                                     }
                                     if (recordingNow) {
-                                        // Record the exact merged frame (camera + locked blur overlay) with sensor timestamp
+                                        // Record the exact merged frame (camera + clean locked blur overlay)
+                                        // on the decoupled encoder thread so analysis never stalls recording.
                                         val activeOverlaySnapshot = latestOverlay?.takeUnless { it.isRecycled }
                                         recorder.submitFrame(
                                             cameraFrame = oriented,
@@ -2349,7 +2355,28 @@ private fun LiveVideoRecorderBox(
                                         )
                                     }
                                     if (shouldScan) {
-                                        onScanFrameSynced(oriented, sensorTsMs, captureWallNanos)
+                                        // Strict Drop-Oldest dispatch onto dedicated scanExecutor so
+                                        // CameraX analysisExecutor keeps feeding smooth 30fps frames to recorder.
+                                        val old = pendingScanFrame.getAndSet(Triple(oriented, sensorTsMs, captureWallNanos))
+                                        old?.first?.let { if (!it.isRecycled) it.recycle() }
+                                        if (pendingScanBusy.compareAndSet(false, true)) {
+                                            runCatching {
+                                                scanExecutor.execute {
+                                                    try {
+                                                        while (!disposed) {
+                                                            val item = pendingScanFrame.getAndSet(null) ?: break
+                                                            if (!item.first.isRecycled) {
+                                                                onScanFrameSynced(item.first, item.second, item.third)
+                                                            }
+                                                        }
+                                                    } catch (_: Throwable) {
+                                                        // Keep scan loop alive on transient frame errors
+                                                    } finally {
+                                                        pendingScanBusy.set(false)
+                                                    }
+                                                }
+                                            }.onFailure { pendingScanBusy.set(false) }
+                                        }
                                     } else {
                                         oriented.recycle()
                                     }

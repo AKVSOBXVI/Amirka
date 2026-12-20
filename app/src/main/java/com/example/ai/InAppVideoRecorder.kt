@@ -61,6 +61,7 @@ class InAppVideoRecorder(
     private val isRecording = AtomicBoolean(false)
     private val isStopping = AtomicBoolean(false)
     private val handedOff = AtomicBoolean(false)
+    private val encodeQueued = AtomicBoolean(false)
     private val pendingFrame = AtomicReference<PendingFrame?>(null)
 
     private var encoder: MediaCodec? = null
@@ -93,6 +94,7 @@ class InAppVideoRecorder(
         if (!isRecording.compareAndSet(false, true)) return true
         isStopping.set(false)
         handedOff.set(false)
+        encodeQueued.set(false)
         pendingFrame.getAndSet(null)?.recycle()
         encodedFrameCount = 0
         visibleFrameCount = 0
@@ -134,8 +136,33 @@ class InAppVideoRecorder(
         val safeTsNs = if (frameTimestampNs > 0L) frameTimestampNs else System.nanoTime()
         val previous = pendingFrame.getAndSet(PendingFrame(camCopy, ovCopy, safeTsNs))
         previous?.recycle()
-        encodeExecutor.execute {
-            encodePendingFrame(allowWhileStopping = false)
+        if (encodeQueued.compareAndSet(false, true)) {
+            encodeExecutor.execute {
+                try {
+                    while (isRecording.get() && !isStopping.get()) {
+                        val next = pendingFrame.get() ?: break
+                        // Consume latest frame; loop once more if a newer frame arrived during encode
+                        encodePendingFrame(allowWhileStopping = false)
+                        if (pendingFrame.get() === next) break
+                    }
+                } finally {
+                    encodeQueued.set(false)
+                    // Race guard: if a new frame landed right after clearing encodeQueued, schedule once
+                    if (isRecording.get() && !isStopping.get() && pendingFrame.get() != null &&
+                        encodeQueued.compareAndSet(false, true)
+                    ) {
+                        runCatching {
+                            encodeExecutor.execute {
+                                try {
+                                    encodePendingFrame(allowWhileStopping = false)
+                                } finally {
+                                    encodeQueued.set(false)
+                                }
+                            }
+                        }.onFailure { encodeQueued.set(false) }
+                    }
+                }
+            }
         }
     }
 
@@ -246,10 +273,8 @@ class InAppVideoRecorder(
         if (firstSensorTsNs < 0L) {
             firstSensorTsNs = timestampNs
         }
-        var ptsUs = ((timestampNs - firstSensorTsNs) / 1000L).coerceAtLeast(0L)
-        if (lastInputPtsUs >= 0L && ptsUs <= lastInputPtsUs) {
-            ptsUs = lastInputPtsUs + MIN_FRAME_STEP_US
-        }
+        val rawPtsUs = ((timestampNs - firstSensorTsNs) / 1000L).coerceAtLeast(0L)
+        val ptsUs = smoothMonotonicPtsUs(lastInputPtsUs, rawPtsUs)
         lastInputPtsUs = ptsUs
         return ptsUs
     }
@@ -615,9 +640,27 @@ class InAppVideoRecorder(
     companion object {
         private const val TAG = "GhaddRecorder"
         private const val MIN_FRAME_STEP_US = 16_667L
+        private const val TARGET_FRAME_STEP_US = 33_333L
+        private const val MAX_SMOOTH_FRAME_STEP_US = 66_667L
         private const val MIN_VALID_FILE_BYTES = 1024L
         private const val BLACK_LUMA_THRESHOLD = 10
         private const val MIN_VISIBLE_SAMPLE_FRACTION = 0.04f
+
+        /**
+         * Computes a strictly monotonic, stutter-free presentationTimeUs by clamping transient
+         * sensor/scheduling jitter into a smooth playback range [MIN_FRAME_STEP_US, MAX_SMOOTH_FRAME_STEP_US].
+         */
+        fun smoothMonotonicPtsUs(lastPtsUs: Long, rawPtsUs: Long): Long {
+            if (lastPtsUs < 0L) return 0L
+            val rawDelta = rawPtsUs - lastPtsUs
+            val smoothDelta = when {
+                rawDelta <= 0L -> TARGET_FRAME_STEP_US
+                rawDelta < MIN_FRAME_STEP_US -> MIN_FRAME_STEP_US
+                rawDelta > MAX_SMOOTH_FRAME_STEP_US -> TARGET_FRAME_STEP_US
+                else -> rawDelta
+            }
+            return lastPtsUs + smoothDelta
+        }
 
         /**
          * Composites [cameraFrame] and optional [overlayFrame] onto opaque [target] with unified
