@@ -537,7 +537,7 @@ object VideoProcessor {
                         faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
                         aiAutoBlurStrength = false,
                         strictLockedEligibleOnly = true,
-                        showTrackingIndicator = settings.showTrackingIndicator
+                        showTrackingIndicator = false
                     )
                     if (scaledFrame !== processedFrame) scaledFrame.recycle()
 

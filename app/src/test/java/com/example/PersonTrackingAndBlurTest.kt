@@ -5640,7 +5640,7 @@ class PersonTrackingAndBlurTest {
 
     @Test
     fun trackingLockIndicatorRespectsSettingAndEnforcesZeroLeak() {
-        assertTrue("showTrackingIndicator must default to true", com.example.domain.model.AppSettings().showTrackingIndicator)
+        assertFalse("showTrackingIndicator must default to false for clean blur without green lines", com.example.domain.model.AppSettings().showTrackingIndicator)
 
         val width = 200
         val height = 200
@@ -5927,7 +5927,7 @@ class PersonTrackingAndBlurTest {
         )
         assertTrue(boostWoman.audioConfirmedMatch)
         assertTrue(boostWoman.shouldForceIdentityLock)
-        assertTrue(boostWoman.boostedFemaleConf > 0.78f)
+        assertTrue(boostWoman.boostedFemaleConf > 0.76f && boostWoman.boostedFemaleConf <= 0.78f)
 
         // Zero-Leak: female voice in background must NEVER turn a clearly male face into a match
         val maleFaceWithFemaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
@@ -5942,7 +5942,7 @@ class PersonTrackingAndBlurTest {
         assertFalse(maleFaceWithFemaleVoice.shouldForceIdentityLock)
         assertEquals(0.18f, maleFaceWithFemaleVoice.boostedFemaleConf, 0.001f)
 
-        // High-pitched child voice suppresses ambiguous young-boy blur
+        // High-pitched child voice NEVER cancels blur on a visually adult woman
         val childVoice = com.example.ai.AudioGenderHint(
             type = com.example.ai.AudioGenderHintType.LIKELY_CHILD,
             f0Hz = 315f,
@@ -5950,6 +5950,45 @@ class PersonTrackingAndBlurTest {
             isSpeechActive = true,
             timestampMs = 1000L
         )
+        val adultWithChildVoiceInBg = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.84f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = childVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false
+        )
+        assertFalse(adultWithChildVoiceInBg.suppressChildAmbiguity)
+        assertEquals(0.84f, adultWithChildVoiceInBg.boostedFemaleConf, 0.001f)
+
+        // Silent video / still image (no audio): visual score stays completely intact
+        val silentAdultWoman = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.82f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = com.example.ai.AudioGenderHint.NONE,
+            nowMs = 1100L,
+            isLikelyJuvenile = false
+        )
+        assertFalse(silentAdultWoman.suppressChildAmbiguity)
+        assertEquals(0.82f, silentAdultWoman.boostedFemaleConf, 0.001f)
+
+        // Borderline male/ambiguous face must NEVER be flipped by female voice
+        val borderlineWithFemaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.52f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = femaleVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false
+        )
+        assertFalse(borderlineWithFemaleVoice.audioConfirmedMatch)
+        assertEquals(0.52f, borderlineWithFemaleVoice.boostedFemaleConf, 0.001f)
+
+        // Visually juvenile ambiguous boy stays suppressed (Zero-Leak) regardless of voice
         val youngBoy = com.example.ai.AudioVisualFusionEngine.fuse(
             visualFemaleConf = 0.66f,
             hasVisualModelScore = true,

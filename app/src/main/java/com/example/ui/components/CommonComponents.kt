@@ -477,7 +477,7 @@ fun BlurControlsCard(
     onBlurImageLegsChange: (Boolean) -> Unit = {},
     aiAutoBlurStrength: Boolean = true,
     onAiAutoBlurStrengthChange: (Boolean) -> Unit = {},
-    showTrackingIndicator: Boolean = true,
+    showTrackingIndicator: Boolean = false,
     onShowTrackingIndicatorChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -1022,13 +1022,13 @@ fun BlurControlsCard(
                             .padding(end = 8.dp)
                     ) {
                         Text(
-                            text = "مؤشر تتبع الهدف المقفول",
+                            text = "مؤشر تتبع الهدف المقفول (اختياري)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "يعرض إطاراً رفيعاً وشارة حالة على الهدف المطابق فقط",
+                            text = "مخفي افتراضياً لتمويه نظيف • يظهر إطاراً رفيعاً على الهدف المطابق فقط",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

@@ -1415,7 +1415,7 @@ class GhaddViewModel(
                                 faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
                                 aiAutoBlurStrength = false,
                                 strictLockedEligibleOnly = true,
-                                showTrackingIndicator = activeSettings.showTrackingIndicator
+                                showTrackingIndicator = false
                             )
                         }
                     }
@@ -1926,7 +1926,7 @@ class GhaddViewModel(
                                 faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
                                 aiAutoBlurStrength = false,
                                 strictLockedEligibleOnly = true,
-                                showTrackingIndicator = activeSettings.showTrackingIndicator
+                                showTrackingIndicator = false
                             )
                         }
                     }

@@ -75,8 +75,8 @@ data class AudioVisualFusionResult(
  * - High-pitched child speech (> 265 Hz) blocks ambiguous false blur on young boys/children.
  */
 object AudioVisualFusionEngine {
-    const val MIN_AUDIO_CONF_FOR_BOOST = 0.55f
-    const val MAX_AUDIO_BOOST = 0.14f
+    const val MIN_AUDIO_CONF_FOR_BOOST = 0.58f
+    const val MAX_AUDIO_BOOST = 0.10f
 
     fun fuse(
         visualFemaleConf: Float,
@@ -88,112 +88,83 @@ object AudioVisualFusionEngine {
         isLikelyJuvenile: Boolean = false
     ): AudioVisualFusionResult {
         val baseConf = visualFemaleConf.coerceIn(0f, 1f)
+        // Visual-only juvenile ambiguity flag: audio is NEVER allowed to cancel or block blur on
+        // a visually adult face just because background audio is silent or high-pitched.
+        val visualJuvenileAmbiguous = isLikelyJuvenile && baseConf in 0.18f..0.82f
+
         if (!isHuman || !hasVisualModelScore || personFilter == PersonFilter.WOMEN_AND_MEN) {
             return AudioVisualFusionResult(
                 boostedFemaleConf = baseConf,
                 audioConfirmedMatch = false,
                 shouldForceIdentityLock = false,
-                suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
+                suppressChildAmbiguity = visualJuvenileAmbiguous,
                 appliedBoostDelta = 0f
             )
         }
 
-        if (!audioHint.isFresh(nowMs)) {
+        // Silent videos, still images, missing/stale/child audio: return visual score untouched
+        if (!audioHint.isFresh(nowMs) ||
+            audioHint.type == AudioGenderHintType.UNKNOWN ||
+            audioHint.type == AudioGenderHintType.LIKELY_CHILD ||
+            audioHint.confidence < MIN_AUDIO_CONF_FOR_BOOST
+        ) {
             return AudioVisualFusionResult(
                 boostedFemaleConf = baseConf,
                 audioConfirmedMatch = false,
                 shouldForceIdentityLock = false,
-                suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
+                suppressChildAmbiguity = visualJuvenileAmbiguous,
                 appliedBoostDelta = 0f
             )
         }
 
-        // High-pitched child voice guard: prevent boosting ambiguous young boys/children
-        if (audioHint.type == AudioGenderHintType.LIKELY_CHILD && audioHint.confidence >= 0.48f) {
-            val ambiguousOrSoft = isLikelyJuvenile || baseConf in 0.15f..0.85f
-            return AudioVisualFusionResult(
-                boostedFemaleConf = baseConf,
-                audioConfirmedMatch = false,
-                shouldForceIdentityLock = false,
-                suppressChildAmbiguity = ambiguousOrSoft,
-                appliedBoostDelta = 0f
-            )
-        }
-
-        if (audioHint.confidence < MIN_AUDIO_CONF_FOR_BOOST) {
-            return AudioVisualFusionResult(
-                boostedFemaleConf = baseConf,
-                audioConfirmedMatch = false,
-                shouldForceIdentityLock = false,
-                suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
-                appliedBoostDelta = 0f
-            )
-        }
-
-        val scaledBoost = (0.06f + 0.08f * audioHint.confidence.coerceIn(0f, 1f))
+        val scaledBoost = (0.04f + 0.06f * audioHint.confidence.coerceIn(0f, 1f))
             .coerceAtMost(MAX_AUDIO_BOOST)
 
         return when (personFilter) {
             PersonFilter.WOMEN_ONLY -> {
-                if (audioHint.type == AudioGenderHintType.LIKELY_FEMALE) {
-                    // Zero-Leak: never let a background female voice turn a clearly-male face into a match
-                    val visualPlausiblyFemale = !isLikelyJuvenile && baseConf >= 0.50f
-                    if (visualPlausiblyFemale) {
-                        val boosted = (baseConf + scaledBoost).coerceIn(0f, 1f)
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = boosted,
-                            audioConfirmedMatch = true,
-                            shouldForceIdentityLock = boosted >= 0.72f,
-                            suppressChildAmbiguity = false,
-                            appliedBoostDelta = boosted - baseConf
-                        )
-                    } else {
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = baseConf,
-                            audioConfirmedMatch = false,
-                            shouldForceIdentityLock = false,
-                            suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
-                            appliedBoostDelta = 0f
-                        )
-                    }
+                if (audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
+                    !isLikelyJuvenile &&
+                    baseConf >= 0.58f
+                ) {
+                    val boosted = (baseConf + scaledBoost).coerceIn(0f, 1f)
+                    AudioVisualFusionResult(
+                        boostedFemaleConf = boosted,
+                        audioConfirmedMatch = true,
+                        shouldForceIdentityLock = boosted >= 0.74f,
+                        suppressChildAmbiguity = false,
+                        appliedBoostDelta = boosted - baseConf
+                    )
                 } else {
+                    // Zero-Leak: female voice NEVER flips a male or ambiguous face into a match
                     AudioVisualFusionResult(
                         boostedFemaleConf = baseConf,
                         audioConfirmedMatch = false,
                         shouldForceIdentityLock = false,
-                        suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
+                        suppressChildAmbiguity = visualJuvenileAmbiguous,
                         appliedBoostDelta = 0f
                     )
                 }
             }
             PersonFilter.MEN_ONLY -> {
-                if (audioHint.type == AudioGenderHintType.LIKELY_MALE) {
-                    // Zero-Leak: never let a background male voice turn a clearly-female face into a match
-                    val visualPlausiblyMale = !isLikelyJuvenile && baseConf <= 0.50f
-                    if (visualPlausiblyMale) {
-                        val boosted = (baseConf - scaledBoost).coerceIn(0f, 1f)
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = boosted,
-                            audioConfirmedMatch = true,
-                            shouldForceIdentityLock = boosted <= 0.28f,
-                            suppressChildAmbiguity = false,
-                            appliedBoostDelta = boosted - baseConf
-                        )
-                    } else {
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = baseConf,
-                            audioConfirmedMatch = false,
-                            shouldForceIdentityLock = false,
-                            suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
-                            appliedBoostDelta = 0f
-                        )
-                    }
+                if (audioHint.type == AudioGenderHintType.LIKELY_MALE &&
+                    !isLikelyJuvenile &&
+                    baseConf <= 0.42f
+                ) {
+                    val boosted = (baseConf - scaledBoost).coerceIn(0f, 1f)
+                    AudioVisualFusionResult(
+                        boostedFemaleConf = boosted,
+                        audioConfirmedMatch = true,
+                        shouldForceIdentityLock = boosted <= 0.26f,
+                        suppressChildAmbiguity = false,
+                        appliedBoostDelta = boosted - baseConf
+                    )
                 } else {
+                    // Zero-Leak: male voice NEVER flips a female or ambiguous face into a match
                     AudioVisualFusionResult(
                         boostedFemaleConf = baseConf,
                         audioConfirmedMatch = false,
                         shouldForceIdentityLock = false,
-                        suppressChildAmbiguity = isLikelyJuvenile && baseConf in 0.18f..0.82f,
+                        suppressChildAmbiguity = visualJuvenileAmbiguous,
                         appliedBoostDelta = 0f
                     )
                 }

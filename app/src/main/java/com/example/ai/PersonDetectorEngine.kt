@@ -659,22 +659,27 @@ class PersonDetectorEngine(
                                         rawPrediction.femaleConfidence
                                     }
 
-                                    // Non-blocking Audio-Visual Gender Confirmation (Streaming VAD / Voice Hint)
-                                    // Never delays visual blur; boosts & locks matching targets and blocks false
-                                    // blur on ambiguous young boys/children.
+                                    // Non-blocking optional Audio-Visual Boost:
+                                    // - Still images (!streamMode) and silent videos ALWAYS run purely visually.
+                                    // - Audio never cancels blur or flips an opposite-gender face.
+                                    val effectiveAudioHint = if (streamMode) audioGenderHint else AudioGenderHint.NONE
                                     val avFusion = AudioVisualFusionEngine.fuse(
                                         visualFemaleConf = rawCalibratedConf,
                                         hasVisualModelScore = rawPrediction.hasModelScore,
                                         isHuman = isHuman,
                                         personFilter = personFilter,
-                                        audioHint = audioGenderHint,
+                                        audioHint = effectiveAudioHint,
                                         nowMs = nowMs,
                                         isLikelyJuvenile = rawPrediction.isLikelyJuvenile
                                     )
                                     val calibratedConf = avFusion.boostedFemaleConf
                                     val isJuvenileBlocked = avFusion.suppressChildAmbiguity
+                                    val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
+                                        rawPrediction.lowerFaceMaleCueScore >= 0.28f &&
+                                        calibratedConf < 0.85f
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
+                                        clearMaleCueBlock ||
                                         shouldSuppressLowQualityLock(
                                             streamMode = streamMode,
                                             aiObservationLevel = aiObservationLevel,
@@ -2865,7 +2870,7 @@ class PersonDetectorEngine(
                     if (lockedFemaleHold) return true
                     if (state.audioConfirmedMatch &&
                         state.latchedGender == DetectedGender.FEMALE &&
-                        state.emaFemaleConf >= maxOf(0.68f, minFemConf - 0.04f) &&
+                        state.emaFemaleConf >= maxOf(0.70f, minFemConf) &&
                         maleVotes == 0
                     ) return true
                     if (strictGender != DetectedGender.FEMALE) return false
@@ -2908,7 +2913,7 @@ class PersonDetectorEngine(
                     if (lockedMaleHold) return true
                     if (state.audioConfirmedMatch &&
                         state.latchedGender == DetectedGender.MALE &&
-                        state.emaFemaleConf <= minOf(0.32f, maxFemForMale + 0.04f) &&
+                        state.emaFemaleConf <= minOf(0.30f, maxFemForMale) &&
                         femaleVotes == 0
                     ) return true
                     if (strictGender != DetectedGender.MALE) return false

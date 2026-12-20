@@ -87,7 +87,7 @@ class SettingsRepository(private val context: Context) {
             blurImageHands = prefs[Keys.BLUR_IMAGE_HANDS] ?: true,
             blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true,
             aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true,
-            showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: true
+            showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: false
         )
     }
 

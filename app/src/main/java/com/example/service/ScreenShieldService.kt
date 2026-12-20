@@ -1987,7 +1987,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var currentStyle: BlurStyle = BlurStyle.GAUSSIAN
     private var currentIntensity: Float = 0.78f
     private var currentGrayscale: Boolean = false
-    private var showTrackingIndicator: Boolean = true
+    private var showTrackingIndicator: Boolean = false
     private var styledBitmap: Bitmap? = null
 
     private val grayscaleFilter = ColorMatrixColorFilter(
@@ -2071,7 +2071,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         normalizedContours: List<List<PointF>> = emptyList(),
         keepExistingContours: Boolean = false,
         keepExistingAngles: Boolean = false,
-        showTrackingIndicator: Boolean = true
+        showTrackingIndicator: Boolean = false
     ) {
         if (!keepExistingBitmapIfNull || styledBitmap != null) {
             val oldBitmap = this.styledBitmap
