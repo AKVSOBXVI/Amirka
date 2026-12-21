@@ -1223,63 +1223,13 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val rawStrictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                     if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                         stabilizedFaces
                     } else {
                         filterSelection.acceptedRegions
                     }
                 )
-                val vetoedCameraBounds = mutableListOf<RectF>()
-                val strictFaces = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rawStrictFaces.isNotEmpty()) {
-                    val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
-                        TargetGender.WOMEN
-                    } else {
-                        TargetGender.MEN
-                    }
-                    val camHint = latestLiveCameraAudioHint
-                    val camVoiceFemale = if (camHint.isFresh(nowMs) && camHint.type == com.example.ai.AudioGenderHintType.LIKELY_FEMALE) camHint.confidence else null
-                    val camVoiceMale = if (camHint.isFresh(nowMs) && camHint.type == com.example.ai.AudioGenderHintType.LIKELY_MALE) camHint.confidence else null
-                    val auditOutput = liveCameraUnifiedAuditEngine.evaluate(
-                        candidates = rawStrictFaces.mapIndexed { idx, r ->
-                            CandidateSignal(
-                                trackId = (r.trackingId ?: (200_000 + idx)).toString(),
-                                bounds = RectF(r.bounds),
-                                faceScore = 1f,
-                                femaleVisualScore = r.femaleConfidence,
-                                maleVisualScore = 1f - r.femaleConfidence,
-                                beardMustacheScore = r.beardMustacheScore,
-                                childScore = r.childScore,
-                                voiceFemaleScore = r.voiceFemaleScore ?: camVoiceFemale,
-                                voiceMaleScore = r.voiceMaleScore ?: camVoiceMale,
-                                timestampMs = nowMs
-                            )
-                        },
-                        selectedGender = selectedAuditGender,
-                        nowMs = nowMs
-                    )
-                    val vetoedIds = auditOutput.vetoedTrackIds
-                    if (vetoedIds.isNotEmpty()) {
-                        val vetoedIntIds = vetoedIds.mapNotNull { it.toIntOrNull() }.toHashSet()
-                        if (vetoedIntIds.isNotEmpty()) {
-                            liveCameraTracker.evictTracksByIds(vetoedIntIds)
-                        }
-                    }
-                    val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
-                    val kept = rawStrictFaces.filterIndexed { idx, r ->
-                        val tidStr = (r.trackingId ?: (200_000 + idx)).toString()
-                        if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
-                            true
-                        } else {
-                            vetoedCameraBounds.add(RectF(r.bounds))
-                            false
-                        }
-                    }
-                    liveCameraUnifiedAuditEngine.predictAt(nowMs)
-                    kept
-                } else {
-                    rawStrictFaces
-                }
                 val oppositeCameraGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
@@ -1293,12 +1243,12 @@ class GhaddViewModel(
                 val rejectedForCameraEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    (rawResult.rejectedFaceBounds + oppositeCameraBounds + vetoedCameraBounds).distinct()
+                    (rawResult.rejectedFaceBounds + oppositeCameraBounds).distinct()
                 }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
-                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds + vetoedCameraBounds).distinct()
+                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
                 }
                 val result = rawResult.copy(
                     faceRegions = strictFaces,
@@ -1552,16 +1502,6 @@ class GhaddViewModel(
                     targetHeight = frameBitmap.height
                 )
                 lastLiveCameraInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
-                val camEligibleCount = scaledResult.faceRegions.count { it.isLockedEligible }
-                val camLockState = when {
-                    camEligibleCount > 0 -> "LOCKED"
-                    detector.isReacquisitionSweepActive() -> "SEARCHING"
-                    else -> "IDLE"
-                }
-                Log.d(
-                    "GhaddPerf",
-                    "detectMs=$lastLiveCameraInferMs queueDropped=${liveCameraQueueDroppedCount.get()} eligibleCount=$camEligibleCount lockState=$camLockState"
-                )
                 applyCameraDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()
@@ -1801,63 +1741,13 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val rawStrictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                     if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                         stabilizedFaces
                     } else {
                         filterSelection.acceptedRegions
                     }
                 )
-                val vetoedLiveBounds = mutableListOf<RectF>()
-                val strictFaces = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rawStrictFaces.isNotEmpty()) {
-                    val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
-                        TargetGender.WOMEN
-                    } else {
-                        TargetGender.MEN
-                    }
-                    val vidHint = latestLiveVideoAudioHint
-                    val vidVoiceFemale = if (vidHint.isFresh(nowMs) && vidHint.type == com.example.ai.AudioGenderHintType.LIKELY_FEMALE) vidHint.confidence else null
-                    val vidVoiceMale = if (vidHint.isFresh(nowMs) && vidHint.type == com.example.ai.AudioGenderHintType.LIKELY_MALE) vidHint.confidence else null
-                    val auditOutput = liveVideoUnifiedAuditEngine.evaluate(
-                        candidates = rawStrictFaces.mapIndexed { idx, r ->
-                            CandidateSignal(
-                                trackId = (r.trackingId ?: (300_000 + idx)).toString(),
-                                bounds = RectF(r.bounds),
-                                faceScore = 1f,
-                                femaleVisualScore = r.femaleConfidence,
-                                maleVisualScore = 1f - r.femaleConfidence,
-                                beardMustacheScore = r.beardMustacheScore,
-                                childScore = r.childScore,
-                                voiceFemaleScore = r.voiceFemaleScore ?: vidVoiceFemale,
-                                voiceMaleScore = r.voiceMaleScore ?: vidVoiceMale,
-                                timestampMs = nowMs
-                            )
-                        },
-                        selectedGender = selectedAuditGender,
-                        nowMs = nowMs
-                    )
-                    val vetoedIds = auditOutput.vetoedTrackIds
-                    if (vetoedIds.isNotEmpty()) {
-                        val vetoedIntIds = vetoedIds.mapNotNull { it.toIntOrNull() }.toHashSet()
-                        if (vetoedIntIds.isNotEmpty()) {
-                            liveVideoTracker.evictTracksByIds(vetoedIntIds)
-                        }
-                    }
-                    val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
-                    val kept = rawStrictFaces.filterIndexed { idx, r ->
-                        val tidStr = (r.trackingId ?: (300_000 + idx)).toString()
-                        if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
-                            true
-                        } else {
-                            vetoedLiveBounds.add(RectF(r.bounds))
-                            false
-                        }
-                    }
-                    liveVideoUnifiedAuditEngine.predictAt(nowMs)
-                    kept
-                } else {
-                    rawStrictFaces
-                }
                 val oppositeLiveGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
@@ -1871,12 +1761,12 @@ class GhaddViewModel(
                 val rejectedForLiveEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    (rawResult.rejectedFaceBounds + oppositeLiveBounds + vetoedLiveBounds).distinct()
+                    (rawResult.rejectedFaceBounds + oppositeLiveBounds).distinct()
                 }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
-                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds + vetoedLiveBounds).distinct()
+                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
                 }
                 val result = rawResult.copy(
                     faceRegions = strictFaces,
@@ -2127,16 +2017,6 @@ class GhaddViewModel(
                     targetHeight = frameBitmap.height
                 )
                 lastLiveInferMs = ((System.nanoTime() / 1_000_000L) - inferStart).coerceAtLeast(1L)
-                val videoEligibleCount = scaledResult.faceRegions.count { it.isLockedEligible }
-                val videoLockState = when {
-                    videoEligibleCount > 0 -> "LOCKED"
-                    detector.isReacquisitionSweepActive() -> "SEARCHING"
-                    else -> "IDLE"
-                }
-                Log.d(
-                    "GhaddPerf",
-                    "detectMs=$lastLiveInferMs queueDropped=${liveVideoQueueDroppedCount.get()} eligibleCount=$videoEligibleCount lockState=$videoLockState"
-                )
                 applyVideoDetection(scaledResult, isProvisional = false)
             } finally {
                 frameBitmap.recycle()

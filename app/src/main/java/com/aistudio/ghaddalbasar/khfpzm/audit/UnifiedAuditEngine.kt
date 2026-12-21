@@ -1,7 +1,6 @@
 package com.aistudio.ghaddalbasar.khfpzm.audit
 
 import android.graphics.RectF
-import android.util.Log
 import kotlin.math.max
 import kotlin.math.min
 
@@ -32,64 +31,33 @@ data class LockedTarget(
     val audioBoosted: Boolean
 )
 
-data class AuditOutput(
-    val activeTargets: List<LockedTarget>,
-    val vetoedTrackIds: Set<String>
-)
-
 /**
- * محرك تدقيق وربط صارم بالملي ثانية:
- * - فيتو فوري يزيل الهدف المخالف من locks ومن vetoedTrackIds ليحذفه الـ Renderer فوراً.
- * - قفل مستمر طوال وجود الهدف المطابق دون إسقاط دوري.
- * - تنبؤ حركي بالملي ثانية لتقليل تأخر العين.
+ * عقد التدقيق المستقر بدون طبقة فيتو أو سجلات إضافية:
+ * - يحافظ على استمرارية قفل الجلسة طوال وجود الهدف دون تقطيع.
+ * - يمنع فلتر الأطفال من إسقاط امرأة مطابقة أو هدف مقفول (Female-First).
+ * - يدعم التنبؤ الحركي السلس عبر predictBoundsAt / predictAt.
  */
 class UnifiedAuditEngine(
     private val gracePeriodMs: Long = 2600L,
-    private val motionAlpha: Float = 0.88f,
+    private val motionAlpha: Float = 0.86f,
     private val lookaheadSec: Float = 0.032f
 ) {
     private val locks = LinkedHashMap<String, LockedTarget>()
-    private var lastLogSignature: String? = null
 
     @Synchronized
     fun evaluate(
         candidates: List<CandidateSignal>,
         selectedGender: TargetGender,
         nowMs: Long
-    ): AuditOutput {
+    ): List<LockedTarget> {
         val seenIds = HashSet<String>(candidates.size)
-        val vetoedNow = LinkedHashSet<String>()
 
         for (signal in candidates) {
             seenIds.add(signal.trackId)
-
+            val existing = locks[signal.trackId]
             val voiceFemale = signal.voiceFemaleScore ?: 0f
             val voiceMale = signal.voiceMaleScore ?: 0f
 
-            val isOppositeVeto = isOppositeGenderVetoed(
-                selectedGender = selectedGender,
-                femaleVisualScore = signal.femaleVisualScore,
-                maleVisualScore = signal.maleVisualScore,
-                beardMustacheScore = signal.beardMustacheScore,
-                voiceFemaleScore = voiceFemale,
-                voiceMaleScore = voiceMale
-            )
-
-            if (isOppositeVeto) {
-                locks.remove(signal.trackId)
-                vetoedNow.add(signal.trackId)
-                logDecisionIfChanged(
-                    id = signal.trackId,
-                    veto = true,
-                    female = signal.femaleVisualScore,
-                    beard = signal.beardMustacheScore,
-                    voiceM = voiceMale,
-                    activeCount = locks.size
-                )
-                continue
-            }
-
-            val existing = locks[signal.trackId]
             val audioCue = when (selectedGender) {
                 TargetGender.WOMEN -> voiceFemale >= 0.58f && voiceMale < 0.50f
                 TargetGender.MEN -> voiceMale >= 0.58f && voiceFemale < 0.50f
@@ -101,7 +69,6 @@ class UnifiedAuditEngine(
             }
 
             val acceptThreshold = acceptThresholdFor(selectedGender)
-
             val childBlock = isHardChildBlocked(
                 childExclusionScore = signal.childScore,
                 targetAcceptanceScore = targetScore,
@@ -109,21 +76,15 @@ class UnifiedAuditEngine(
                 hasActiveSessionLock = existing != null
             )
 
-            val passesGate = !childBlock &&
-                (targetScore >= acceptThreshold || (existing != null && targetScore >= acceptThreshold - 0.14f))
-
-            if (!passesGate) {
-                existing?.let {
-                    locks.remove(signal.trackId)
-                    vetoedNow.add(signal.trackId)
-                }
-                continue
-            }
+            val passesGate = !childBlock && (
+                existing != null || targetScore >= acceptThreshold
+                )
+            if (!passesGate) continue
 
             val prevBounds = existing?.bounds ?: signal.bounds
             val dtSec = max(0.001f, (nowMs - (existing?.lastSeenMs ?: nowMs)) / 1000f)
-            val vx = ((signal.bounds.centerX() - prevBounds.centerX()) / dtSec) * 0.75f + (existing?.velocityX ?: 0f) * 0.25f
-            val vy = ((signal.bounds.centerY() - prevBounds.centerY()) / dtSec) * 0.75f + (existing?.velocityY ?: 0f) * 0.25f
+            val vx = ((signal.bounds.centerX() - prevBounds.centerX()) / dtSec) * 0.72f + (existing?.velocityX ?: 0f) * 0.28f
+            val vy = ((signal.bounds.centerY() - prevBounds.centerY()) / dtSec) * 0.72f + (existing?.velocityY ?: 0f) * 0.28f
 
             val predicted = RectF(
                 signal.bounds.left + vx * lookaheadSec,
@@ -149,41 +110,17 @@ class UnifiedAuditEngine(
                 lastSeenMs = nowMs,
                 audioBoosted = (existing?.audioBoosted == true) || audioCue
             )
-
-            logDecisionIfChanged(
-                id = signal.trackId,
-                veto = false,
-                female = signal.femaleVisualScore,
-                beard = signal.beardMustacheScore,
-                voiceM = voiceMale,
-                activeCount = locks.size
-            )
         }
 
         val iterator = locks.entries.iterator()
         while (iterator.hasNext()) {
-            val entry = iterator.next()
-            val target = entry.value
+            val target = iterator.next().value
             if (!seenIds.contains(target.trackId) && (nowMs - target.lastSeenMs) > gracePeriodMs) {
-                vetoedNow.add(target.trackId)
                 iterator.remove()
             }
         }
 
-        return AuditOutput(
-            activeTargets = locks.values.toList(),
-            vetoedTrackIds = vetoedNow
-        )
-    }
-
-    @Synchronized
-    fun evaluateAndPredict(
-        candidates: List<CandidateSignal>,
-        selectedGender: TargetGender,
-        nowMs: Long
-    ): AuditOutput {
-        val output = evaluate(candidates, selectedGender, nowMs)
-        return output.copy(activeTargets = predictAt(nowMs))
+        return locks.values.toList()
     }
 
     @Synchronized
@@ -208,35 +145,12 @@ class UnifiedAuditEngine(
     fun hasActiveLock(trackId: String): Boolean = locks.containsKey(trackId)
 
     @Synchronized
-    fun vetoTrack(trackId: String) {
+    fun evictTrack(trackId: String) {
         locks.remove(trackId)
     }
 
     @Synchronized
-    fun evictTrack(trackId: String) {
-        vetoTrack(trackId)
-    }
-
-    @Synchronized
     fun clear() = locks.clear()
-
-    private fun logDecisionIfChanged(
-        id: String,
-        veto: Boolean,
-        female: Float,
-        beard: Float,
-        voiceM: Float,
-        activeCount: Int
-    ) {
-        val sig = "$id|$veto|${(female * 10).toInt()}|${(beard * 10).toInt()}|${(voiceM * 10).toInt()}|$activeCount"
-        if (sig != lastLogSignature) {
-            lastLogSignature = sig
-            Log.d(
-                "GhaddAudit",
-                "id=$id veto=$veto f=${"%.2f".format(female)} b=${"%.2f".format(beard)} vm=${"%.2f".format(voiceM)} n=$activeCount"
-            )
-        }
-    }
 
     private fun lerp(start: Float, end: Float, alpha: Float): Float {
         val a = max(0f, min(1f, alpha))
@@ -248,32 +162,10 @@ class UnifiedAuditEngine(
         const val CHILD_BYPASS_MARGIN = 0.24f
         const val WOMEN_ACCEPT_THRESHOLD = 0.42f
         const val MEN_ACCEPT_THRESHOLD = 0.54f
-        const val BEARD_MUSTACHE_VETO_SCORE = 0.40f
 
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
             TargetGender.MEN -> MEN_ACCEPT_THRESHOLD
-        }
-
-        fun isOppositeGenderVetoed(
-            selectedGender: TargetGender,
-            femaleVisualScore: Float,
-            maleVisualScore: Float,
-            beardMustacheScore: Float = 0f,
-            voiceFemaleScore: Float = 0f,
-            voiceMaleScore: Float = 0f
-        ): Boolean = when (selectedGender) {
-            TargetGender.WOMEN -> {
-                val maleVisual = maleVisualScore >= 0.58f
-                val facialHair = beardMustacheScore >= BEARD_MUSTACHE_VETO_SCORE
-                val maleVoice = voiceMaleScore >= 0.62f && femaleVisualScore < 0.70f
-                (maleVisual || facialHair || maleVoice) && femaleVisualScore < 0.76f
-            }
-            TargetGender.MEN -> {
-                val femaleVisual = femaleVisualScore >= 0.62f
-                val femaleVoice = voiceFemaleScore >= 0.68f && maleVisualScore < 0.70f
-                (femaleVisual || femaleVoice) && maleVisualScore < 0.76f
-            }
         }
 
         fun isHardChildBlocked(
