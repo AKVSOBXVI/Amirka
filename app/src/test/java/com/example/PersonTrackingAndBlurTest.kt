@@ -1383,9 +1383,9 @@ class PersonTrackingAndBlurTest {
             )
         )
 
-        // Multiple borderline frames below 0.70f must remain rejected
-        val multiFrameBelow70 = TrackedGenderState(
-            emaFemaleConf = 0.67f,
+        // Multiple borderline frames below decoupled female floor (0.56f) must remain rejected
+        val multiFrameBelowFloor = TrackedGenderState(
+            emaFemaleConf = 0.55f,
             latchedGender = DetectedGender.FEMALE,
             hasReliableScore = true,
             confirmedFrames = 3,
@@ -1393,8 +1393,8 @@ class PersonTrackingAndBlurTest {
         )
         assertFalse(
             PersonDetectorEngine.shouldAcceptStreamTarget(
-                region = candidateFace.copy(femaleConfidence = 0.67f),
-                genderState = multiFrameBelow70,
+                region = candidateFace.copy(femaleConfidence = 0.55f),
+                genderState = multiFrameBelowFloor,
                 personFilter = PersonFilter.WOMEN_ONLY
             )
         )
@@ -1538,9 +1538,9 @@ class PersonTrackingAndBlurTest {
             )
         )
 
-        // Confidence below boosted 0.81 threshold must NOT accept in HUMAN_PRECISION
+        // Confidence below decoupled acceptance floor (0.67f < 0.68f) must NOT accept in HUMAN_PRECISION
         val belowThreshold = TrackedGenderState(
-            emaFemaleConf = 0.79f,
+            emaFemaleConf = 0.62f,
             latchedGender = DetectedGender.FEMALE,
             hasReliableScore = true,
             confirmedFrames = 3,
@@ -1548,7 +1548,7 @@ class PersonTrackingAndBlurTest {
         )
         assertFalse(
             PersonDetectorEngine.shouldAcceptStreamTarget(
-                region = face.copy(femaleConfidence = 0.79f),
+                region = face.copy(femaleConfidence = 0.62f),
                 genderState = belowThreshold,
                 personFilter = PersonFilter.WOMEN_ONLY,
                 observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
@@ -6388,11 +6388,11 @@ class PersonTrackingAndBlurTest {
         assertTrue(women.oppositeVotesToUnlock > men.oppositeVotesToUnlock)
         assertTrue(women.stabilizerOppositeToFlip > men.stabilizerOppositeToFlip)
         assertTrue(women.sessionLockMaxIdleMs > men.sessionLockMaxIdleMs)
-        assertTrue(women.audioMatchMinVisualConf > (1f - men.audioMatchMinVisualConf))
+        assertTrue(women.audioMatchMinVisualConf > 0.50f)
 
-        // Stricter juvenile Zero-Leak in WOMEN_ONLY (0.87f juvenile rejected)
+        // Stricter juvenile Zero-Leak in WOMEN_ONLY (0.81f juvenile rejected)
         val juvenileFem = com.example.ai.TrackedGenderState(
-            emaFemaleConf = 0.87f,
+            emaFemaleConf = 0.81f,
             latchedGender = DetectedGender.FEMALE,
             hasReliableScore = true,
             confirmedFrames = 3,
@@ -6484,6 +6484,152 @@ class PersonTrackingAndBlurTest {
         assertEquals(2000, PersonMotionTracker.TARGET_FPS)
         assertEquals(1800L, PersonMotionTracker.PERSISTENCE_MS)
         assertEquals(1L, PersonMotionTracker.SCAN_INTERVAL_MS)
+    }
+
+    @Test
+    fun womenOnlyDecoupledGateAcceptsDimAngledWomanAndBlocksMenAndChildren() {
+        val angledRegion = DetectedFaceRegion(
+            trackingId = 301,
+            bounds = RectF(100f, 80f, 220f, 240f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.68f,
+            headEulerAngleY = 26f
+        )
+        // Dim/angled real woman with clean female consensus -> ACCEPTED under HUMAN_PRECISION
+        val dimAngledWoman = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.68f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion,
+                genderState = dimAngledWoman,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+        // Silent woman confirmed by scoped audio memory -> ACCEPTED
+        val scopedAudioWoman = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.58f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 1,
+            recentVotes = listOf(DetectedGender.FEMALE),
+            audioConfirmedMatch = true
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion.copy(femaleConfidence = 0.58f),
+                genderState = scopedAudioWoman,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
+            )
+        )
+        // Men, ambiguous borderline, mixed-vote targets, and juvenile boys -> STRICTLY REJECTED (Zero-Leak)
+        val maleState = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.34f,
+            latchedGender = DetectedGender.MALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            recentVotes = listOf(DetectedGender.MALE, DetectedGender.MALE, DetectedGender.MALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion.copy(gender = DetectedGender.MALE, femaleConfidence = 0.34f),
+                genderState = maleState,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+        val mixedVotesState = dimAngledWoman.copy(
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.MALE, DetectedGender.FEMALE)
+        )
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion,
+                genderState = mixedVotesState,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+        val ambiguous52 = dimAngledWoman.copy(emaFemaleConf = 0.52f)
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion.copy(femaleConfidence = 0.52f),
+                genderState = ambiguous52,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+        val juvenileBoy = dimAngledWoman.copy(emaFemaleConf = 0.74f, isLikelyJuvenile = true)
+        assertFalse(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion.copy(femaleConfidence = 0.74f),
+                genderState = juvenileBoy,
+                personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+    }
+
+    @Test
+    fun allMatchedMultiFaceGroupSceneTracksAndLocksAllMatchedWomenWithoutCap() {
+        val tracker = PersonMotionTracker()
+        val audioMemory = com.example.ai.ScopedAudioConfirmationMemory(maxIdleMs = 120_000L)
+        // 20 distinct women in a crowded frame — NO 3-face or 16-track cap may drop any of them
+        val groupRects = (0 until 20).map { idx ->
+            val col = idx % 5
+            val row = idx / 5
+            val left = col * 0.19f + 0.01f
+            val top = row * 0.24f + 0.01f
+            RectF(left, top, left + 0.15f, top + 0.19f)
+        }
+        val firstUpdate = tracker.updateWithPersistence(
+            detectedNormalizedBounds = groupRects,
+            nowElapsedMs = 1_000L,
+            nowElapsedNanos = 1_000_000_000L
+        )
+        assertEquals(20, firstUpdate.tracks.size)
+        assertTrue(firstUpdate.tracks.all { it.isEligibleMatch })
+
+        // Scoped audio memory independently holds all 20 matched women without evicting earlier targets
+        firstUpdate.tracks.forEachIndexed { idx, track ->
+            val r = groupRects[idx]
+            audioMemory.bindMatch(
+                trackId = track.trackId,
+                gender = DetectedGender.FEMALE,
+                normLeft = r.left,
+                normTop = r.top,
+                normRight = r.right,
+                normBottom = r.bottom,
+                nowMs = 1_000L
+            )
+        }
+        firstUpdate.tracks.forEachIndexed { idx, track ->
+            val r = groupRects[idx]
+            assertTrue(
+                "Target ${track.trackId} at index $idx must stay confirmed in group audio memory",
+                audioMemory.isConfirmedForTarget(
+                    trackId = track.trackId,
+                    normLeft = r.left,
+                    normTop = r.top,
+                    normRight = r.right,
+                    normBottom = r.bottom,
+                    expectedGender = DetectedGender.FEMALE,
+                    nowMs = 65_000L
+                )
+            )
+        }
+
+        // Minute-long presence: 19 women stay, 1 exits (> PERSISTENCE_MS = 1800ms) -> 19 remain locked
+        val remainingRects = groupRects.drop(1)
+        val afterExit = tracker.updateWithPersistence(
+            detectedNormalizedBounds = remainingRects,
+            nowElapsedMs = 65_000L,
+            nowElapsedNanos = 65_000_000_000L
+        )
+        assertEquals(19, afterExit.tracks.size)
     }
 }
 

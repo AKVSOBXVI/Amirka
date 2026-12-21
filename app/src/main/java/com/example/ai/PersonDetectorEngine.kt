@@ -97,16 +97,16 @@ class PersonDetectorEngine(
         val timestampMs: Long
     )
 
-    private val genderTrackStates = object : LinkedHashMap<Int, TrackedGenderState>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, TrackedGenderState>?): Boolean = size > 64
+    private val genderTrackStates = object : LinkedHashMap<Int, TrackedGenderState>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, TrackedGenderState>?): Boolean = size > 160
     }
-    private val faceHumanCache = object : LinkedHashMap<Int, Boolean>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 64
+    private val faceHumanCache = object : LinkedHashMap<Int, Boolean>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 160
     }
-    private val faceAuxBiasCache = object : LinkedHashMap<Int, Float>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 64
+    private val faceAuxBiasCache = object : LinkedHashMap<Int, Float>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 160
     }
-    private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(24)
+    private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(96)
     private var streamScanSeq = 0
     private data class LockedFilterEntry(
         val trackId: Int,
@@ -175,7 +175,10 @@ class PersonDetectorEngine(
                     lastSeenMs = nowMs,
                     sessionLocked = existingLocked || sessionLocked
                 )
-                while (lockedFilterTracks.size > 16) {
+                if (lockedFilterTracks.size > 128) {
+                    pruneExpiredLockedTracks(nowMs)
+                }
+                while (lockedFilterTracks.size > 128) {
                     val oldest = lockedFilterTracks.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
                     lockedFilterTracks.remove(oldest)
                 }
@@ -663,13 +666,18 @@ class PersonDetectorEngine(
                     PersonFilter.MEN_ONLY -> DetectedGender.MALE
                     PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
                 }
+                val femaleLockFloor = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
                 val hasVerifiedLockUnderOverlay = prevGenderState != null &&
                     (((prevGenderState.isIdentityLocked || prevGenderState.audioConfirmedMatch) &&
                         prevGenderState.confirmedFrames >= 1 &&
                         prevGenderState.latchedGender == expectedFilterGender) ||
                         (prevGenderState.confirmedFrames >= minLockedFrames &&
                             prevGenderState.latchedGender != DetectedGender.UNKNOWN &&
-                            (prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                            ((personFilter == PersonFilter.WOMEN_ONLY &&
+                                prevGenderState.latchedGender == DetectedGender.FEMALE &&
+                                prevGenderState.emaFemaleConf >= femaleLockFloor &&
+                                prevGenderState.recentVotes.none { it == DetectedGender.MALE }) ||
+                                prevGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
                                 prevGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))) ||
                         (isHardLockedCandidate && prevGenderState.confirmedFrames >= 1 &&
                             prevGenderState.latchedGender == expectedFilterGender))
@@ -824,8 +832,8 @@ class PersonDetectorEngine(
                                     val calibratedConf = avFusion.boostedFemaleConf
                                     val isJuvenileBlocked = avFusion.suppressChildAmbiguity
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
-                                        rawPrediction.lowerFaceMaleCueScore >= 0.28f &&
-                                        calibratedConf < 0.85f
+                                        rawPrediction.lowerFaceMaleCueScore >= 0.46f &&
+                                        calibratedConf < 0.72f
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
                                         clearMaleCueBlock ||
@@ -940,11 +948,17 @@ class PersonDetectorEngine(
                                     }
 
                                     if (streamMode && trackingId != null && nextGenderState != null) {
+                                        val femaleLockMin = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
+                                        val cleanFemaleLock = personFilter == PersonFilter.WOMEN_ONLY &&
+                                            nextGenderState.latchedGender == DetectedGender.FEMALE &&
+                                            nextGenderState.emaFemaleConf >= femaleLockMin &&
+                                            nextGenderState.recentVotes.none { it == DetectedGender.MALE }
                                         val lockedNow = !isJuvenileBlocked && (
                                             avForceLock || (
                                                 nextGenderState.confirmedFrames >= minLockedFrames &&
                                                     nextGenderState.latchedGender != DetectedGender.UNKNOWN &&
-                                                    (nextGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
+                                                    (cleanFemaleLock ||
+                                                        nextGenderState.emaFemaleConf >= maxOf(0.74f, minFemConf) ||
                                                         nextGenderState.emaFemaleConf <= minOf(0.26f, maxFemForMale))
                                                 )
                                             )
@@ -1020,7 +1034,7 @@ class PersonDetectorEngine(
                             confidenceThreshold = confidenceThreshold
                         )
                     } else {
-                        val singleFemMin = (minFemConf - 0.08f).coerceIn(0.64f, 0.70f)
+                        val singleFemMin = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
                         val singleMaleMax = (maxFemForMale + 0.08f).coerceIn(0.30f, 0.36f)
                         val isSingleImageConfident = when (personFilter) {
                             PersonFilter.WOMEN_ONLY -> resolvedRegion.femaleConfidence >= singleFemMin
@@ -1035,7 +1049,13 @@ class PersonDetectorEngine(
                             ) != DetectedGender.UNKNOWN
                     }
                     if (accepted) {
+                        val effectiveAcceptedConf = when (personFilter) {
+                            PersonFilter.WOMEN_ONLY -> maxOf(resolvedRegion.femaleConfidence, minFemConf)
+                            PersonFilter.MEN_ONLY -> minOf(resolvedRegion.femaleConfidence, maxFemForMale)
+                            PersonFilter.WOMEN_AND_MEN -> resolvedRegion.femaleConfidence
+                        }
                         val matchedRegion = resolvedRegion.copy(
+                            femaleConfidence = effectiveAcceptedConf,
                             matchState = TrackMatchState.MATCHED_LOCKED,
                             isEligibleMatch = true
                         )
@@ -1767,7 +1787,7 @@ class PersonDetectorEngine(
             candidates
         }
 
-        for (i in 0 until min(orderedCandidates.size, 3)) {
+        for (i in orderedCandidates.indices) {
             val baseRegion = orderedCandidates[i].region
             val tid = baseRegion.trackingId
             val cachedHuman = tid?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
@@ -2072,7 +2092,6 @@ class PersonDetectorEngine(
         val bw = bitmap.width
         val bh = bitmap.height
         if (bw < 160 || bh < 160) return
-        if (streamMode && candidates.size > 3) return
 
         val tileNormRects = if (streamMode) {
             if (candidates.isEmpty()) {
@@ -2173,10 +2192,6 @@ class PersonDetectorEngine(
                 if (inferTile !== cropped && !inferTile.isRecycled) inferTile.recycle()
                 if (!cropped.isRecycled) cropped.recycle()
             }
-            if (streamMode && candidates.isNotEmpty()) {
-                // Once the empty-frame primary tile recovers a medium/distant target, skip secondary band
-                if (tileNormRects.size > 1 && normTile.top < 0.10f) break
-            }
         }
     }
 
@@ -2190,7 +2205,7 @@ class PersonDetectorEngine(
         val bw = bitmap.width.toFloat()
         val bh = bitmap.height.toFloat()
         val targetCropSide = if (!streamMode) 288 else 224
-        val maxRefinements = if (streamMode) 3 else candidates.size
+        val maxRefinements = candidates.size
         var refinedCount = 0
 
         for (i in candidates.indices) {
@@ -2279,7 +2294,6 @@ class PersonDetectorEngine(
 
         var rescuedCount = 0
         for (occ in occludedNormalizedRegions) {
-            if (rescuedCount >= 2) break
             val occPx = RectF(
                 (occ.left * bw).coerceIn(0f, bw),
                 (occ.top * bh).coerceIn(0f, bh),
@@ -2571,7 +2585,7 @@ class PersonDetectorEngine(
                 recentSpatialStates[existingIdx] = snap
                 return
             }
-            if (recentSpatialStates.size >= 24) {
+            if (recentSpatialStates.size >= 96) {
                 recentSpatialStates.removeFirst()
             }
             recentSpatialStates.addLast(snap)
@@ -2994,12 +3008,12 @@ class PersonDetectorEngine(
             ) {
                 return false
             }
-            if (!landmarksCoherent && calibratedConf in 0.22f..0.78f) {
+            if (!landmarksCoherent && calibratedConf in 0.26f..0.62f) {
                 return true
             }
-            val strongDirectionalScore = calibratedConf >= 0.74f || calibratedConf <= 0.26f
+            val strongDirectionalScore = calibratedConf >= 0.72f || calibratedConf <= 0.28f
             return (!rawPrediction.detailQualityOk || rawPrediction.lightingSkewed) &&
-                calibratedConf in 0.32f..0.68f &&
+                calibratedConf in 0.36f..0.60f &&
                 !strongDirectionalScore
         }
 
@@ -3056,6 +3070,7 @@ class PersonDetectorEngine(
                     val womenProfile = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
                         com.example.shared.SharedPersonFilter.WOMEN_ONLY
                     )
+                    val femaleAcceptFloor = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
                     val lockedFemaleHold = (state.isIdentityLocked || state.audioConfirmedMatch) &&
                         state.latchedGender == DetectedGender.FEMALE &&
                         state.confirmedFrames >= 1 &&
@@ -3063,11 +3078,26 @@ class PersonDetectorEngine(
                             femaleVotes <= 1 &&
                             state.emaFemaleConf <= womenProfile.unlockEmaLimit)
                     if (lockedFemaleHold) return true
+                    // Scoped audio memory fallback: strictly target-bound, zero male votes
                     if (state.audioConfirmedMatch &&
                         state.latchedGender == DetectedGender.FEMALE &&
-                        state.emaFemaleConf >= maxOf(0.70f, minFemConf) &&
+                        state.emaFemaleConf >= 0.56f &&
                         maleVotes == 0
                     ) return true
+                    // Decoupled visual fallback for dim/angled/silent real women:
+                    // only activates when Zero-Leak exclusions (child/ambiguity + maleVotes == 0) are clean.
+                    val cleanFemaleIdentity = maleVotes == 0 &&
+                        (state.latchedGender == DetectedGender.FEMALE || strictGender == DetectedGender.FEMALE) &&
+                        state.emaFemaleConf >= femaleAcceptFloor
+                    val decoupledFallbackAccepted = cleanFemaleIdentity && when (observationLevel) {
+                        AiObservationLevel.HUMAN_PRECISION ->
+                            state.confirmedFrames >= 3 && femaleVotes >= 3
+                        AiObservationLevel.BALANCED_AUDIT ->
+                            state.confirmedFrames >= 2 && femaleVotes >= 2
+                        AiObservationLevel.FAST_RESPONSE ->
+                            state.confirmedFrames >= 1
+                    }
+                    if (decoupledFallbackAccepted) return true
                     if (strictGender != DetectedGender.FEMALE) return false
                     when (observationLevel) {
                         AiObservationLevel.HUMAN_PRECISION -> {

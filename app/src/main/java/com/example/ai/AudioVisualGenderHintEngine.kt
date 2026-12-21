@@ -255,7 +255,7 @@ class ScopedAudioConfirmationMemory(
             confirmedAtMs = existing?.confirmedAtMs ?: nowMs,
             lastSeenMs = nowMs
         )
-        while (bindingsByTrackId.size > 16) {
+        while (bindingsByTrackId.size > 128) {
             val oldest = bindingsByTrackId.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
             bindingsByTrackId.remove(oldest)
         }

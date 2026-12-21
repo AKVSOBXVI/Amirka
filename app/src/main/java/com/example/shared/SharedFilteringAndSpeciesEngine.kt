@@ -48,9 +48,9 @@ object SharedStrictFilterEngine {
     fun resolveAsymmetricAuditProfile(personFilter: SharedPersonFilter): AsymmetricAuditProfile =
         when (personFilter) {
             SharedPersonFilter.WOMEN_ONLY -> AsymmetricAuditProfile(
-                audioMatchMinVisualConf = 0.60f,
-                audioForceLockThreshold = 0.76f,
-                juvenileStrictBound = 0.89f,
+                audioMatchMinVisualConf = 0.53f,
+                audioForceLockThreshold = 0.64f,
+                juvenileStrictBound = 0.84f,
                 oppositeVotesToUnlock = 7,
                 unlockEmaLimit = 0.24f,
                 stabilizerOppositeToFlip = 6,
@@ -183,7 +183,7 @@ class SharedTemporalGenderStabilizer(
         }
         val resolvedKey = bestKey ?: "sp_${nextSpatialSeq++}_$indexFallback"
         lastBoundsByKey[resolvedKey] = b
-        if (lastBoundsByKey.size > 48) {
+        if (lastBoundsByKey.size > 160) {
             val staleKey = lastBoundsByKey.keys.firstOrNull { it != resolvedKey }
             if (staleKey != null) {
                 lastBoundsByKey.remove(staleKey)
