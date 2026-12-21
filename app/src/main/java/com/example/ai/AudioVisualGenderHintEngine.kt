@@ -353,7 +353,7 @@ class ScopedAudioConfirmationMemory(
     }
 
     companion object {
-        const val DEFAULT_SESSION_AUDIO_MEMORY_MS = 120_000L
+        const val DEFAULT_SESSION_AUDIO_MEMORY_MS = Long.MAX_VALUE / 4L
     }
 }
 

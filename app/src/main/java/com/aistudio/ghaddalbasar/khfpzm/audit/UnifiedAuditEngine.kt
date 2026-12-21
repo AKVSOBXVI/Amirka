@@ -32,14 +32,14 @@ data class LockedTarget(
 )
 
 /**
- * عقد التدقيق المستقر بدون طبقة فيتو أو سجلات إضافية:
- * - يحافظ على استمرارية قفل الجلسة طوال وجود الهدف دون تقطيع.
+ * محرك تدقيق صارم وقفل جلسة دائم بدون سجلات تشخيصية أو تعارض مع الـ Renderer:
+ * - يستبعد الفئة المعاكسة (اللحية/الشوارب أو الصوت الذكوري الموثّق مع ملامح غير أنثوية) عند الدخول للقفل.
  * - يمنع فلتر الأطفال من إسقاط امرأة مطابقة أو هدف مقفول (Female-First).
- * - يدعم التنبؤ الحركي السلس عبر predictBoundsAt / predictAt.
+ * - يُبقي القفل دائماً طوال وجود الهدف دون أي مؤقت إسقاط دوري، ولا يحذفه إلا بعد غياب فعلي يتجاوز gracePeriodMs.
  */
 class UnifiedAuditEngine(
     private val gracePeriodMs: Long = 2600L,
-    private val motionAlpha: Float = 0.86f,
+    private val motionAlpha: Float = 0.88f,
     private val lookaheadSec: Float = 0.032f
 ) {
     private val locks = LinkedHashMap<String, LockedTarget>()
@@ -57,6 +57,20 @@ class UnifiedAuditEngine(
             val existing = locks[signal.trackId]
             val voiceFemale = signal.voiceFemaleScore ?: 0f
             val voiceMale = signal.voiceMaleScore ?: 0f
+
+            // Strict Zero-Leak entry gate for unlocked candidates:
+            // never blocks an already-locked woman due to transient lighting, angle, or background voiceover.
+            if (existing == null) {
+                val blockedAsOpposite = isOppositeEntryBlocked(
+                    selectedGender = selectedGender,
+                    femaleVisualScore = signal.femaleVisualScore,
+                    maleVisualScore = signal.maleVisualScore,
+                    beardMustacheScore = signal.beardMustacheScore,
+                    voiceFemaleScore = voiceFemale,
+                    voiceMaleScore = voiceMale
+                )
+                if (blockedAsOpposite) continue
+            }
 
             val audioCue = when (selectedGender) {
                 TargetGender.WOMEN -> voiceFemale >= 0.58f && voiceMale < 0.50f
@@ -76,15 +90,13 @@ class UnifiedAuditEngine(
                 hasActiveSessionLock = existing != null
             )
 
-            val passesGate = !childBlock && (
-                existing != null || targetScore >= acceptThreshold
-                )
+            val passesGate = !childBlock && (existing != null || targetScore >= acceptThreshold)
             if (!passesGate) continue
 
             val prevBounds = existing?.bounds ?: signal.bounds
             val dtSec = max(0.001f, (nowMs - (existing?.lastSeenMs ?: nowMs)) / 1000f)
-            val vx = ((signal.bounds.centerX() - prevBounds.centerX()) / dtSec) * 0.72f + (existing?.velocityX ?: 0f) * 0.28f
-            val vy = ((signal.bounds.centerY() - prevBounds.centerY()) / dtSec) * 0.72f + (existing?.velocityY ?: 0f) * 0.28f
+            val vx = ((signal.bounds.centerX() - prevBounds.centerX()) / dtSec) * 0.75f + (existing?.velocityX ?: 0f) * 0.25f
+            val vy = ((signal.bounds.centerY() - prevBounds.centerY()) / dtSec) * 0.75f + (existing?.velocityY ?: 0f) * 0.25f
 
             val predicted = RectF(
                 signal.bounds.left + vx * lookaheadSec,
@@ -162,10 +174,32 @@ class UnifiedAuditEngine(
         const val CHILD_BYPASS_MARGIN = 0.24f
         const val WOMEN_ACCEPT_THRESHOLD = 0.42f
         const val MEN_ACCEPT_THRESHOLD = 0.54f
+        const val BEARD_MUSTACHE_ENTRY_BLOCK = 0.40f
 
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
             TargetGender.MEN -> MEN_ACCEPT_THRESHOLD
+        }
+
+        fun isOppositeEntryBlocked(
+            selectedGender: TargetGender,
+            femaleVisualScore: Float,
+            maleVisualScore: Float,
+            beardMustacheScore: Float = 0f,
+            voiceFemaleScore: Float = 0f,
+            voiceMaleScore: Float = 0f
+        ): Boolean = when (selectedGender) {
+            TargetGender.WOMEN -> {
+                val maleVisual = maleVisualScore >= 0.62f && femaleVisualScore < 0.70f
+                val facialHair = beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK && femaleVisualScore < 0.78f
+                val beardAndVoice = beardMustacheScore >= 0.30f && voiceMaleScore >= 0.62f && femaleVisualScore < 0.78f
+                maleVisual || facialHair || beardAndVoice
+            }
+            TargetGender.MEN -> {
+                val femaleVisual = femaleVisualScore >= 0.65f && maleVisualScore < 0.70f
+                val femaleVisualAndVoice = femaleVisualScore >= 0.56f && voiceFemaleScore >= 0.65f && maleVisualScore < 0.70f
+                femaleVisual || femaleVisualAndVoice
+            }
         }
 
         fun isHardChildBlocked(

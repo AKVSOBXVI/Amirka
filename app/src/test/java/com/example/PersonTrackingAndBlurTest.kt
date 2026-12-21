@@ -6707,13 +6707,29 @@ class PersonTrackingAndBlurTest {
             childScore = 0.05f,
             timestampMs = 1_000L
         )
+        // 3b. Bearded & male-voiced man with borderline visual score (0.50f) -> STRICTLY BLOCKED
+        val beardedManSignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
+            trackId = "m2",
+            bounds = RectF(0.80f, 0.12f, 0.96f, 0.46f),
+            faceScore = 0.96f,
+            femaleVisualScore = 0.50f,
+            maleVisualScore = 0.48f,
+            beardMustacheScore = 0.45f,
+            voiceMaleScore = 0.75f,
+            timestampMs = 1_000L
+        )
 
         val initialLocks = engine.evaluate(
-            candidates = listOf(womanSignal, boySignal, manSignal),
+            candidates = listOf(womanSignal, boySignal, manSignal, beardedManSignal),
             selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
             nowMs = 1_000L
         )
         assertEquals(listOf("w1"), initialLocks.map { it.trackId })
+        assertTrue(
+            com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
+                com.example.shared.SharedPersonFilter.WOMEN_ONLY
+            ).sessionLockMaxIdleMs > 86_400_000L
+        )
 
         // 4. Active SessionLock on w1 survives >60s continuously without extra veto cuts or childScore flicker
         val heldAfterMinute = engine.evaluate(

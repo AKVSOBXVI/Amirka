@@ -648,9 +648,13 @@ class PersonDetectorEngine(
                     trackingId != null &&
                     (matchedLockedEntry?.trackId == trackingId ||
                         (prevLockedTrackId != null && trackingId == prevLockedTrackId))
+                val ownTrackHasBeardBlock = personFilter == PersonFilter.WOMEN_ONLY &&
+                    ownBeardScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK &&
+                    (ownTrackGenderState?.emaFemaleConf ?: 0f) < 0.78f
                 val matchesHardLockByOverlap = streamMode &&
                     personFilter != PersonFilter.WOMEN_AND_MEN &&
                     !ownTrackIsOpposite &&
+                    !ownTrackHasBeardBlock &&
                     ownTrackGenderState == null &&
                     prevLockedBounds != null &&
                     (RectF.intersects(prevLockedBounds, normRect) ||
@@ -897,9 +901,16 @@ class PersonDetectorEngine(
                                             hasActiveSessionLock = false
                                         )
                                     }
-                                    val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
-                                        rawPrediction.lowerFaceMaleCueScore >= 0.46f &&
-                                        calibratedConf < 0.72f
+                                    val freshVoiceFemale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else 0f
+                                    val freshVoiceMale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else 0f
+                                    val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY && (
+                                        (rawPrediction.lowerFaceMaleCueScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK && calibratedConf < 0.78f) ||
+                                            (rawPrediction.lowerFaceMaleCueScore >= 0.30f && freshVoiceMale >= 0.62f && calibratedConf < 0.78f)
+                                        )
+                                    val clearFemaleCueBlock = personFilter == PersonFilter.MEN_ONLY &&
+                                        calibratedConf >= 0.56f &&
+                                        freshVoiceFemale >= 0.65f &&
+                                        (1f - calibratedConf) < 0.70f
 
                                     regionBeardScore = rawPrediction.lowerFaceMaleCueScore
                                     regionChildScore = childExclusionScore
@@ -911,6 +922,7 @@ class PersonDetectorEngine(
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
                                         clearMaleCueBlock ||
+                                        clearFemaleCueBlock ||
                                         shouldSuppressLowQualityLock(
                                             streamMode = streamMode,
                                             aiObservationLevel = aiObservationLevel,
@@ -3007,8 +3019,8 @@ class PersonDetectorEngine(
         const val FAST_SCAN_MAX_SIDE_PX = 320
         const val REACQUISITION_WINDOW_MS = 1000L
         const val REACQUISITION_MAX_SIDE_PX = 288
-        const val SESSION_LOCK_MAX_IDLE_MS = 120_000L
-        private const val SPATIAL_SNAPSHOT_TTL_MS = 120_000L
+        const val SESSION_LOCK_MAX_IDLE_MS = Long.MAX_VALUE / 4L
+        private const val SPATIAL_SNAPSHOT_TTL_MS = Long.MAX_VALUE / 4L
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"

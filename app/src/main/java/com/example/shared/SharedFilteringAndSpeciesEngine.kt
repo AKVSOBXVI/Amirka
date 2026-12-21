@@ -51,19 +51,19 @@ object SharedStrictFilterEngine {
                 audioMatchMinVisualConf = 0.53f,
                 audioForceLockThreshold = 0.64f,
                 juvenileStrictBound = 0.84f,
-                oppositeVotesToUnlock = 7,
-                unlockEmaLimit = 0.24f,
-                stabilizerOppositeToFlip = 6,
-                sessionLockMaxIdleMs = 120_000L
+                oppositeVotesToUnlock = 8,
+                unlockEmaLimit = 0.22f,
+                stabilizerOppositeToFlip = 7,
+                sessionLockMaxIdleMs = Long.MAX_VALUE / 4L
             )
             SharedPersonFilter.MEN_ONLY -> AsymmetricAuditProfile(
                 audioMatchMinVisualConf = 0.42f,
                 audioForceLockThreshold = 0.26f,
                 juvenileStrictBound = 0.13f,
-                oppositeVotesToUnlock = 6,
-                unlockEmaLimit = 0.76f,
-                stabilizerOppositeToFlip = 4,
-                sessionLockMaxIdleMs = 60_000L
+                oppositeVotesToUnlock = 7,
+                unlockEmaLimit = 0.78f,
+                stabilizerOppositeToFlip = 5,
+                sessionLockMaxIdleMs = Long.MAX_VALUE / 8L
             )
             SharedPersonFilter.WOMEN_AND_MEN -> AsymmetricAuditProfile(
                 audioMatchMinVisualConf = 0.50f,
@@ -72,7 +72,7 @@ object SharedStrictFilterEngine {
                 oppositeVotesToUnlock = 6,
                 unlockEmaLimit = 0.50f,
                 stabilizerOppositeToFlip = 5,
-                sessionLockMaxIdleMs = 60_000L
+                sessionLockMaxIdleMs = Long.MAX_VALUE / 8L
             )
         }
 
@@ -209,9 +209,9 @@ class SharedTemporalGenderStabilizer(
 
         val stabilizedGender = when {
             locked == SharedGender.FEMALE -> {
-                // Asymmetric SessionLock retention: locked FEMALE requires stronger sustained consensus
-                // to flip than MALE, preventing 2-4s drops during minute-long videos.
-                if (maleCount >= 6 && femaleCount <= 1) {
+                // Permanent SessionLock retention: locked FEMALE requires overwhelming sustained consensus
+                // to flip, preventing any 2-5s drops during long videos.
+                if (maleCount >= 7 && femaleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.MALE
                     SharedGender.MALE
                 } else {
@@ -219,7 +219,7 @@ class SharedTemporalGenderStabilizer(
                 }
             }
             locked == SharedGender.MALE -> {
-                if (femaleCount >= 4 && maleCount <= 1) {
+                if (femaleCount >= 5 && maleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.FEMALE
                     SharedGender.FEMALE
                 } else {
