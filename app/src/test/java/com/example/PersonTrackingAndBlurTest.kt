@@ -6376,6 +6376,115 @@ class PersonTrackingAndBlurTest {
             afterMove.bounds.left >= 0.31f
         )
     }
+
+    @Test
+    fun asymmetricPrecisionMakesWomenModeStricterAndLongerLockedThanMenMode() {
+        val women = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
+            com.example.shared.SharedPersonFilter.WOMEN_ONLY
+        )
+        val men = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
+            com.example.shared.SharedPersonFilter.MEN_ONLY
+        )
+        assertTrue(women.oppositeVotesToUnlock > men.oppositeVotesToUnlock)
+        assertTrue(women.stabilizerOppositeToFlip > men.stabilizerOppositeToFlip)
+        assertTrue(women.sessionLockMaxIdleMs > men.sessionLockMaxIdleMs)
+        assertTrue(women.audioMatchMinVisualConf > (1f - men.audioMatchMinVisualConf))
+
+        // Stricter juvenile Zero-Leak in WOMEN_ONLY (0.87f juvenile rejected)
+        val juvenileFem = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.87f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 3,
+            isLikelyJuvenile = true
+        )
+        assertTrue(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(juvenileFem, PersonFilter.WOMEN_ONLY))
+
+        // Minute-long SessionLock: woman stays locked across >60s & resists 6 transient opposite noise votes
+        val lockedWoman = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.85f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 12,
+            lastClassifiedAtMs = 65_000L,
+            recentVotes = listOf(
+                DetectedGender.FEMALE,
+                DetectedGender.MALE, DetectedGender.MALE, DetectedGender.MALE,
+                DetectedGender.MALE, DetectedGender.MALE, DetectedGender.MALE
+            ),
+            firstSeenAtMs = 1_000L,
+            isIdentityLocked = true,
+            audioConfirmedMatch = true
+        )
+        val womanRegion = DetectedFaceRegion(
+            trackingId = 42,
+            bounds = RectF(120f, 90f, 260f, 270f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.85f
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = womanRegion,
+                genderState = lockedWoman,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION
+            )
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldSkipReinterrogationForLockedIdentity(
+                streamMode = true,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                cachedHuman = true,
+                genderState = lockedWoman,
+                hasVerifiedLockUnderOverlay = true,
+                minLockedFrames = 3
+            )
+        )
+    }
+
+    @Test
+    fun scopedAudioConfirmationMemoryBindsStrictlyToConfirmedTargetOnly() {
+        val memory = com.example.ai.ScopedAudioConfirmationMemory(maxIdleMs = 120_000L)
+        // Bind female voice confirmation strictly to Target A (trackId = 10, left side)
+        memory.bindMatch(
+            trackId = 10,
+            gender = DetectedGender.FEMALE,
+            normLeft = 0.10f,
+            normTop = 0.20f,
+            normRight = 0.28f,
+            normBottom = 0.50f,
+            nowMs = 1_000L
+        )
+        // Target A remains confirmed even 70 seconds later during audio silence/change
+        assertTrue(
+            memory.isConfirmedForTarget(
+                trackId = 10,
+                normLeft = 0.12f,
+                normTop = 0.21f,
+                normRight = 0.30f,
+                normBottom = 0.51f,
+                expectedGender = DetectedGender.FEMALE,
+                nowMs = 71_000L
+            )
+        )
+        // Bystander B (trackId = 20, right side) MUST NOT inherit Target A's scoped voice boost
+        assertFalse(
+            memory.isConfirmedForTarget(
+                trackId = 20,
+                normLeft = 0.65f,
+                normTop = 0.20f,
+                normRight = 0.85f,
+                normBottom = 0.50f,
+                expectedGender = DetectedGender.FEMALE,
+                nowMs = 71_000L
+            )
+        )
+        // Verify millisecond cadence & core constants remain intact
+        assertEquals(2000, PersonMotionTracker.SCAN_RATE_HZ)
+        assertEquals(2000, PersonMotionTracker.TARGET_FPS)
+        assertEquals(1800L, PersonMotionTracker.PERSISTENCE_MS)
+        assertEquals(1L, PersonMotionTracker.SCAN_INTERVAL_MS)
+    }
 }
 
 

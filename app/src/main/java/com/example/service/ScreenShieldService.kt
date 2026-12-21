@@ -878,6 +878,7 @@ class ScreenShieldService : Service() {
             var lastUiPushMs = 0L
             var lastUiPushedNorm: List<RectF> = emptyList()
             var lastMlDispatchMs = 0L
+            var consecutiveSceneCutFrames = 0
 
             try {
                 while (isActive) {
@@ -946,7 +947,18 @@ class ScreenShieldService : Service() {
                             diff.backgroundScrollDelta >= 12f ||
                             diff.regionVisualChanges.any { it }
 
-                        if (isFullSceneCut && hasActiveDetections) {
+                        val confirmedFullSceneCut = if (isFullSceneCut) {
+                            consecutiveSceneCutFrames++
+                            !hasActiveDetections || consecutiveSceneCutFrames >= 2
+                        } else {
+                            consecutiveSceneCutFrames = 0
+                            false
+                        }
+                        if (isFullSceneCut && !confirmedFullSceneCut) {
+                            dispatchedSceneChange = SceneChangeType.MOTION
+                        }
+                        if (confirmedFullSceneCut && hasActiveDetections) {
+                            consecutiveSceneCutFrames = 0
                             motionTracker.reset()
                             haloTracker.reset()
                             genderStabilizer.clear()

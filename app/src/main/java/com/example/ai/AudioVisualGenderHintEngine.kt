@@ -131,17 +131,25 @@ object AudioVisualFusionEngine {
             .coerceAtMost(MAX_AUDIO_BOOST)
         val isSingleSpeakerScene = frameHumanCount <= 1
 
+        val profile = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
+            when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> com.example.shared.SharedPersonFilter.WOMEN_ONLY
+                PersonFilter.MEN_ONLY -> com.example.shared.SharedPersonFilter.MEN_ONLY
+                PersonFilter.WOMEN_AND_MEN -> com.example.shared.SharedPersonFilter.WOMEN_AND_MEN
+            }
+        )
+
         return when (personFilter) {
             PersonFilter.WOMEN_ONLY -> {
                 when {
                     audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
                         !isLikelyJuvenile &&
-                        baseConf >= 0.56f -> {
+                        baseConf >= profile.audioMatchMinVisualConf -> {
                         val boosted = (baseConf + scaledBoost).coerceIn(0f, 1f)
                         AudioVisualFusionResult(
                             boostedFemaleConf = boosted,
                             audioConfirmedMatch = true,
-                            shouldForceIdentityLock = boosted >= 0.73f,
+                            shouldForceIdentityLock = boosted >= profile.audioForceLockThreshold,
                             suppressChildAmbiguity = false,
                             appliedBoostDelta = boosted - baseConf,
                             audioConflictDampened = false
@@ -165,12 +173,12 @@ object AudioVisualFusionEngine {
                 when {
                     audioHint.type == AudioGenderHintType.LIKELY_MALE &&
                         !isLikelyJuvenile &&
-                        baseConf <= 0.44f -> {
+                        baseConf <= profile.audioMatchMinVisualConf -> {
                         val boosted = (baseConf - scaledBoost).coerceIn(0f, 1f)
                         AudioVisualFusionResult(
                             boostedFemaleConf = boosted,
                             audioConfirmedMatch = true,
-                            shouldForceIdentityLock = boosted <= 0.27f,
+                            shouldForceIdentityLock = boosted <= profile.audioForceLockThreshold,
                             suppressChildAmbiguity = false,
                             appliedBoostDelta = boosted - baseConf,
                             audioConflictDampened = false
@@ -199,6 +207,137 @@ object AudioVisualFusionEngine {
                 audioConflictDampened = false
             )
         }
+    }
+}
+
+/**
+ * Scoped Audio Confirmation Memory: binds a voice gender confirmation strictly to the exact
+ * visual target track that matched it during the session — NEVER generalizing or broadcasting
+ * the boost onto bystanders, and NEVER dropping the confirmed target's lock when audio goes
+ * silent or switches to an opposite voice.
+ */
+class ScopedAudioConfirmationMemory(
+    private val maxIdleMs: Long = DEFAULT_SESSION_AUDIO_MEMORY_MS
+) {
+    data class ScopedAudioBinding(
+        val trackId: Int,
+        val gender: DetectedGender,
+        val centerX: Float,
+        val centerY: Float,
+        val width: Float,
+        val height: Float,
+        val confirmedAtMs: Long,
+        val lastSeenMs: Long
+    )
+
+    private val bindingsByTrackId = LinkedHashMap<Int, ScopedAudioBinding>()
+
+    @Synchronized
+    fun bindMatch(
+        trackId: Int,
+        gender: DetectedGender,
+        normLeft: Float,
+        normTop: Float,
+        normRight: Float,
+        normBottom: Float,
+        nowMs: Long
+    ) {
+        if (gender == DetectedGender.UNKNOWN) return
+        pruneExpiredLocked(nowMs)
+        val existing = bindingsByTrackId[trackId]
+        bindingsByTrackId[trackId] = ScopedAudioBinding(
+            trackId = trackId,
+            gender = gender,
+            centerX = (normLeft + normRight) * 0.5f,
+            centerY = (normTop + normBottom) * 0.5f,
+            width = (normRight - normLeft).coerceAtLeast(0.01f),
+            height = (normBottom - normTop).coerceAtLeast(0.01f),
+            confirmedAtMs = existing?.confirmedAtMs ?: nowMs,
+            lastSeenMs = nowMs
+        )
+        while (bindingsByTrackId.size > 16) {
+            val oldest = bindingsByTrackId.entries.minByOrNull { it.value.lastSeenMs }?.key ?: break
+            bindingsByTrackId.remove(oldest)
+        }
+    }
+
+    @Synchronized
+    fun isConfirmedForTarget(
+        trackId: Int?,
+        normLeft: Float,
+        normTop: Float,
+        normRight: Float,
+        normBottom: Float,
+        expectedGender: DetectedGender,
+        nowMs: Long
+    ): Boolean {
+        if (expectedGender == DetectedGender.UNKNOWN) return false
+        pruneExpiredLocked(nowMs)
+        if (trackId != null) {
+            val byId = bindingsByTrackId[trackId]
+            if (byId != null && byId.gender == expectedGender) {
+                bindingsByTrackId[trackId] = byId.copy(
+                    centerX = (normLeft + normRight) * 0.5f,
+                    centerY = (normTop + normBottom) * 0.5f,
+                    width = (normRight - normLeft).coerceAtLeast(0.01f),
+                    height = (normBottom - normTop).coerceAtLeast(0.01f),
+                    lastSeenMs = nowMs
+                )
+                return true
+            }
+        }
+        val cx = (normLeft + normRight) * 0.5f
+        val cy = (normTop + normBottom) * 0.5f
+        val w = (normRight - normLeft).coerceAtLeast(0.01f)
+        for ((key, binding) in bindingsByTrackId) {
+            if (binding.gender != expectedGender) continue
+            val dist = kotlin.math.hypot((cx - binding.centerX).toDouble(), (cy - binding.centerY).toDouble())
+            val maxReach = kotlin.math.max(0.14, kotlin.math.max(w, binding.width).toDouble() * 1.15)
+            if (dist <= maxReach) {
+                bindingsByTrackId[key] = binding.copy(
+                    centerX = cx,
+                    centerY = cy,
+                    width = w,
+                    height = (normBottom - normTop).coerceAtLeast(0.01f),
+                    lastSeenMs = nowMs
+                )
+                return true
+            }
+        }
+        return false
+    }
+
+    @Synchronized
+    fun evictTrack(trackId: Int?) {
+        if (trackId != null) {
+            bindingsByTrackId.remove(trackId)
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        bindingsByTrackId.clear()
+    }
+
+    @Synchronized
+    fun activeCount(nowMs: Long): Int {
+        pruneExpiredLocked(nowMs)
+        return bindingsByTrackId.size
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        if (nowMs <= 0L) return
+        val it = bindingsByTrackId.entries.iterator()
+        while (it.hasNext()) {
+            val entry = it.next().value
+            if (nowMs > entry.lastSeenMs && (nowMs - entry.lastSeenMs) > maxIdleMs) {
+                it.remove()
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_SESSION_AUDIO_MEMORY_MS = 120_000L
     }
 }
 

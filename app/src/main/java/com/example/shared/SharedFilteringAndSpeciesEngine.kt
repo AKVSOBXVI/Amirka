@@ -30,6 +30,52 @@ object SharedStrictFilterEngine {
         return minFem to maxFemForMale
     }
 
+    /**
+     * Asymmetric precision profile making WOMEN_ONLY audit, juvenile rejection, audio-visual
+     * matching, and session-lock stabilization strictly stronger than MEN_ONLY while preserving
+     * Zero-Leak exclusion on both modes.
+     */
+    data class AsymmetricAuditProfile(
+        val audioMatchMinVisualConf: Float,
+        val audioForceLockThreshold: Float,
+        val juvenileStrictBound: Float,
+        val oppositeVotesToUnlock: Int,
+        val unlockEmaLimit: Float,
+        val stabilizerOppositeToFlip: Int,
+        val sessionLockMaxIdleMs: Long
+    )
+
+    fun resolveAsymmetricAuditProfile(personFilter: SharedPersonFilter): AsymmetricAuditProfile =
+        when (personFilter) {
+            SharedPersonFilter.WOMEN_ONLY -> AsymmetricAuditProfile(
+                audioMatchMinVisualConf = 0.60f,
+                audioForceLockThreshold = 0.76f,
+                juvenileStrictBound = 0.89f,
+                oppositeVotesToUnlock = 7,
+                unlockEmaLimit = 0.24f,
+                stabilizerOppositeToFlip = 6,
+                sessionLockMaxIdleMs = 120_000L
+            )
+            SharedPersonFilter.MEN_ONLY -> AsymmetricAuditProfile(
+                audioMatchMinVisualConf = 0.42f,
+                audioForceLockThreshold = 0.26f,
+                juvenileStrictBound = 0.13f,
+                oppositeVotesToUnlock = 6,
+                unlockEmaLimit = 0.76f,
+                stabilizerOppositeToFlip = 4,
+                sessionLockMaxIdleMs = 60_000L
+            )
+            SharedPersonFilter.WOMEN_AND_MEN -> AsymmetricAuditProfile(
+                audioMatchMinVisualConf = 0.50f,
+                audioForceLockThreshold = 0.50f,
+                juvenileStrictBound = 0.50f,
+                oppositeVotesToUnlock = 6,
+                unlockEmaLimit = 0.50f,
+                stabilizerOppositeToFlip = 5,
+                sessionLockMaxIdleMs = 60_000L
+            )
+        }
+
     fun resolveStrictGender(
         gender: SharedGender,
         femaleConfidence: Float,
@@ -163,7 +209,9 @@ class SharedTemporalGenderStabilizer(
 
         val stabilizedGender = when {
             locked == SharedGender.FEMALE -> {
-                if (maleCount >= 5 && femaleCount <= 1) {
+                // Asymmetric SessionLock retention: locked FEMALE requires stronger sustained consensus
+                // to flip than MALE, preventing 2-4s drops during minute-long videos.
+                if (maleCount >= 6 && femaleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.MALE
                     SharedGender.MALE
                 } else {
@@ -171,7 +219,7 @@ class SharedTemporalGenderStabilizer(
                 }
             }
             locked == SharedGender.MALE -> {
-                if (femaleCount >= 5 && maleCount <= 1) {
+                if (femaleCount >= 4 && maleCount <= 1) {
                     lockedGenderByKey[key] = SharedGender.FEMALE
                     SharedGender.FEMALE
                 } else {
@@ -312,10 +360,11 @@ object SharedGenderHysteresis {
                 else -> SharedGender.UNKNOWN
             }
             prevLatched == SharedGender.FEMALE -> {
+                // Asymmetric deep lock: WOMEN_ONLY holds longer (7 vs 6) against transient profile/lighting noise
                 val shouldReverse = if (isDeeplyLocked) {
-                    maleVotes >= 6 && femaleVotes <= 1 && nextEma <= 0.24f && !isSteepProfile && viewsConsistent
+                    maleVotes >= 7 && femaleVotes <= 1 && nextEma <= 0.24f && !isSteepProfile && viewsConsistent
                 } else {
-                    maleVotes >= 4 && femaleVotes <= 1 && nextEma <= 0.30f && !isSteepProfile
+                    maleVotes >= 5 && femaleVotes <= 1 && nextEma <= 0.25f && !isSteepProfile
                 }
                 if (shouldReverse) SharedGender.MALE else SharedGender.FEMALE
             }

@@ -905,6 +905,7 @@ class GhaddViewModel(
     private var lastLiveInferMs = 0L
     private var liveConsecutiveSkips = 0
     private var liveConsecutiveEmpty = 0
+    private var consecutiveLiveVideoSceneCutFrames = 0
     @Volatile
     private var liveVideoOverlayAnchorNanos = 0L
     private var videoMediaToWallOffsetNanos = Long.MIN_VALUE
@@ -913,6 +914,7 @@ class GhaddViewModel(
     private var lastLiveCameraInferMs = 0L
     private var liveCameraConsecutiveSkips = 0
     private var liveCameraConsecutiveEmpty = 0
+    private var consecutiveLiveCameraSceneCutFrames = 0
     @Volatile
     private var liveCameraOverlayAnchorNanos = 0L
     @Volatile
@@ -1129,7 +1131,15 @@ class GhaddViewModel(
                     )
                 }
                 val sceneChange = diff.changeType
-                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                val confirmedCameraSceneCut = if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    consecutiveLiveCameraSceneCutFrames++
+                    liveCameraTracker.currentTracks().isEmpty() || consecutiveLiveCameraSceneCutFrames >= 2
+                } else {
+                    consecutiveLiveCameraSceneCutFrames = 0
+                    false
+                }
+                if (confirmedCameraSceneCut) {
+                    consecutiveLiveCameraSceneCutFrames = 0
                     liveCameraTracker.reset()
                     liveCameraFaceCache.reset()
                     liveCameraHaloTracker.reset()
@@ -1165,7 +1175,7 @@ class GhaddViewModel(
                 }
                 val inCameraReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
                 liveCameraConsecutiveSkips = 0
-                val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveCameraOverlayBitmap.value != null
+                val hadOverlay = !confirmedCameraSceneCut && _liveCameraOverlayBitmap.value != null
                 lastLiveCameraDetectorRunMs = nowMs
 
                 suspend fun applyCameraDetection(
@@ -1276,7 +1286,7 @@ class GhaddViewModel(
                     normalized.isEmpty() &&
                     hadOverlay &&
                     lastLiveCameraNormalizedRegions.isNotEmpty() &&
-                    sceneChange != SceneChangeType.SCENE_CUT &&
+                    !confirmedCameraSceneCut &&
                     rejectedNorm.isEmpty() &&
                     diff.backgroundScrollDelta < 30f
                 ) {
@@ -1301,7 +1311,7 @@ class GhaddViewModel(
                     detectedNormalizedBounds = if (normalized.isNotEmpty()) normalized else haloBounds,
                     nowElapsedMs = nowMs,
                     foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
-                    sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
+                    sceneCut = confirmedCameraSceneCut,
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                     antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
                     occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
@@ -1511,6 +1521,7 @@ class GhaddViewModel(
         lastLiveDetectorRunMs = 0L
         liveConsecutiveSkips = 0
         liveConsecutiveEmpty = 0
+        consecutiveLiveVideoSceneCutFrames = 0
         lastLiveAnglesDeg = emptyList()
         smoothedLiveVideoAiIntensity = null
         latestLiveVideoAudioHint = AudioGenderHint.NONE
@@ -1645,7 +1656,15 @@ class GhaddViewModel(
                     )
                 }
                 val sceneChange = diff.changeType
-                if (sceneChange == SceneChangeType.SCENE_CUT) {
+                val confirmedVideoSceneCut = if (sceneChange == SceneChangeType.SCENE_CUT) {
+                    consecutiveLiveVideoSceneCutFrames++
+                    liveVideoTracker.currentTracks().isEmpty() || consecutiveLiveVideoSceneCutFrames >= 2
+                } else {
+                    consecutiveLiveVideoSceneCutFrames = 0
+                    false
+                }
+                if (confirmedVideoSceneCut) {
+                    consecutiveLiveVideoSceneCutFrames = 0
                     liveVideoTracker.reset()
                     liveVideoFaceCache.reset()
                     liveVideoHaloTracker.reset()
@@ -1681,7 +1700,7 @@ class GhaddViewModel(
                 val inVideoReacquireSweep = detector.isReacquisitionSweepActive(nowMs)
 
                 liveConsecutiveSkips = 0
-                val hadOverlay = sceneChange != SceneChangeType.SCENE_CUT && _liveVideoOverlayBitmap.value != null
+                val hadOverlay = !confirmedVideoSceneCut && _liveVideoOverlayBitmap.value != null
                 lastLiveDetectorRunMs = nowMs
 
                 suspend fun applyVideoDetection(
@@ -1754,7 +1773,9 @@ class GhaddViewModel(
                     frameWidth = frameBitmap.width,
                     frameHeight = frameBitmap.height,
                     allowSilhouetteFallback = activeSettings.blurTarget != BlurTarget.EYES_ONLY &&
-                        (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN || strictFaces.isNotEmpty())
+                        (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN ||
+                            strictFaces.isNotEmpty() ||
+                            (rejectedForLiveEviction.isEmpty() && liveVideoTracker.currentTracks().isNotEmpty()))
                 )
                 val normalized = extracted.normalizedBounds
                 val rejectedNorm = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rejectedForLiveEviction.isNotEmpty()) {
@@ -1787,7 +1808,7 @@ class GhaddViewModel(
                     normalized.isEmpty() &&
                     hadOverlay &&
                     _liveVideoRegions.value.isNotEmpty() &&
-                    sceneChange != SceneChangeType.SCENE_CUT &&
+                    !confirmedVideoSceneCut &&
                     rejectedNorm.isEmpty() &&
                     diff.backgroundScrollDelta < 30f
                 ) {
@@ -1812,7 +1833,7 @@ class GhaddViewModel(
                     detectedNormalizedBounds = if (normalized.isNotEmpty()) normalized else haloBounds,
                     nowElapsedMs = nowMs,
                     foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
-                    sceneCut = sceneChange == SceneChangeType.SCENE_CUT,
+                    sceneCut = confirmedVideoSceneCut,
                     backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                     antiFlickerGraceMs = PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS,
                     occlusionGraceMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS,
