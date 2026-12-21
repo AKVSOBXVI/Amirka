@@ -109,6 +109,9 @@ class PersonDetectorEngine(
     private val faceAuxBiasCache = object : LinkedHashMap<Int, Float>(160, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 160
     }
+    private val faceBeardScoreCache = object : LinkedHashMap<Int, Float>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 160
+    }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(96)
     private var streamScanSeq = 0
     private data class LockedFilterEntry(
@@ -119,7 +122,11 @@ class PersonDetectorEngine(
     )
 
     private val scopedAudioMemory = ScopedAudioConfirmationMemory(SESSION_LOCK_MAX_IDLE_MS)
-    private val unifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PersonMotionTracker.PERSISTENCE_MS, motionAlpha = 0.72f)
+    private val unifiedAuditEngine = UnifiedAuditEngine(
+        gracePeriodMs = 2600L,
+        motionAlpha = 0.86f,
+        lookaheadSec = 0.035f
+    )
     private val lockedFilterTracks = LinkedHashMap<Int, LockedFilterEntry>()
     @Volatile private var lockedFilterTrackId: Int? = null
     @Volatile private var lockedFilterNormBounds: RectF? = null
@@ -328,6 +335,7 @@ class PersonDetectorEngine(
         synchronized(genderTrackStates) { genderTrackStates.clear() }
         synchronized(faceHumanCache) { faceHumanCache.clear() }
         synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
+        synchronized(faceBeardScoreCache) { faceBeardScoreCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
         synchronized(lockedFilterTracks) { lockedFilterTracks.clear() }
         scopedAudioMemory.clear()
@@ -615,19 +623,42 @@ class PersonDetectorEngine(
                 }
                 val prevLockedTrackId = matchedLockedEntry?.trackId ?: lockedFilterTrackId
                 val prevLockedBounds = matchedLockedEntry?.normBounds ?: lockedFilterNormBounds
+                val ownTrackGenderState = if (streamMode) {
+                    trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+                } else {
+                    null
+                }
+                val ownBeardScore = if (streamMode) {
+                    trackingId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                } else {
+                    0f
+                }
+                val ownTrackIsOpposite = ownTrackGenderState != null && when (personFilter) {
+                    PersonFilter.WOMEN_ONLY ->
+                        ownTrackGenderState.latchedGender == DetectedGender.MALE ||
+                            ownTrackGenderState.emaFemaleConf <= maxFemForMale ||
+                            ownBeardScore >= UnifiedAuditEngine.BEARD_MUSTACHE_VETO_SCORE
+                    PersonFilter.MEN_ONLY ->
+                        ownTrackGenderState.latchedGender == DetectedGender.FEMALE ||
+                            ownTrackGenderState.emaFemaleConf >= minFemConf
+                    PersonFilter.WOMEN_AND_MEN -> false
+                }
                 val matchesHardLockById = streamMode &&
                     personFilter != PersonFilter.WOMEN_AND_MEN &&
+                    !ownTrackIsOpposite &&
                     trackingId != null &&
                     (matchedLockedEntry?.trackId == trackingId ||
                         (prevLockedTrackId != null && trackingId == prevLockedTrackId))
                 val matchesHardLockByOverlap = streamMode &&
                     personFilter != PersonFilter.WOMEN_AND_MEN &&
+                    !ownTrackIsOpposite &&
+                    ownTrackGenderState == null &&
                     prevLockedBounds != null &&
                     (RectF.intersects(prevLockedBounds, normRect) ||
                         hypot(
                             (prevLockedBounds.centerX() - normRect.centerX()).toDouble(),
                             (prevLockedBounds.centerY() - normRect.centerY()).toDouble()
-                        ) <= max(0.22, max(prevLockedBounds.width(), normRect.width()) * 1.35))
+                        ) <= max(0.14, max(prevLockedBounds.width(), normRect.width()) * 0.95))
                 val isHardLockedCandidate = matchesHardLockById || matchesHardLockByOverlap
 
                 val cachedHuman = if (streamMode) {
@@ -643,9 +674,9 @@ class PersonDetectorEngine(
                 }
 
                 val prevGenderState = if (streamMode) {
-                    trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
-                        ?: spatialSeed?.genderState?.takeIf { it.hasReliableScore }
-                        ?: matchedLockedEntry?.trackId?.let { lockedId ->
+                    ownTrackGenderState
+                        ?: if (ownTrackIsOpposite) null else spatialSeed?.genderState?.takeIf { it.hasReliableScore }
+                        ?: if (ownTrackIsOpposite) null else matchedLockedEntry?.trackId?.let { lockedId ->
                             synchronized(genderTrackStates) { genderTrackStates[lockedId] }
                         }
                         ?: prevLockedTrackId?.takeIf { matchesHardLockByOverlap }?.let { lockedId ->
@@ -688,14 +719,30 @@ class PersonDetectorEngine(
                             prevGenderState.latchedGender == expectedFilterGender))
 
                 val minVerifyFrames = if (aiObservationLevel == AiObservationLevel.HUMAN_PRECISION) 4 else 3
-                val skipLockedReinterrogation = shouldSkipReinterrogationForLockedIdentity(
-                    streamMode = streamMode,
-                    personFilter = personFilter,
-                    cachedHuman = cachedHuman,
-                    genderState = prevGenderState,
-                    hasVerifiedLockUnderOverlay = hasVerifiedLockUnderOverlay,
-                    minLockedFrames = minLockedFrames
-                )
+                val freshOppositeAudioVeto = streamMode &&
+                    personFilter != PersonFilter.WOMEN_AND_MEN &&
+                    audioGenderHint.isFresh(nowMs) &&
+                    ((personFilter == PersonFilter.WOMEN_ONLY &&
+                        audioGenderHint.type == AudioGenderHintType.LIKELY_MALE &&
+                        audioGenderHint.confidence >= 0.68f &&
+                        (prevGenderState?.emaFemaleConf ?: 0f) < 0.65f) ||
+                        (personFilter == PersonFilter.MEN_ONLY &&
+                            audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE &&
+                            audioGenderHint.confidence >= 0.72f &&
+                            (1f - (prevGenderState?.emaFemaleConf ?: 1f)) < 0.65f))
+                val cachedFacialHairVeto = personFilter == PersonFilter.WOMEN_ONLY &&
+                    ownBeardScore >= UnifiedAuditEngine.BEARD_MUSTACHE_VETO_SCORE &&
+                    (prevGenderState?.emaFemaleConf ?: 0f) < 0.72f
+                val skipLockedReinterrogation = !freshOppositeAudioVeto &&
+                    !cachedFacialHairVeto &&
+                    shouldSkipReinterrogationForLockedIdentity(
+                        streamMode = streamMode,
+                        personFilter = personFilter,
+                        cachedHuman = cachedHuman,
+                        genderState = prevGenderState,
+                        hasVerifiedLockUnderOverlay = hasVerifiedLockUnderOverlay,
+                        minLockedFrames = minLockedFrames
+                    )
                 val refreshIntervalMs = resolveFastTriageRefreshIntervalMs(
                     streamMode = streamMode,
                     aiObservationLevel = aiObservationLevel,
@@ -863,8 +910,52 @@ class PersonDetectorEngine(
                                         )
                                     }
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
-                                        rawPrediction.lowerFaceMaleCueScore >= 0.46f &&
-                                        calibratedConf < 0.72f
+                                        rawPrediction.lowerFaceMaleCueScore >= 0.30f &&
+                                        calibratedConf < 0.82f
+
+                                    if (trackingId != null) {
+                                        synchronized(faceBeardScoreCache) {
+                                            faceBeardScoreCache[trackingId] = rawPrediction.lowerFaceMaleCueScore
+                                        }
+                                    }
+
+                                    val freshVoiceFemale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else 0f
+                                    val freshVoiceMale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else 0f
+                                    val immediateOppositeVeto = personFilter != PersonFilter.WOMEN_AND_MEN &&
+                                        UnifiedAuditEngine.isOppositeGenderVetoed(
+                                            selectedGender = if (personFilter == PersonFilter.WOMEN_ONLY) TargetGender.WOMEN else TargetGender.MEN,
+                                            femaleVisualScore = calibratedConf,
+                                            maleVisualScore = 1f - calibratedConf,
+                                            beardMustacheScore = rawPrediction.lowerFaceMaleCueScore,
+                                            voiceFemaleScore = freshVoiceFemale,
+                                            voiceMaleScore = freshVoiceMale
+                                        )
+
+                                    if (immediateOppositeVeto) {
+                                        evictLockedFilterTrack(trackingId)
+                                        trackingId?.let { unifiedAuditEngine.evictTrack(it.toString()) }
+                                        val oppositeGender = if (personFilter == PersonFilter.WOMEN_ONLY) DetectedGender.MALE else DetectedGender.FEMALE
+                                        val vetoedState = TrackedGenderState(
+                                            emaFemaleConf = if (personFilter == PersonFilter.WOMEN_ONLY) minOf(calibratedConf, maxFemForMale) else maxOf(calibratedConf, minFemConf),
+                                            latchedGender = oppositeGender,
+                                            hasReliableScore = true,
+                                            confirmedFrames = 3,
+                                            lastClassifiedAtMs = nowMs,
+                                            recentVotes = listOf(oppositeGender, oppositeGender, oppositeGender),
+                                            firstSeenAtMs = prevGenderState?.firstSeenAtMs ?: nowMs,
+                                            isIdentityLocked = false,
+                                            unifiedTrackId = trackingId,
+                                            isLikelyJuvenile = false,
+                                            audioConfirmedMatch = false
+                                        )
+                                        nextGenderState = vetoedState
+                                        if (trackingId != null) {
+                                            synchronized(genderTrackStates) {
+                                                genderTrackStates[trackingId] = vetoedState
+                                            }
+                                        }
+                                        continue
+                                    }
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
                                         clearMaleCueBlock ||
@@ -904,6 +995,7 @@ class PersonDetectorEngine(
 
                                     nextGenderState = if (hasVerifiedLockUnderOverlay &&
                                         prevGenderState != null &&
+                                        !clearMaleCueBlock &&
                                         (suppressLowQualitySingleLock ||
                                             (prevGenderState.confirmedFrames >= 4 && rawPrediction.isAmbiguous))
                                     ) {
@@ -1269,23 +1361,43 @@ class PersonDetectorEngine(
                     TargetGender.MEN
                 }
                 val auditSignals = acceptedRegions.mapIndexed { idx, r ->
+                    val tid = r.trackingId
+                    val beardScore = tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                    val gState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
                     CandidateSignal(
-                        trackId = (r.trackingId ?: (100_000 + idx)).toString(),
+                        trackId = (tid ?: (100_000 + idx)).toString(),
                         bounds = RectF(r.bounds),
                         faceScore = 1f,
                         femaleVisualScore = r.femaleConfidence,
                         maleVisualScore = 1f - r.femaleConfidence,
-                        childScore = 0f,
+                        beardMustacheScore = beardScore,
+                        childScore = if (gState?.isLikelyJuvenile == true) 0.92f else 0f,
                         voiceFemaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null,
                         voiceMaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null,
                         timestampMs = nowMs
                     )
                 }
-                unifiedAuditEngine.evaluate(
+                val lockedByAudit = unifiedAuditEngine.evaluate(
                     candidates = auditSignals,
                     selectedGender = selectedAuditGender,
                     nowMs = nowMs
                 )
+                val survivingIds = lockedByAudit.map { it.trackId }.toHashSet()
+                val keptRegions = acceptedRegions.filterIndexed { idx, r ->
+                    val tidStr = (r.trackingId ?: (100_000 + idx)).toString()
+                    if (survivingIds.contains(tidStr)) {
+                        true
+                    } else {
+                        rejectedBounds.add(RectF(r.bounds))
+                        false
+                    }
+                }
+                if (keptRegions.size != acceptedRegions.size) {
+                    acceptedRegions.clear()
+                    acceptedRegions.addAll(keptRegions)
+                }
+                // Warm millisecond lookahead prediction state immediately
+                unifiedAuditEngine.predictBoundsAt(nowMs)
             }
 
             var hasForegroundPersonPresence = acceptedRegions.isNotEmpty()

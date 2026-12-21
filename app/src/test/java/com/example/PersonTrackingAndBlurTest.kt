@@ -6673,16 +6673,18 @@ class PersonTrackingAndBlurTest {
     @Test
     fun unifiedAuditEngineFemaleFirstBeforeChildRejectAndUnlimitedGroupLocks() {
         val engine = com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine(
-            persistenceMs = 1800L,
-            motionAlpha = 0.72f
+            gracePeriodMs = 2600L,
+            motionAlpha = 0.86f,
+            lookaheadSec = 0.035f
         )
-        // 1. Smooth-skinned adult woman (0.65f, childScore=0.94f) -> ACCEPTED (Female-First)
+        // 1. Smooth-skinned adult woman (0.68f, childScore=0.94f) -> ACCEPTED (Female-First)
         val womanSignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
             trackId = "w1",
             bounds = RectF(0.10f, 0.15f, 0.28f, 0.45f),
             faceScore = 0.95f,
-            femaleVisualScore = 0.65f,
+            femaleVisualScore = 0.68f,
             maleVisualScore = 0.20f,
+            beardMustacheScore = 0.02f,
             childScore = 0.94f,
             timestampMs = 1_000L
         )
@@ -6696,13 +6698,14 @@ class PersonTrackingAndBlurTest {
             childScore = 0.94f,
             timestampMs = 1_000L
         )
-        // 3. Clear man (male=0.88f, female=0.12f) -> STRICTLY REJECTED
+        // 3. Moving bearded man with male voice -> STRICTLY REJECTED (Zero-Leak)
         val manSignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
             trackId = "m1",
             bounds = RectF(0.60f, 0.12f, 0.80f, 0.46f),
             faceScore = 0.96f,
-            femaleVisualScore = 0.12f,
-            maleVisualScore = 0.88f,
+            femaleVisualScore = 0.28f,
+            maleVisualScore = 0.78f,
+            beardMustacheScore = 0.65f,
             childScore = 0.05f,
             voiceMaleScore = 0.90f,
             timestampMs = 1_000L
@@ -6715,12 +6718,13 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(listOf("w1"), initialLocks.map { it.trackId })
 
-        // 4. Active SessionLock on w1 survives >60s even when childScore=0.98f & opposite male voice plays
+        // 4. Active SessionLock on w1 survives >60s with strong visual female even with male voiceover & childScore flicker
         val heldAfterMinute = engine.evaluate(
             candidates = listOf(
                 womanSignal.copy(
-                    femaleVisualScore = 0.20f,
-                    maleVisualScore = 0.85f,
+                    bounds = RectF(0.20f, 0.15f, 0.38f, 0.45f),
+                    femaleVisualScore = 0.78f,
+                    maleVisualScore = 0.15f,
                     childScore = 0.98f,
                     voiceMaleScore = 0.95f,
                     timestampMs = 65_000L
@@ -6732,6 +6736,38 @@ class PersonTrackingAndBlurTest {
         assertEquals(listOf("w1"), heldAfterMinute.map { it.trackId })
         assertTrue(engine.hasActiveLock("w1"))
 
+        // 4b. Immediate veto: if a locked track reveals beard/mustache & male voice, it is EVICTED immediately!
+        val afterBeardVeto = engine.evaluate(
+            candidates = listOf(
+                womanSignal.copy(
+                    femaleVisualScore = 0.30f,
+                    maleVisualScore = 0.75f,
+                    beardMustacheScore = 0.62f,
+                    voiceMaleScore = 0.88f,
+                    timestampMs = 65_050L
+                )
+            ),
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 65_050L
+        )
+        assertTrue(afterBeardVeto.isEmpty())
+        assertFalse(engine.hasActiveLock("w1"))
+
+        // 4c. Millisecond predictBoundsAt advances target along positive velocity
+        engine.evaluate(
+            candidates = listOf(womanSignal.copy(bounds = RectF(0.10f, 0.10f, 0.25f, 0.30f), timestampMs = 1_000L)),
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 1_000L
+        )
+        engine.evaluate(
+            candidates = listOf(womanSignal.copy(bounds = RectF(0.14f, 0.10f, 0.29f, 0.30f), timestampMs = 1_050L)),
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 1_050L
+        )
+        val atNow = engine.predictBoundsAt(1_050L).first().bounds.left
+        val predictedAhead = engine.predictBoundsAt(1_090L).first().bounds.left
+        assertTrue("Expected predictBoundsAt to advance rightward ($predictedAhead > $atNow)", predictedAhead > atNow)
+
         // 5. Unlimited multi-face group scene: 12 women locked simultaneously with no cap
         engine.clear()
         val group = (0 until 12).map { idx ->
@@ -6739,8 +6775,9 @@ class PersonTrackingAndBlurTest {
                 trackId = "gw_$idx",
                 bounds = RectF((idx % 4) * 0.22f, (idx / 4) * 0.30f, (idx % 4) * 0.22f + 0.18f, (idx / 4) * 0.30f + 0.24f),
                 faceScore = 0.92f,
-                femaleVisualScore = 0.62f,
-                maleVisualScore = 0.25f,
+                femaleVisualScore = 0.72f,
+                maleVisualScore = 0.18f,
+                beardMustacheScore = 0.02f,
                 childScore = 0.90f,
                 timestampMs = 2_000L
             )
@@ -6752,11 +6789,17 @@ class PersonTrackingAndBlurTest {
         )
         assertEquals(12, groupLocks.size)
 
-        // 6. Grace period: missing target drops only after PERSISTENCE_MS (1800ms)
-        val afterGrace = engine.evaluate(
+        // 6. Grace period: missing target drops only after gracePeriodMs (2600ms)
+        val stillHeld = engine.evaluate(
             candidates = group.drop(1).map { it.copy(timestampMs = 4_000L) },
             selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
             nowMs = 4_000L
+        )
+        assertEquals(12, stillHeld.size)
+        val afterGrace = engine.evaluate(
+            candidates = group.drop(1).map { it.copy(timestampMs = 4_700L) },
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 4_700L
         )
         assertEquals(11, afterGrace.size)
         assertFalse(engine.hasActiveLock("gw_0"))

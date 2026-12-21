@@ -160,7 +160,11 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val unifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
+    private val unifiedAuditEngine = UnifiedAuditEngine(
+        gracePeriodMs = 2600L,
+        motionAlpha = 0.86f,
+        lookaheadSec = 0.035f
+    )
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
@@ -565,11 +569,15 @@ class ScreenShieldService : Service() {
                                     timestampMs = nowMs
                                 )
                             }
-                            unifiedAuditEngine.evaluate(
+                            val evaluatedAudit = unifiedAuditEngine.evaluate(
                                 candidates = auditSignals,
                                 selectedGender = selectedAuditGender,
                                 nowMs = nowMs
                             )
+                            val predictedAudit = unifiedAuditEngine.predictBoundsAt(nowMs)
+                            if (evaluatedAudit.isEmpty() && predictedAudit.isEmpty() && filteredRegions.isNotEmpty()) {
+                                // Immediate opposite-gender veto cleared all tracks
+                            }
                         }
                         val oppositeShieldGender = when (activeSettings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
@@ -682,7 +690,7 @@ class ScreenShieldService : Service() {
                             detectedNormalizedBounds = trackingInputBounds,
                             nowElapsedMs = nowMs,
                             foregroundOcclusionConfirmed = foregroundOcclusionConfirmed,
-                            sceneCut = isFullSceneCut,
+                            sceneCut = false,
                             backgroundDepartureConfirmed = backgroundDepartureConfirmed,
                             antiFlickerGraceMs = maxOf(
                                 PERSISTENCE_MS,
@@ -733,7 +741,7 @@ class ScreenShieldService : Service() {
                             emptyList()
                         }
                         val trackIds = tracked.map { it.trackId }
-                        val activeWatchdogMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
+                        val activeWatchdogMs = maxOf(2600L, PERSISTENCE_MS + 800L)
 
                         val styleChanged = activeSettings.blurStyle != lastRenderedStyle ||
                             activeSettings.aiAutoBlurStrength != lastRenderedAutoStrength ||
@@ -1036,7 +1044,7 @@ class ScreenShieldService : Service() {
                     }
                     val leadScale = if (activeSettings.blurTarget == BlurTarget.EYES_ONLY) 0.84f else 0.82f
                     val isBand = activeSettings.blurTarget == BlurTarget.EYES_ONLY
-                    val uiWatchdogTtlMs = maxOf(PERSISTENCE_MS + 150L, 1950L)
+                    val uiWatchdogTtlMs = maxOf(2600L, PERSISTENCE_MS + 800L)
 
                     val interpolatedTracks = if (hasActiveDetections) {
                         motionTracker.interpolateTrackedRegionsAtNanos(
@@ -2229,7 +2237,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
 
         activeRectCount = newCount
-        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 2200L)
+        activeWatchdogTtlMs = watchdogTtlMs.coerceIn(120L, 3200L)
         if (!keepExistingContours) {
             targetNormalizedContours = normalizedContours
         }

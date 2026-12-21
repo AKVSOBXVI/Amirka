@@ -946,7 +946,11 @@ class GhaddViewModel(
     private val liveVideoHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveVideoGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val liveVideoUnifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
+    private val liveVideoUnifiedAuditEngine = UnifiedAuditEngine(
+        gracePeriodMs = 2600L,
+        motionAlpha = 0.86f,
+        lookaheadSec = 0.035f
+    )
     private var lastLiveVideoSettingsSignature: String? = null
     private var lastLiveAnglesDeg: List<Float> = emptyList()
     private var smoothedLiveVideoAiIntensity: Float? = null
@@ -962,7 +966,11 @@ class GhaddViewModel(
     private val liveCameraHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
     private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveCameraGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val liveCameraUnifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
+    private val liveCameraUnifiedAuditEngine = UnifiedAuditEngine(
+        gracePeriodMs = 2600L,
+        motionAlpha = 0.86f,
+        lookaheadSec = 0.035f
+    )
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
     private var lastLiveCameraSettingsSignature: String? = null
@@ -1236,6 +1244,7 @@ class GhaddViewModel(
                                 faceScore = 1f,
                                 femaleVisualScore = r.femaleConfidence,
                                 maleVisualScore = 1f - r.femaleConfidence,
+                                beardMustacheScore = 0f,
                                 childScore = 0f,
                                 timestampMs = nowMs
                             )
@@ -1243,6 +1252,7 @@ class GhaddViewModel(
                         selectedGender = selectedAuditGender,
                         nowMs = nowMs
                     )
+                    liveCameraUnifiedAuditEngine.predictBoundsAt(nowMs)
                 }
                 val oppositeCameraGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
@@ -1786,6 +1796,7 @@ class GhaddViewModel(
                                 faceScore = 1f,
                                 femaleVisualScore = r.femaleConfidence,
                                 maleVisualScore = 1f - r.femaleConfidence,
+                                beardMustacheScore = 0f,
                                 childScore = 0f,
                                 timestampMs = nowMs
                             )
@@ -1793,6 +1804,7 @@ class GhaddViewModel(
                         selectedGender = selectedAuditGender,
                         nowMs = nowMs
                     )
+                    liveVideoUnifiedAuditEngine.predictBoundsAt(nowMs)
                 }
                 val oppositeLiveGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
