@@ -48,6 +48,9 @@ import android.util.Log
 import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
+import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
+import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.IntentCompat
@@ -157,6 +160,7 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
+    private val unifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
@@ -294,6 +298,7 @@ class ScreenShieldService : Service() {
         motionTracker.reset()
         haloTracker.reset()
         genderStabilizer.clear()
+        unifiedAuditEngine.clear()
         detector.resetTrackingState()
         if (resetScenes) {
             sceneAnalyzer.reset()
@@ -543,6 +548,29 @@ class ScreenShieldService : Service() {
                                 filterSelection.acceptedRegions
                             }
                         )
+                        if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && filteredRegions.isNotEmpty()) {
+                            val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
+                                TargetGender.WOMEN
+                            } else {
+                                TargetGender.MEN
+                            }
+                            val auditSignals = filteredRegions.mapIndexed { idx, r ->
+                                CandidateSignal(
+                                    trackId = (r.trackingId ?: (100_000 + idx)).toString(),
+                                    bounds = RectF(r.bounds),
+                                    faceScore = 1f,
+                                    femaleVisualScore = r.femaleConfidence,
+                                    maleVisualScore = 1f - r.femaleConfidence,
+                                    childScore = 0f,
+                                    timestampMs = nowMs
+                                )
+                            }
+                            unifiedAuditEngine.evaluate(
+                                candidates = auditSignals,
+                                selectedGender = selectedAuditGender,
+                                nowMs = nowMs
+                            )
+                        }
                         val oppositeShieldGender = when (activeSettings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
                             PersonFilter.MEN_ONLY -> com.example.domain.model.DetectedGender.FEMALE
@@ -899,6 +927,7 @@ class ScreenShieldService : Service() {
                         motionTracker.reset()
                         haloTracker.reset()
                         genderStabilizer.clear()
+                        unifiedAuditEngine.clear()
                         detector.resetTrackingState()
                         sceneAnalyzer.reset()
                         passiveOutsideAnalyzer.reset()
@@ -962,6 +991,7 @@ class ScreenShieldService : Service() {
                             motionTracker.reset()
                             haloTracker.reset()
                             genderStabilizer.clear()
+                            unifiedAuditEngine.clear()
                             detector.resetTrackingState()
                             hasActiveDetections = false
                             hasLockedOverlayBitmap = false

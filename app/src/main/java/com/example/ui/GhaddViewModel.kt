@@ -17,6 +17,9 @@ import com.example.ads.UnityAdsManager
 import com.example.ads.UnityAdsUiState
 import com.example.ads.UnityInterstitialPolicy
 import com.example.ai.AudioGenderHint
+import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
+import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.ai.BlurRenderer
 import com.example.ai.FaceMaskShape
 import com.example.ai.FrameSceneAnalyzer
@@ -943,6 +946,7 @@ class GhaddViewModel(
     private val liveVideoHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
     private val liveVideoSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveVideoGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
+    private val liveVideoUnifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
     private var lastLiveVideoSettingsSignature: String? = null
     private var lastLiveAnglesDeg: List<Float> = emptyList()
     private var smoothedLiveVideoAiIntensity: Float? = null
@@ -958,6 +962,7 @@ class GhaddViewModel(
     private val liveCameraHaloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
     private val liveCameraSceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val liveCameraGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
+    private val liveCameraUnifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PERSISTENCE_MS, motionAlpha = 0.72f)
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
     private var lastLiveCameraSettingsSignature: String? = null
@@ -1032,6 +1037,7 @@ class GhaddViewModel(
         liveCameraHaloTracker.reset()
         liveCameraSceneAnalyzer.reset()
         liveCameraGenderStabilizer.clear()
+        liveCameraUnifiedAuditEngine.clear()
         detector.resetTrackingState()
         liveCameraOverlayAnchorNanos = 0L
         pendingLiveCameraTimestampMs = -1L
@@ -1144,6 +1150,7 @@ class GhaddViewModel(
                     liveCameraFaceCache.reset()
                     liveCameraHaloTracker.reset()
                     liveCameraGenderStabilizer.clear()
+                    liveCameraUnifiedAuditEngine.clear()
                     detector.resetTrackingState()
                     lastLiveCameraNonEmptyMs = 0L
                     lastLiveCameraDetectorRunMs = 0L
@@ -1215,6 +1222,28 @@ class GhaddViewModel(
                         filterSelection.acceptedRegions
                     }
                 )
+                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && strictFaces.isNotEmpty()) {
+                    val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
+                        TargetGender.WOMEN
+                    } else {
+                        TargetGender.MEN
+                    }
+                    liveCameraUnifiedAuditEngine.evaluate(
+                        candidates = strictFaces.mapIndexed { idx, r ->
+                            CandidateSignal(
+                                trackId = (r.trackingId ?: (200_000 + idx)).toString(),
+                                bounds = RectF(r.bounds),
+                                faceScore = 1f,
+                                femaleVisualScore = r.femaleConfidence,
+                                maleVisualScore = 1f - r.femaleConfidence,
+                                childScore = 0f,
+                                timestampMs = nowMs
+                            )
+                        },
+                        selectedGender = selectedAuditGender,
+                        nowMs = nowMs
+                    )
+                }
                 val oppositeCameraGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE
@@ -1512,6 +1541,7 @@ class GhaddViewModel(
         liveVideoHaloTracker.reset()
         liveVideoSceneAnalyzer.reset()
         liveVideoGenderStabilizer.clear()
+        liveVideoUnifiedAuditEngine.clear()
         detector.resetTrackingState()
         liveVideoOverlayAnchorNanos = 0L
         videoMediaToWallOffsetNanos = Long.MIN_VALUE
@@ -1601,6 +1631,7 @@ class GhaddViewModel(
                         liveVideoHaloTracker.reset()
                         liveVideoSceneAnalyzer.reset()
                         liveVideoGenderStabilizer.clear()
+                        liveVideoUnifiedAuditEngine.clear()
                         detector.resetTrackingState()
                         liveVideoOverlayAnchorNanos = 0L
                         videoMediaToWallOffsetNanos = Long.MIN_VALUE
@@ -1669,6 +1700,7 @@ class GhaddViewModel(
                     liveVideoFaceCache.reset()
                     liveVideoHaloTracker.reset()
                     liveVideoGenderStabilizer.clear()
+                    liveVideoUnifiedAuditEngine.clear()
                     detector.resetTrackingState()
                     lastLiveNonEmptyMs = 0L
                     lastLiveDetectorRunMs = 0L
@@ -1740,6 +1772,28 @@ class GhaddViewModel(
                         filterSelection.acceptedRegions
                     }
                 )
+                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && strictFaces.isNotEmpty()) {
+                    val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
+                        TargetGender.WOMEN
+                    } else {
+                        TargetGender.MEN
+                    }
+                    liveVideoUnifiedAuditEngine.evaluate(
+                        candidates = strictFaces.mapIndexed { idx, r ->
+                            CandidateSignal(
+                                trackId = (r.trackingId ?: (300_000 + idx)).toString(),
+                                bounds = RectF(r.bounds),
+                                faceScore = 1f,
+                                femaleVisualScore = r.femaleConfidence,
+                                maleVisualScore = 1f - r.femaleConfidence,
+                                childScore = 0f,
+                                timestampMs = nowMs
+                            )
+                        },
+                        selectedGender = selectedAuditGender,
+                        nowMs = nowMs
+                    )
+                }
                 val oppositeLiveGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
                     PersonFilter.MEN_ONLY -> DetectedGender.FEMALE

@@ -6025,9 +6025,9 @@ class PersonTrackingAndBlurTest {
         assertFalse(multiPersonSafe.audioConflictDampened)
         assertEquals(0.63f, multiPersonSafe.boostedFemaleConf, 0.001f)
 
-        // Visually juvenile ambiguous boy stays suppressed (Zero-Leak) regardless of voice
+        // Visually juvenile ambiguous boy (< 0.56f) stays suppressed (Zero-Leak) regardless of voice
         val youngBoy = com.example.ai.AudioVisualFusionEngine.fuse(
-            visualFemaleConf = 0.66f,
+            visualFemaleConf = 0.48f,
             hasVisualModelScore = true,
             isHuman = true,
             personFilter = PersonFilter.WOMEN_ONLY,
@@ -6136,31 +6136,51 @@ class PersonTrackingAndBlurTest {
         val juvenileRegion = DetectedFaceRegion(
             trackingId = 77,
             bounds = RectF(100f, 100f, 200f, 220f),
-            gender = DetectedGender.FEMALE,
-            femaleConfidence = 0.72f
+            gender = DetectedGender.UNKNOWN,
+            femaleConfidence = 0.48f
         )
         val juvenileState = TrackedGenderState(
-            emaFemaleConf = 0.72f,
-            latchedGender = DetectedGender.FEMALE,
+            emaFemaleConf = 0.48f,
+            latchedGender = DetectedGender.UNKNOWN,
             hasReliableScore = true,
             confirmedFrames = 3,
             lastClassifiedAtMs = 500L,
-            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE),
+            recentVotes = listOf(DetectedGender.UNKNOWN, DetectedGender.UNKNOWN, DetectedGender.UNKNOWN),
             isIdentityLocked = false,
             isLikelyJuvenile = true
         )
         assertTrue(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(juvenileState, PersonFilter.WOMEN_ONLY))
         assertFalse(
-            "Ambiguous young boy/child must stay unblurred (Zero-Leak) under WOMEN_ONLY",
+            "Ambiguous young boy/child (< 0.56f without SessionLock) must stay unblurred (Zero-Leak) under WOMEN_ONLY",
             PersonDetectorEngine.shouldAcceptStreamTarget(
                 region = juvenileRegion,
                 genderState = juvenileState,
                 personFilter = PersonFilter.WOMEN_ONLY
             )
         )
+        // Female-First: matched woman (>= 0.56f) or locked woman is NEVER blocked as a child
+        val matchedSmoothWoman = juvenileState.copy(
+            emaFemaleConf = 0.72f,
+            latchedGender = DetectedGender.FEMALE,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE)
+        )
+        assertFalse(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(matchedSmoothWoman, PersonFilter.WOMEN_ONLY))
+        val lockedWomanWithChildFlicker = juvenileState.copy(
+            emaFemaleConf = 0.50f,
+            latchedGender = DetectedGender.FEMALE,
+            isIdentityLocked = true,
+            isLikelyJuvenile = true
+        )
+        assertFalse(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(lockedWomanWithChildFlicker, PersonFilter.WOMEN_ONLY))
 
-        val adultWomanState = juvenileState.copy(emaFemaleConf = 0.84f, isLikelyJuvenile = false, isIdentityLocked = true)
-        val adultWomanRegion = juvenileRegion.copy(femaleConfidence = 0.84f)
+        val adultWomanState = juvenileState.copy(
+            emaFemaleConf = 0.84f,
+            latchedGender = DetectedGender.FEMALE,
+            recentVotes = listOf(DetectedGender.FEMALE, DetectedGender.FEMALE, DetectedGender.FEMALE),
+            isLikelyJuvenile = false,
+            isIdentityLocked = true
+        )
+        val adultWomanRegion = juvenileRegion.copy(gender = DetectedGender.FEMALE, femaleConfidence = 0.84f)
         assertTrue(
             "Confirmed adult woman must remain accepted & locked under WOMEN_ONLY",
             PersonDetectorEngine.shouldAcceptStreamTarget(
@@ -6390,15 +6410,17 @@ class PersonTrackingAndBlurTest {
         assertTrue(women.sessionLockMaxIdleMs > men.sessionLockMaxIdleMs)
         assertTrue(women.audioMatchMinVisualConf > 0.50f)
 
-        // Stricter juvenile Zero-Leak in WOMEN_ONLY (0.81f juvenile rejected)
-        val juvenileFem = com.example.ai.TrackedGenderState(
-            emaFemaleConf = 0.81f,
-            latchedGender = DetectedGender.FEMALE,
+        // Female-First decoupled juvenile Zero-Leak in WOMEN_ONLY (ambiguous juvenile 0.48f rejected, matched woman 0.81f accepted)
+        val juvenileAmbiguous = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.48f,
+            latchedGender = DetectedGender.UNKNOWN,
             hasReliableScore = true,
             confirmedFrames = 3,
             isLikelyJuvenile = true
         )
-        assertTrue(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(juvenileFem, PersonFilter.WOMEN_ONLY))
+        assertTrue(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(juvenileAmbiguous, PersonFilter.WOMEN_ONLY))
+        val matchedSmoothFem = juvenileAmbiguous.copy(emaFemaleConf = 0.81f, latchedGender = DetectedGender.FEMALE)
+        assertFalse(PersonDetectorEngine.isLikelyChildOrAmbiguousMatch(matchedSmoothFem, PersonFilter.WOMEN_ONLY))
 
         // Minute-long SessionLock: woman stays locked across >60s & resists 6 transient opposite noise votes
         val lockedWoman = com.example.ai.TrackedGenderState(
@@ -6563,12 +6585,28 @@ class PersonTrackingAndBlurTest {
                 personFilter = PersonFilter.WOMEN_ONLY
             )
         )
-        val juvenileBoy = dimAngledWoman.copy(emaFemaleConf = 0.74f, isLikelyJuvenile = true)
+        val juvenileBoy = dimAngledWoman.copy(
+            emaFemaleConf = 0.48f,
+            latchedGender = DetectedGender.UNKNOWN,
+            recentVotes = listOf(DetectedGender.UNKNOWN, DetectedGender.UNKNOWN, DetectedGender.UNKNOWN),
+            isLikelyJuvenile = true
+        )
         assertFalse(
             PersonDetectorEngine.shouldAcceptStreamTarget(
-                region = angledRegion.copy(femaleConfidence = 0.74f),
+                region = angledRegion.copy(gender = DetectedGender.UNKNOWN, femaleConfidence = 0.48f),
                 genderState = juvenileBoy,
                 personFilter = PersonFilter.WOMEN_ONLY
+            )
+        )
+        // Smooth-skinned adult woman (0.68f, isLikelyJuvenile=true) MUST STILL be accepted (Female-First Before Child-Reject)
+        val smoothAdultWoman = dimAngledWoman.copy(emaFemaleConf = 0.68f, isLikelyJuvenile = true)
+        assertTrue(
+            PersonDetectorEngine.shouldAcceptStreamTarget(
+                region = angledRegion.copy(femaleConfidence = 0.68f),
+                genderState = smoothAdultWoman,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                observationLevel = com.example.domain.model.AiObservationLevel.HUMAN_PRECISION,
+                confidenceThreshold = 0.78f
             )
         )
     }
@@ -6630,6 +6668,98 @@ class PersonTrackingAndBlurTest {
             nowElapsedNanos = 65_000_000_000L
         )
         assertEquals(19, afterExit.tracks.size)
+    }
+
+    @Test
+    fun unifiedAuditEngineFemaleFirstBeforeChildRejectAndUnlimitedGroupLocks() {
+        val engine = com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine(
+            persistenceMs = 1800L,
+            motionAlpha = 0.72f
+        )
+        // 1. Smooth-skinned adult woman (0.65f, childScore=0.94f) -> ACCEPTED (Female-First)
+        val womanSignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
+            trackId = "w1",
+            bounds = RectF(0.10f, 0.15f, 0.28f, 0.45f),
+            faceScore = 0.95f,
+            femaleVisualScore = 0.65f,
+            maleVisualScore = 0.20f,
+            childScore = 0.94f,
+            timestampMs = 1_000L
+        )
+        // 2. Ambiguous boy (0.42f, childScore=0.94f) -> STRICTLY REJECTED
+        val boySignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
+            trackId = "b1",
+            bounds = RectF(0.35f, 0.20f, 0.48f, 0.40f),
+            faceScore = 0.90f,
+            femaleVisualScore = 0.42f,
+            maleVisualScore = 0.45f,
+            childScore = 0.94f,
+            timestampMs = 1_000L
+        )
+        // 3. Clear man (male=0.88f, female=0.12f) -> STRICTLY REJECTED
+        val manSignal = com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
+            trackId = "m1",
+            bounds = RectF(0.60f, 0.12f, 0.80f, 0.46f),
+            faceScore = 0.96f,
+            femaleVisualScore = 0.12f,
+            maleVisualScore = 0.88f,
+            childScore = 0.05f,
+            voiceMaleScore = 0.90f,
+            timestampMs = 1_000L
+        )
+
+        val initialLocks = engine.evaluate(
+            candidates = listOf(womanSignal, boySignal, manSignal),
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 1_000L
+        )
+        assertEquals(listOf("w1"), initialLocks.map { it.trackId })
+
+        // 4. Active SessionLock on w1 survives >60s even when childScore=0.98f & opposite male voice plays
+        val heldAfterMinute = engine.evaluate(
+            candidates = listOf(
+                womanSignal.copy(
+                    femaleVisualScore = 0.20f,
+                    maleVisualScore = 0.85f,
+                    childScore = 0.98f,
+                    voiceMaleScore = 0.95f,
+                    timestampMs = 65_000L
+                )
+            ),
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 65_000L
+        )
+        assertEquals(listOf("w1"), heldAfterMinute.map { it.trackId })
+        assertTrue(engine.hasActiveLock("w1"))
+
+        // 5. Unlimited multi-face group scene: 12 women locked simultaneously with no cap
+        engine.clear()
+        val group = (0 until 12).map { idx ->
+            com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal(
+                trackId = "gw_$idx",
+                bounds = RectF((idx % 4) * 0.22f, (idx / 4) * 0.30f, (idx % 4) * 0.22f + 0.18f, (idx / 4) * 0.30f + 0.24f),
+                faceScore = 0.92f,
+                femaleVisualScore = 0.62f,
+                maleVisualScore = 0.25f,
+                childScore = 0.90f,
+                timestampMs = 2_000L
+            )
+        }
+        val groupLocks = engine.evaluate(
+            candidates = group,
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 2_000L
+        )
+        assertEquals(12, groupLocks.size)
+
+        // 6. Grace period: missing target drops only after PERSISTENCE_MS (1800ms)
+        val afterGrace = engine.evaluate(
+            candidates = group.drop(1).map { it.copy(timestampMs = 4_000L) },
+            selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+            nowMs = 4_000L
+        )
+        assertEquals(11, afterGrace.size)
+        assertFalse(engine.hasActiveLock("gw_0"))
     }
 }
 

@@ -9,6 +9,9 @@ import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
+import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
+import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurTarget
@@ -116,6 +119,7 @@ class PersonDetectorEngine(
     )
 
     private val scopedAudioMemory = ScopedAudioConfirmationMemory(SESSION_LOCK_MAX_IDLE_MS)
+    private val unifiedAuditEngine = UnifiedAuditEngine(persistenceMs = PersonMotionTracker.PERSISTENCE_MS, motionAlpha = 0.72f)
     private val lockedFilterTracks = LinkedHashMap<Int, LockedFilterEntry>()
     @Volatile private var lockedFilterTrackId: Int? = null
     @Volatile private var lockedFilterNormBounds: RectF? = null
@@ -327,6 +331,7 @@ class PersonDetectorEngine(
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
         synchronized(lockedFilterTracks) { lockedFilterTracks.clear() }
         scopedAudioMemory.clear()
+        unifiedAuditEngine.clear()
         streamScanSeq = 0
         lockedFilterTrackId = null
         lockedFilterNormBounds = null
@@ -830,7 +835,33 @@ class PersonDetectorEngine(
                                         )
                                     }
                                     val calibratedConf = avFusion.boostedFemaleConf
-                                    val isJuvenileBlocked = avFusion.suppressChildAmbiguity
+                                    val hasActiveLockBeforeChildCheck = hasVerifiedLockUnderOverlay ||
+                                        isHardLockedCandidate ||
+                                        (prevGenderState?.isIdentityLocked == true &&
+                                            prevGenderState.latchedGender == expectedFilterGender) ||
+                                        (trackingId != null && unifiedAuditEngine.hasActiveLock(trackingId.toString()))
+                                    val childExclusionScore = if (rawPrediction.isLikelyJuvenile) 0.92f else 0f
+                                    // Female-First Before Child-Reject: NEVER reject an already locked or visually matched woman as a child.
+                                    val isJuvenileBlocked = if (personFilter == PersonFilter.WOMEN_AND_MEN || hasActiveLockBeforeChildCheck) {
+                                        false
+                                    } else {
+                                        val selectedAuditGender = if (personFilter == PersonFilter.WOMEN_ONLY) {
+                                            TargetGender.WOMEN
+                                        } else {
+                                            TargetGender.MEN
+                                        }
+                                        val targetAcceptanceScore = if (personFilter == PersonFilter.WOMEN_ONLY) {
+                                            calibratedConf
+                                        } else {
+                                            1f - calibratedConf
+                                        }
+                                        UnifiedAuditEngine.isHardChildBlocked(
+                                            childExclusionScore = childExclusionScore,
+                                            targetAcceptanceScore = targetAcceptanceScore,
+                                            selectedGender = selectedAuditGender,
+                                            hasActiveSessionLock = false
+                                        )
+                                    }
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
                                         rawPrediction.lowerFaceMaleCueScore >= 0.46f &&
                                         calibratedConf < 0.72f
@@ -1229,6 +1260,32 @@ class PersonDetectorEngine(
                         }
                     }
                 }
+            }
+
+            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN && acceptedRegions.isNotEmpty()) {
+                val selectedAuditGender = if (personFilter == PersonFilter.WOMEN_ONLY) {
+                    TargetGender.WOMEN
+                } else {
+                    TargetGender.MEN
+                }
+                val auditSignals = acceptedRegions.mapIndexed { idx, r ->
+                    CandidateSignal(
+                        trackId = (r.trackingId ?: (100_000 + idx)).toString(),
+                        bounds = RectF(r.bounds),
+                        faceScore = 1f,
+                        femaleVisualScore = r.femaleConfidence,
+                        maleVisualScore = 1f - r.femaleConfidence,
+                        childScore = 0f,
+                        voiceFemaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null,
+                        voiceMaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null,
+                        timestampMs = nowMs
+                    )
+                }
+                unifiedAuditEngine.evaluate(
+                    candidates = auditSignals,
+                    selectedGender = selectedAuditGender,
+                    nowMs = nowMs
+                )
             }
 
             var hasForegroundPersonPresence = acceptedRegions.isNotEmpty()
@@ -3018,9 +3075,10 @@ class PersonDetectorEngine(
         }
 
         /**
-         * Zero-Leak child / young-boy false-blur exclusion guard.
-         * When juvenile/smooth-child features or high-pitched child voice cues are flagged,
-         * reject ambiguous/moderate adult gender predictions unless overwhelmingly separated.
+         * Female-First Before Child-Reject Zero-Leak exclusion guard.
+         * Decouples childExclusionScore from target acceptance via [UnifiedAuditEngine]:
+         * - NEVER blocks a target with an active SessionLock ([genderState.isIdentityLocked] or [genderState.audioConfirmedMatch]).
+         * - NEVER blocks a visually matched woman (emaFemaleConf >= 0.56f) as an uncertain child.
          */
         fun isLikelyChildOrAmbiguousMatch(
             genderState: TrackedGenderState,
@@ -3028,17 +3086,28 @@ class PersonDetectorEngine(
         ): Boolean {
             if (personFilter == PersonFilter.WOMEN_AND_MEN) return false
             if (!genderState.isLikelyJuvenile) return false
-            // Asymmetric Zero-Leak juvenile exclusion: WOMEN_ONLY enforces a stricter threshold
-            val profile = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
-                when (personFilter) {
-                    PersonFilter.WOMEN_ONLY -> com.example.shared.SharedPersonFilter.WOMEN_ONLY
-                    PersonFilter.MEN_ONLY -> com.example.shared.SharedPersonFilter.MEN_ONLY
-                    PersonFilter.WOMEN_AND_MEN -> com.example.shared.SharedPersonFilter.WOMEN_AND_MEN
-                }
-            )
+            val expectedGender = when (personFilter) {
+                PersonFilter.WOMEN_ONLY -> DetectedGender.FEMALE
+                PersonFilter.MEN_ONLY -> DetectedGender.MALE
+                PersonFilter.WOMEN_AND_MEN -> DetectedGender.UNKNOWN
+            }
+            val hasActiveLock = (genderState.isIdentityLocked || genderState.audioConfirmedMatch) &&
+                genderState.latchedGender == expectedGender
+            if (hasActiveLock) return false
+            val childExclusionScore = 0.92f
             return when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> genderState.emaFemaleConf < profile.juvenileStrictBound
-                PersonFilter.MEN_ONLY -> genderState.emaFemaleConf > profile.juvenileStrictBound
+                PersonFilter.WOMEN_ONLY -> UnifiedAuditEngine.isHardChildBlocked(
+                    childExclusionScore = childExclusionScore,
+                    targetAcceptanceScore = genderState.emaFemaleConf,
+                    selectedGender = TargetGender.WOMEN,
+                    hasActiveSessionLock = false
+                )
+                PersonFilter.MEN_ONLY -> UnifiedAuditEngine.isHardChildBlocked(
+                    childExclusionScore = childExclusionScore,
+                    targetAcceptanceScore = 1f - genderState.emaFemaleConf,
+                    selectedGender = TargetGender.MEN,
+                    hasActiveSessionLock = false
+                )
                 PersonFilter.WOMEN_AND_MEN -> false
             }
         }
@@ -3052,7 +3121,6 @@ class PersonDetectorEngine(
         ): Boolean {
             if (personFilter == PersonFilter.WOMEN_AND_MEN) return true
             val state = genderState ?: return false
-            if (isLikelyChildOrAmbiguousMatch(state, personFilter)) return false
             val femaleVotes = state.recentVotes.count { it == DetectedGender.FEMALE }
             val maleVotes = state.recentVotes.count { it == DetectedGender.MALE }
             val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
@@ -3065,25 +3133,29 @@ class PersonDetectorEngine(
                 minFemaleConfidence = minFemConf,
                 maxFemaleConfidenceForMale = maxFemForMale
             )
+            // Female-First Before Child-Reject: check active SessionLock and clear visual match BEFORE child exclusion.
+            if (personFilter == PersonFilter.WOMEN_ONLY) {
+                val womenProfile = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
+                    com.example.shared.SharedPersonFilter.WOMEN_ONLY
+                )
+                val lockedFemaleHold = (state.isIdentityLocked || state.audioConfirmedMatch) &&
+                    state.latchedGender == DetectedGender.FEMALE &&
+                    state.confirmedFrames >= 1 &&
+                    !(maleVotes >= womenProfile.oppositeVotesToUnlock &&
+                        femaleVotes <= 1 &&
+                        state.emaFemaleConf <= womenProfile.unlockEmaLimit)
+                if (lockedFemaleHold) return true
+                // Scoped audio memory fallback: strictly target-bound, zero male votes
+                if (state.audioConfirmedMatch &&
+                    state.latchedGender == DetectedGender.FEMALE &&
+                    state.emaFemaleConf >= 0.56f &&
+                    maleVotes == 0
+                ) return true
+            }
+            if (isLikelyChildOrAmbiguousMatch(state, personFilter)) return false
             return when (personFilter) {
                 PersonFilter.WOMEN_ONLY -> {
-                    val womenProfile = com.example.shared.SharedStrictFilterEngine.resolveAsymmetricAuditProfile(
-                        com.example.shared.SharedPersonFilter.WOMEN_ONLY
-                    )
                     val femaleAcceptFloor = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
-                    val lockedFemaleHold = (state.isIdentityLocked || state.audioConfirmedMatch) &&
-                        state.latchedGender == DetectedGender.FEMALE &&
-                        state.confirmedFrames >= 1 &&
-                        !(maleVotes >= womenProfile.oppositeVotesToUnlock &&
-                            femaleVotes <= 1 &&
-                            state.emaFemaleConf <= womenProfile.unlockEmaLimit)
-                    if (lockedFemaleHold) return true
-                    // Scoped audio memory fallback: strictly target-bound, zero male votes
-                    if (state.audioConfirmedMatch &&
-                        state.latchedGender == DetectedGender.FEMALE &&
-                        state.emaFemaleConf >= 0.56f &&
-                        maleVotes == 0
-                    ) return true
                     // Decoupled visual fallback for dim/angled/silent real women:
                     // only activates when Zero-Leak exclusions (child/ambiguity + maleVotes == 0) are clean.
                     val cleanFemaleIdentity = maleVotes == 0 &&
@@ -3303,11 +3375,12 @@ class PersonDetectorEngine(
                 firstSeenAtMs = preservedFirstSeen,
                 isIdentityLocked = when {
                     preserveLockOnSilentOrMissingScore -> prevState.isIdentityLocked
-                    prediction.isLikelyJuvenile -> false
+                    prevState?.isIdentityLocked == true && !flippedByConsensus -> true
+                    prediction.isLikelyJuvenile && prediction.femaleConfidence in 0.25f..0.55f -> false
                     else -> becameLocked
                 },
                 unifiedTrackId = prevState?.unifiedTrackId,
-                isLikelyJuvenile = if (preserveLockOnSilentOrMissingScore) false else prediction.isLikelyJuvenile,
+                isLikelyJuvenile = if (preserveLockOnSilentOrMissingScore || (prevState?.isIdentityLocked == true && !flippedByConsensus)) false else prediction.isLikelyJuvenile,
                 audioConfirmedMatch = prevState?.audioConfirmedMatch == true
             )
         }

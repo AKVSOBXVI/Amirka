@@ -96,9 +96,25 @@ object AudioVisualFusionEngine {
         frameHumanCount: Int = 1
     ): AudioVisualFusionResult {
         val baseConf = visualFemaleConf.coerceIn(0f, 1f)
-        // Visual-only juvenile ambiguity flag: audio is NEVER allowed to cancel or block blur on
-        // a visually adult face just because background audio is silent or high-pitched.
-        val visualJuvenileAmbiguous = isLikelyJuvenile && baseConf in 0.18f..0.82f
+        // Female-First Before Child-Reject: decouple childExclusionScore from femaleAcceptanceScore
+        // via UnifiedAuditEngine so visually matched women (>= 0.56f) are NEVER blocked as ambiguous children,
+        // and audio is NEVER allowed to cancel or block blur on a visually matched face.
+        val childExclusionScore = if (isLikelyJuvenile) 0.92f else 0f
+        val visualJuvenileAmbiguous = when (personFilter) {
+            PersonFilter.WOMEN_ONLY -> com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine.isHardChildBlocked(
+                childExclusionScore = childExclusionScore,
+                targetAcceptanceScore = baseConf,
+                selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.WOMEN,
+                hasActiveSessionLock = false
+            )
+            PersonFilter.MEN_ONLY -> com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine.isHardChildBlocked(
+                childExclusionScore = childExclusionScore,
+                targetAcceptanceScore = 1f - baseConf,
+                selectedGender = com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender.MEN,
+                hasActiveSessionLock = false
+            )
+            PersonFilter.WOMEN_AND_MEN -> false
+        }
 
         if (!isHuman || !hasVisualModelScore || personFilter == PersonFilter.WOMEN_AND_MEN) {
             return AudioVisualFusionResult(
