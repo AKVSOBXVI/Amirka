@@ -948,8 +948,8 @@ class GhaddViewModel(
     private val liveVideoGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private val liveVideoUnifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
-        motionAlpha = 0.86f,
-        lookaheadSec = 0.035f
+        motionAlpha = 0.88f,
+        lookaheadSec = 0.032f
     )
     private var lastLiveVideoSettingsSignature: String? = null
     private var lastLiveAnglesDeg: List<Float> = emptyList()
@@ -968,8 +968,8 @@ class GhaddViewModel(
     private val liveCameraGenderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private val liveCameraUnifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
-        motionAlpha = 0.86f,
-        lookaheadSec = 0.035f
+        motionAlpha = 0.88f,
+        lookaheadSec = 0.032f
     )
     private var lastLiveCameraNormalizedRegions: List<RectF> = emptyList()
     private var lastLiveCameraAnglesDeg: List<Float> = emptyList()
@@ -1223,36 +1223,62 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                val rawStrictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                     if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                         stabilizedFaces
                     } else {
                         filterSelection.acceptedRegions
                     }
                 )
-                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && strictFaces.isNotEmpty()) {
+                val vetoedCameraBounds = mutableListOf<RectF>()
+                val strictFaces = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rawStrictFaces.isNotEmpty()) {
                     val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
                         TargetGender.WOMEN
                     } else {
                         TargetGender.MEN
                     }
-                    liveCameraUnifiedAuditEngine.evaluate(
-                        candidates = strictFaces.mapIndexed { idx, r ->
+                    val camHint = latestLiveCameraAudioHint
+                    val camVoiceFemale = if (camHint.isFresh(nowMs) && camHint.type == com.example.ai.AudioGenderHintType.LIKELY_FEMALE) camHint.confidence else null
+                    val camVoiceMale = if (camHint.isFresh(nowMs) && camHint.type == com.example.ai.AudioGenderHintType.LIKELY_MALE) camHint.confidence else null
+                    val auditOutput = liveCameraUnifiedAuditEngine.evaluate(
+                        candidates = rawStrictFaces.mapIndexed { idx, r ->
                             CandidateSignal(
                                 trackId = (r.trackingId ?: (200_000 + idx)).toString(),
                                 bounds = RectF(r.bounds),
                                 faceScore = 1f,
                                 femaleVisualScore = r.femaleConfidence,
                                 maleVisualScore = 1f - r.femaleConfidence,
-                                beardMustacheScore = 0f,
-                                childScore = 0f,
+                                beardMustacheScore = r.beardMustacheScore,
+                                childScore = r.childScore,
+                                voiceFemaleScore = r.voiceFemaleScore ?: camVoiceFemale,
+                                voiceMaleScore = r.voiceMaleScore ?: camVoiceMale,
                                 timestampMs = nowMs
                             )
                         },
                         selectedGender = selectedAuditGender,
                         nowMs = nowMs
                     )
-                    liveCameraUnifiedAuditEngine.predictBoundsAt(nowMs)
+                    val vetoedIds = auditOutput.vetoedTrackIds
+                    if (vetoedIds.isNotEmpty()) {
+                        val vetoedIntIds = vetoedIds.mapNotNull { it.toIntOrNull() }.toHashSet()
+                        if (vetoedIntIds.isNotEmpty()) {
+                            liveCameraTracker.evictTracksByIds(vetoedIntIds)
+                        }
+                    }
+                    val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
+                    val kept = rawStrictFaces.filterIndexed { idx, r ->
+                        val tidStr = (r.trackingId ?: (200_000 + idx)).toString()
+                        if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
+                            true
+                        } else {
+                            vetoedCameraBounds.add(RectF(r.bounds))
+                            false
+                        }
+                    }
+                    liveCameraUnifiedAuditEngine.predictAt(nowMs)
+                    kept
+                } else {
+                    rawStrictFaces
                 }
                 val oppositeCameraGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
@@ -1267,12 +1293,12 @@ class GhaddViewModel(
                 val rejectedForCameraEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    (rawResult.rejectedFaceBounds + oppositeCameraBounds).distinct()
+                    (rawResult.rejectedFaceBounds + oppositeCameraBounds + vetoedCameraBounds).distinct()
                 }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
-                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds + vetoedCameraBounds).distinct()
                 }
                 val result = rawResult.copy(
                     faceRegions = strictFaces,
@@ -1775,36 +1801,62 @@ class GhaddViewModel(
                     minFemaleConfidence = minFemConf,
                     maxFemaleConfidenceForMale = maxFemForMale
                 )
-                val strictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                val rawStrictFaces = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                     if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                         stabilizedFaces
                     } else {
                         filterSelection.acceptedRegions
                     }
                 )
-                if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && strictFaces.isNotEmpty()) {
+                val vetoedLiveBounds = mutableListOf<RectF>()
+                val strictFaces = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rawStrictFaces.isNotEmpty()) {
                     val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
                         TargetGender.WOMEN
                     } else {
                         TargetGender.MEN
                     }
-                    liveVideoUnifiedAuditEngine.evaluate(
-                        candidates = strictFaces.mapIndexed { idx, r ->
+                    val vidHint = latestLiveVideoAudioHint
+                    val vidVoiceFemale = if (vidHint.isFresh(nowMs) && vidHint.type == com.example.ai.AudioGenderHintType.LIKELY_FEMALE) vidHint.confidence else null
+                    val vidVoiceMale = if (vidHint.isFresh(nowMs) && vidHint.type == com.example.ai.AudioGenderHintType.LIKELY_MALE) vidHint.confidence else null
+                    val auditOutput = liveVideoUnifiedAuditEngine.evaluate(
+                        candidates = rawStrictFaces.mapIndexed { idx, r ->
                             CandidateSignal(
                                 trackId = (r.trackingId ?: (300_000 + idx)).toString(),
                                 bounds = RectF(r.bounds),
                                 faceScore = 1f,
                                 femaleVisualScore = r.femaleConfidence,
                                 maleVisualScore = 1f - r.femaleConfidence,
-                                beardMustacheScore = 0f,
-                                childScore = 0f,
+                                beardMustacheScore = r.beardMustacheScore,
+                                childScore = r.childScore,
+                                voiceFemaleScore = r.voiceFemaleScore ?: vidVoiceFemale,
+                                voiceMaleScore = r.voiceMaleScore ?: vidVoiceMale,
                                 timestampMs = nowMs
                             )
                         },
                         selectedGender = selectedAuditGender,
                         nowMs = nowMs
                     )
-                    liveVideoUnifiedAuditEngine.predictBoundsAt(nowMs)
+                    val vetoedIds = auditOutput.vetoedTrackIds
+                    if (vetoedIds.isNotEmpty()) {
+                        val vetoedIntIds = vetoedIds.mapNotNull { it.toIntOrNull() }.toHashSet()
+                        if (vetoedIntIds.isNotEmpty()) {
+                            liveVideoTracker.evictTracksByIds(vetoedIntIds)
+                        }
+                    }
+                    val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
+                    val kept = rawStrictFaces.filterIndexed { idx, r ->
+                        val tidStr = (r.trackingId ?: (300_000 + idx)).toString()
+                        if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
+                            true
+                        } else {
+                            vetoedLiveBounds.add(RectF(r.bounds))
+                            false
+                        }
+                    }
+                    liveVideoUnifiedAuditEngine.predictAt(nowMs)
+                    kept
+                } else {
+                    rawStrictFaces
                 }
                 val oppositeLiveGender = when (activeSettings.personFilter) {
                     PersonFilter.WOMEN_ONLY -> DetectedGender.MALE
@@ -1819,12 +1871,12 @@ class GhaddViewModel(
                 val rejectedForLiveEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    (rawResult.rejectedFaceBounds + oppositeLiveBounds).distinct()
+                    (rawResult.rejectedFaceBounds + oppositeLiveBounds + vetoedLiveBounds).distinct()
                 }
                 val combinedRejectedBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     rawResult.rejectedFaceBounds
                 } else {
-                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                    (rawResult.rejectedFaceBounds + filterSelection.rejectedBounds + vetoedLiveBounds).distinct()
                 }
                 val result = rawResult.copy(
                     faceRegions = strictFaces,

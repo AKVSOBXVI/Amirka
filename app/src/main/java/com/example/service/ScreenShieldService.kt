@@ -49,6 +49,7 @@ import android.view.Choreographer
 import android.view.Gravity
 import android.view.View
 import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.LockedTarget
 import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
 import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import android.view.WindowManager
@@ -162,8 +163,8 @@ class ScreenShieldService : Service() {
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
     private val unifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
-        motionAlpha = 0.86f,
-        lookaheadSec = 0.035f
+        motionAlpha = 0.88f,
+        lookaheadSec = 0.032f
     )
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
@@ -394,7 +395,9 @@ class ScreenShieldService : Service() {
 
     private fun attachOverlayWindow() {
         if (overlayView != null) return
-        val view = ShieldOverlayView(this)
+        val view = ShieldOverlayView(this).apply {
+            auditPredictor = { predictNowMs -> unifiedAuditEngine.predictAt(predictNowMs) }
+        }
         val layoutType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
         } else {
@@ -545,39 +548,68 @@ class ScreenShieldService : Service() {
                             minFemaleConfidence = minFemConf,
                             maxFemaleConfidenceForMale = maxFemForMale
                         )
-                        val filteredRegions = StrictPersonFilterEngine.filterStrictlyLockedEligible(
+                        val rawFilteredRegions = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                             if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                                 stabilizedRegions
                             } else {
                                 filterSelection.acceptedRegions
                             }
                         )
-                        if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && filteredRegions.isNotEmpty()) {
+                        val vetoedShieldBounds = mutableListOf<RectF>()
+                        val filteredRegions = if (activeSettings.personFilter != PersonFilter.WOMEN_AND_MEN && rawFilteredRegions.isNotEmpty()) {
                             val selectedAuditGender = if (activeSettings.personFilter == PersonFilter.WOMEN_ONLY) {
                                 TargetGender.WOMEN
                             } else {
                                 TargetGender.MEN
                             }
-                            val auditSignals = filteredRegions.mapIndexed { idx, r ->
+                            val fw = frameBitmap.width.coerceAtLeast(1).toFloat()
+                            val fh = frameBitmap.height.coerceAtLeast(1).toFloat()
+                            val auditSignals = rawFilteredRegions.mapIndexed { idx, r ->
                                 CandidateSignal(
                                     trackId = (r.trackingId ?: (100_000 + idx)).toString(),
-                                    bounds = RectF(r.bounds),
+                                    bounds = RectF(
+                                        (r.bounds.left / fw).coerceIn(0f, 1f),
+                                        (r.bounds.top / fh).coerceIn(0f, 1f),
+                                        (r.bounds.right / fw).coerceIn(0f, 1f),
+                                        (r.bounds.bottom / fh).coerceIn(0f, 1f)
+                                    ),
                                     faceScore = 1f,
                                     femaleVisualScore = r.femaleConfidence,
                                     maleVisualScore = 1f - r.femaleConfidence,
-                                    childScore = 0f,
+                                    beardMustacheScore = r.beardMustacheScore,
+                                    childScore = r.childScore,
+                                    voiceFemaleScore = r.voiceFemaleScore,
+                                    voiceMaleScore = r.voiceMaleScore,
                                     timestampMs = nowMs
                                 )
                             }
-                            val evaluatedAudit = unifiedAuditEngine.evaluate(
+                            val auditOutput = unifiedAuditEngine.evaluate(
                                 candidates = auditSignals,
                                 selectedGender = selectedAuditGender,
                                 nowMs = nowMs
                             )
-                            val predictedAudit = unifiedAuditEngine.predictBoundsAt(nowMs)
-                            if (evaluatedAudit.isEmpty() && predictedAudit.isEmpty() && filteredRegions.isNotEmpty()) {
-                                // Immediate opposite-gender veto cleared all tracks
+                            val vetoedIds = auditOutput.vetoedTrackIds
+                            if (vetoedIds.isNotEmpty()) {
+                                val vetoedIntIds = vetoedIds.mapNotNull { it.toIntOrNull() }.toHashSet()
+                                if (vetoedIntIds.isNotEmpty()) {
+                                    motionTracker.evictTracksByIds(vetoedIntIds)
+                                }
+                                mainHandler.post { overlayView?.evictTrackIds(vetoedIds) }
                             }
+                            val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
+                            val kept = rawFilteredRegions.filterIndexed { idx, r ->
+                                val tidStr = (r.trackingId ?: (100_000 + idx)).toString()
+                                if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
+                                    true
+                                } else {
+                                    vetoedShieldBounds.add(RectF(r.bounds))
+                                    false
+                                }
+                            }
+                            unifiedAuditEngine.predictAt(nowMs)
+                            kept
+                        } else {
+                            rawFilteredRegions
                         }
                         val oppositeShieldGender = when (activeSettings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
@@ -592,12 +624,12 @@ class ScreenShieldService : Service() {
                         val rejectedForShieldEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             emptyList()
                         } else {
-                            (rawDetection.rejectedFaceBounds + oppositeShieldBounds).distinct()
+                            (rawDetection.rejectedFaceBounds + oppositeShieldBounds + vetoedShieldBounds).distinct()
                         }
                         val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             rawDetection.rejectedFaceBounds
                         } else {
-                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds + vetoedShieldBounds).distinct()
                         }
 
                         val result = rawDetection.copy(
@@ -2058,6 +2090,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var lastStepUptimeNanos: Long = 0L
     private var activeWatchdogTtlMs: Long = DEFAULT_OVERLAY_WATCHDOG_TTL_MS
     private var vsyncScheduled = false
+    var auditPredictor: ((Long) -> List<LockedTarget>)? = null
 
     private val choreographer: Choreographer? = runCatching { Choreographer.getInstance() }.getOrNull()
     private val vsyncCallback = Choreographer.FrameCallback { frameTimeNanos ->
@@ -2276,6 +2309,37 @@ private class ShieldOverlayView(context: Context) : View(context) {
         scheduleNextAnimFrame()
     }
 
+    fun evictTrackIds(vetoedTrackIds: Set<String>) {
+        if (vetoedTrackIds.isEmpty() || activeRectCount == 0) return
+        val vetoInts = vetoedTrackIds.mapNotNull { it.toIntOrNull() }.toHashSet()
+        if (vetoInts.isEmpty()) return
+        var write = 0
+        for (read in 0 until activeRectCount) {
+            val tid = trackIdPool[read]
+            if (tid in vetoInts) continue
+            if (write != read) {
+                baseTargetRectPool[write].set(baseTargetRectPool[read])
+                displayRectPool[write].set(displayRectPool[read])
+                trackIdPool[write] = tid
+                velocityXPool[write] = velocityXPool[read]
+                velocityYPool[write] = velocityYPool[read]
+                velocityPerSecXPool[write] = velocityPerSecXPool[read]
+                velocityPerSecYPool[write] = velocityPerSecYPool[read]
+                accelPerSecXPool[write] = accelPerSecXPool[read]
+                accelPerSecYPool[write] = accelPerSecYPool[read]
+                targetAnglePool[write] = targetAnglePool[read]
+                displayAnglePool[write] = displayAnglePool[read]
+            }
+            write++
+        }
+        activeRectCount = write
+        if (activeRectCount == 0) {
+            clearOverlay()
+        } else {
+            invalidate()
+        }
+    }
+
     fun clearOverlay() {
         activeRectCount = 0
         lastConfirmedUiMs = 0L
@@ -2333,10 +2397,31 @@ private class ShieldOverlayView(context: Context) : View(context) {
         val damping = kotlin.math.exp(-rawSinceSec * 2.8).toFloat()
 
         val angleAlpha = (1.0 - kotlin.math.exp(-dtMs / 18.0)).toFloat().coerceIn(0.03f, 0.88f)
+        val auditPredictions = auditPredictor?.invoke(SystemClock.elapsedRealtime()).orEmpty()
+        val auditByTrackId = if (auditPredictions.isNotEmpty()) {
+            val map = HashMap<Int, LockedTarget>(auditPredictions.size)
+            for (target in auditPredictions) {
+                target.trackId.toIntOrNull()?.let { map[it] = target }
+            }
+            map
+        } else {
+            null
+        }
 
         for (i in 0 until activeRectCount) {
             val cur = displayRectPool[i]
             val base = baseTargetRectPool[i]
+            val auditPred = auditByTrackId?.get(trackIdPool[i])
+            if (auditPred != null) {
+                val pb = auditPred.bounds
+                if (pb.width() in 0.01f..1f && pb.height() in 0.01f..1f) {
+                    val pw = pb.width()
+                    val ph = pb.height()
+                    val pl = pb.left.coerceIn(0f, (1f - pw).coerceAtLeast(0f))
+                    val pt = pb.top.coerceIn(0f, (1f - ph).coerceAtLeast(0f))
+                    base.set(pl, pt, (pl + pw).coerceIn(pl, 1f), (pt + ph).coerceIn(pt, 1f))
+                }
+            }
             val rawVx = velocityPerSecXPool[i].coerceIn(
                 -com.example.shared.SharedMotionTracker.MAX_VELOCITY_X_PER_SEC,
                 com.example.shared.SharedMotionTracker.MAX_VELOCITY_X_PER_SEC

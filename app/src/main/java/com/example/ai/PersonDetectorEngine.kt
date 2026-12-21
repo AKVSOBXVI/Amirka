@@ -124,8 +124,8 @@ class PersonDetectorEngine(
     private val scopedAudioMemory = ScopedAudioConfirmationMemory(SESSION_LOCK_MAX_IDLE_MS)
     private val unifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
-        motionAlpha = 0.86f,
-        lookaheadSec = 0.035f
+        motionAlpha = 0.88f,
+        lookaheadSec = 0.032f
     )
     private val lockedFilterTracks = LinkedHashMap<Int, LockedFilterEntry>()
     @Volatile private var lockedFilterTrackId: Int? = null
@@ -760,6 +760,10 @@ class PersonDetectorEngine(
                 var auxBias = cachedAuxBias
                 var nextGenderState: TrackedGenderState? = prevGenderState
                 var usedBodyAttireFallback = false
+                var regionBeardScore = trackingId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                var regionChildScore = if (prevGenderState?.isLikelyJuvenile == true) 0.92f else 0f
+                val regionVoiceFemale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
+                val regionVoiceMale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
 
                 if (shouldRunHeavyCropAnalysis && (subjectSpeciesFilter != null || genderClassifier != null)) {
                     val crop = extractAlignedFaceCrop(bitmap, baseRegion)
@@ -913,6 +917,8 @@ class PersonDetectorEngine(
                                         rawPrediction.lowerFaceMaleCueScore >= 0.30f &&
                                         calibratedConf < 0.82f
 
+                                    regionBeardScore = rawPrediction.lowerFaceMaleCueScore
+                                    regionChildScore = childExclusionScore
                                     if (trackingId != null) {
                                         synchronized(faceBeardScoreCache) {
                                             faceBeardScoreCache[trackingId] = rawPrediction.lowerFaceMaleCueScore
@@ -1122,10 +1128,19 @@ class PersonDetectorEngine(
                 val resolvedRegionBase = if (nextGenderState != null) {
                     baseRegion.copy(
                         gender = nextGenderState.latchedGender,
-                        femaleConfidence = nextGenderState.emaFemaleConf
+                        femaleConfidence = nextGenderState.emaFemaleConf,
+                        beardMustacheScore = regionBeardScore,
+                        childScore = regionChildScore,
+                        voiceFemaleScore = regionVoiceFemale,
+                        voiceMaleScore = regionVoiceMale
                     )
                 } else {
-                    baseRegion
+                    baseRegion.copy(
+                        beardMustacheScore = regionBeardScore,
+                        childScore = regionChildScore,
+                        voiceFemaleScore = regionVoiceFemale,
+                        voiceMaleScore = regionVoiceMale
+                    )
                 }
 
                 val isUnclearVerifiedFemale = streamMode &&
@@ -1362,8 +1377,14 @@ class PersonDetectorEngine(
                 }
                 val auditSignals = acceptedRegions.mapIndexed { idx, r ->
                     val tid = r.trackingId
-                    val beardScore = tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                    val beardScore = max(
+                        r.beardMustacheScore,
+                        tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                    )
                     val gState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+                    val childScore = max(r.childScore, if (gState?.isLikelyJuvenile == true) 0.92f else 0f)
+                    val vFemale = r.voiceFemaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
+                    val vMale = r.voiceMaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
                     CandidateSignal(
                         trackId = (tid ?: (100_000 + idx)).toString(),
                         bounds = RectF(r.bounds),
@@ -1371,21 +1392,33 @@ class PersonDetectorEngine(
                         femaleVisualScore = r.femaleConfidence,
                         maleVisualScore = 1f - r.femaleConfidence,
                         beardMustacheScore = beardScore,
-                        childScore = if (gState?.isLikelyJuvenile == true) 0.92f else 0f,
-                        voiceFemaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null,
-                        voiceMaleScore = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null,
+                        childScore = childScore,
+                        voiceFemaleScore = vFemale,
+                        voiceMaleScore = vMale,
                         timestampMs = nowMs
                     )
                 }
-                val lockedByAudit = unifiedAuditEngine.evaluate(
+                val auditOutput = unifiedAuditEngine.evaluate(
                     candidates = auditSignals,
                     selectedGender = selectedAuditGender,
                     nowMs = nowMs
                 )
-                val survivingIds = lockedByAudit.map { it.trackId }.toHashSet()
+                val vetoedIds = auditOutput.vetoedTrackIds
+                if (vetoedIds.isNotEmpty()) {
+                    for (vetoIdStr in vetoedIds) {
+                        val vetoIntId = vetoIdStr.toIntOrNull()
+                        if (vetoIntId != null) {
+                            evictLockedFilterTrack(vetoIntId)
+                            scopedAudioMemory.evictTrack(vetoIntId)
+                            synchronized(faceBeardScoreCache) { faceBeardScoreCache.remove(vetoIntId) }
+                            synchronized(genderTrackStates) { genderTrackStates.remove(vetoIntId) }
+                        }
+                    }
+                }
+                val survivingIds = auditOutput.activeTargets.map { it.trackId }.toHashSet()
                 val keptRegions = acceptedRegions.filterIndexed { idx, r ->
                     val tidStr = (r.trackingId ?: (100_000 + idx)).toString()
-                    if (survivingIds.contains(tidStr)) {
+                    if (!vetoedIds.contains(tidStr) && survivingIds.contains(tidStr)) {
                         true
                     } else {
                         rejectedBounds.add(RectF(r.bounds))
@@ -1397,7 +1430,7 @@ class PersonDetectorEngine(
                     acceptedRegions.addAll(keptRegions)
                 }
                 // Warm millisecond lookahead prediction state immediately
-                unifiedAuditEngine.predictBoundsAt(nowMs)
+                unifiedAuditEngine.predictAt(nowMs)
             }
 
             var hasForegroundPersonPresence = acceptedRegions.isNotEmpty()

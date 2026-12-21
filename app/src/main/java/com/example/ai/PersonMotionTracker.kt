@@ -188,6 +188,13 @@ class PersonMotionTracker(
         }
     }
 
+    fun evictTracksByIds(trackIds: Set<Int>) {
+        if (trackIds.isEmpty()) return
+        synchronized(trackerLock) {
+            sharedTracker.evictTracksByIds(trackIds)
+        }
+    }
+
     /**
      * Refreshes the hold grace timestamp when a frame is confirmed static/paused so
      * active blur tracks do not expire while the subject remains stationary on screen.

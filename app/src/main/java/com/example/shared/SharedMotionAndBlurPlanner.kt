@@ -305,6 +305,20 @@ class SharedMotionTracker(
         }
     }
 
+    fun evictTracksByIds(trackIds: Set<Int>) {
+        if (trackIds.isEmpty() || activeTracks.isEmpty()) return
+        activeTracks.removeAll { it.trackId in trackIds }
+        val lockedId = lockedTrackId
+        if (lockedId != null && activeTracks.none { it.trackId == lockedId }) {
+            lockedTrackId = activeTracks.firstOrNull()?.trackId
+            if (lockedTrackId != null) {
+                for (i in activeTracks.indices) {
+                    activeTracks[i] = activeTracks[i].copy(isLocked = activeTracks[i].trackId == lockedTrackId)
+                }
+            }
+        }
+    }
+
     fun refreshHold(nowElapsedMs: Long = monotonicClockMs()): List<SharedTrackedRegion> {
         for (i in activeTracks.indices) {
             activeTracks[i] = activeTracks[i].copy(

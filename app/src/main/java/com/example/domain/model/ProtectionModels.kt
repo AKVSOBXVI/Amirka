@@ -74,7 +74,11 @@ data class DetectedFaceRegion(
     val facialFeaturesContour: List<PointF> = emptyList(),
     val isFullBodyFallback: Boolean = false,
     val matchState: TrackMatchState = TrackMatchState.PENDING_TRIAGE,
-    val isEligibleMatch: Boolean = false
+    val isEligibleMatch: Boolean = false,
+    val beardMustacheScore: Float = 0f,
+    val childScore: Float = 0f,
+    val voiceFemaleScore: Float? = null,
+    val voiceMaleScore: Float? = null
 ) {
     val isLockedEligible: Boolean
         get() = isEligibleMatch && matchState == TrackMatchState.MATCHED_LOCKED
