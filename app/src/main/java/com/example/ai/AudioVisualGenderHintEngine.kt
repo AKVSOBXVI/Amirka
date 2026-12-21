@@ -70,15 +70,13 @@ data class AudioVisualFusionResult(
  * Pure Kotlin non-blocking dual fusion between vision shape/landmark gender score and streaming
  * voice gender cue.
  *
- * Rules:
+ * Rules (Vision-First, Audio-Non-Veto):
+ * - Visual gender/shape/landmark classification is always the primary decisive authority.
  * - Still images and silent videos ALWAYS run immediately on visual shape & strict audit.
  * - Visual tracking NEVER waits for audio.
- * - Background audio NEVER overrides a strongly-opposite visual face (Zero-Leak).
- * - Matching speech boosts confidence and locks the Unified Track ID immediately.
- * - In single-person scenes ONLY (frameHumanCount == 1), a strong opposite voice can dampen a
- *   borderline/ambiguous visual face to stop false blur on a speaking man in WOMEN_ONLY mode
- *   (or speaking woman in MEN_ONLY mode). In multi-person scenes, audio is strictly positive boost
- *   only so one person's voice NEVER unblurs another matching person in the same frame.
+ * - Matching speech positively boosts confidence and reinforces the Unified Track ID lock.
+ * - Opposite voice, conflicting background audio, silence, or child speech NEVER veto, dampen,
+ *   flip, or drop a visually matching target ("بنت" under WOMEN_ONLY or "رجل" under MEN_ONLY).
  * - High-pitched child speech never cancels blur on a visually adult face.
  */
 object AudioVisualFusionEngine {
@@ -149,25 +147,9 @@ object AudioVisualFusionEngine {
                             audioConflictDampened = false
                         )
                     }
-                    audioHint.type == AudioGenderHintType.LIKELY_MALE &&
-                        audioHint.confidence >= MIN_AUDIO_CONF_FOR_CONFLICT &&
-                        isSingleSpeakerScene &&
-                        baseConf in 0.56f..0.71f -> {
-                        // Single speaking man with borderline lighting: dampen slightly to prevent
-                        // false opposite-gender blur under WOMEN_ONLY. Never triggers for clear women
-                        // (>= 0.72f) or multi-person frames.
-                        val dampened = (baseConf - CONFLICT_DAMPEN_DELTA).coerceIn(0f, 1f)
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = dampened,
-                            audioConfirmedMatch = false,
-                            shouldForceIdentityLock = false,
-                            suppressChildAmbiguity = visualJuvenileAmbiguous,
-                            appliedBoostDelta = dampened - baseConf,
-                            audioConflictDampened = true
-                        )
-                    }
                     else -> {
-                        // Zero-Leak: female voice NEVER flips a male or ambiguous face into a match
+                        // Vision-First, Audio-Non-Veto: opposite voice NEVER dampens/drops a visual match,
+                        // and matching voice NEVER flips a male or ambiguous face into a match (Zero-Leak).
                         AudioVisualFusionResult(
                             boostedFemaleConf = baseConf,
                             audioConfirmedMatch = false,
@@ -194,22 +176,9 @@ object AudioVisualFusionEngine {
                             audioConflictDampened = false
                         )
                     }
-                    audioHint.type == AudioGenderHintType.LIKELY_FEMALE &&
-                        audioHint.confidence >= MIN_AUDIO_CONF_FOR_CONFLICT &&
-                        isSingleSpeakerScene &&
-                        baseConf in 0.29f..0.44f -> {
-                        val dampened = (baseConf + CONFLICT_DAMPEN_DELTA).coerceIn(0f, 1f)
-                        AudioVisualFusionResult(
-                            boostedFemaleConf = dampened,
-                            audioConfirmedMatch = false,
-                            shouldForceIdentityLock = false,
-                            suppressChildAmbiguity = visualJuvenileAmbiguous,
-                            appliedBoostDelta = dampened - baseConf,
-                            audioConflictDampened = true
-                        )
-                    }
                     else -> {
-                        // Zero-Leak: male voice NEVER flips a female or ambiguous face into a match
+                        // Vision-First, Audio-Non-Veto: opposite voice NEVER dampens/drops a visual match,
+                        // and matching voice NEVER flips a female or ambiguous face into a match (Zero-Leak).
                         AudioVisualFusionResult(
                             boostedFemaleConf = baseConf,
                             audioConfirmedMatch = false,

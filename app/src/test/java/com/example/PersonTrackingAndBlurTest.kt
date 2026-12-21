@@ -6006,8 +6006,10 @@ class PersonTrackingAndBlurTest {
             isLikelyJuvenile = false,
             frameHumanCount = 1
         )
-        assertTrue(singleSpeakerConflict.audioConflictDampened)
-        assertTrue(singleSpeakerConflict.boostedFemaleConf < 0.60f)
+        // Vision-First, Audio-Non-Veto: man speaking MUST NEVER dampen or drop a girl under WOMEN_ONLY
+        assertFalse(singleSpeakerConflict.audioConflictDampened)
+        assertEquals(0.63f, singleSpeakerConflict.boostedFemaleConf, 0.001f)
+        assertFalse(singleSpeakerConflict.audioConfirmedMatch)
 
         // Multi-person scene safety: man speaking must NEVER dampen a matching woman in the same frame
         val multiPersonSafe = com.example.ai.AudioVisualFusionEngine.fuse(
@@ -6256,6 +6258,122 @@ class PersonTrackingAndBlurTest {
         assertEquals(
             null,
             com.example.ai.InAppVideoRecorder.diagnoseLocalVideoSource("content://media/video/1", true, true, 0L)
+        )
+    }
+
+    @Test
+    fun visionFirstAudioNeverVetoesOppositeInWomenOrMenMode() {
+        val femaleVoice = com.example.ai.AudioGenderHint(
+            type = com.example.ai.AudioGenderHintType.LIKELY_FEMALE,
+            f0Hz = 225f,
+            confidence = 0.92f,
+            isSpeechActive = true,
+            timestampMs = 1000L
+        )
+        val maleVoice = com.example.ai.AudioGenderHint(
+            type = com.example.ai.AudioGenderHintType.LIKELY_MALE,
+            f0Hz = 115f,
+            confidence = 0.92f,
+            isSpeechActive = true,
+            timestampMs = 1000L
+        )
+        val womanWithMaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.68f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.WOMEN_ONLY,
+            audioHint = maleVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false,
+            frameHumanCount = 1
+        )
+        assertFalse(womanWithMaleVoice.audioConflictDampened)
+        assertEquals(0.68f, womanWithMaleVoice.boostedFemaleConf, 0.001f)
+        assertEquals(0f, womanWithMaleVoice.appliedBoostDelta, 0.001f)
+
+        val manWithFemaleVoice = com.example.ai.AudioVisualFusionEngine.fuse(
+            visualFemaleConf = 0.34f,
+            hasVisualModelScore = true,
+            isHuman = true,
+            personFilter = PersonFilter.MEN_ONLY,
+            audioHint = femaleVoice,
+            nowMs = 1100L,
+            isLikelyJuvenile = false,
+            frameHumanCount = 1
+        )
+        assertFalse(manWithFemaleVoice.audioConflictDampened)
+        assertEquals(0.34f, manWithFemaleVoice.boostedFemaleConf, 0.001f)
+        assertEquals(0f, manWithFemaleVoice.appliedBoostDelta, 0.001f)
+    }
+
+    @Test
+    fun lockedOrAudioConfirmedTargetSkipsReinterrogationWithout3to5sDrop() {
+        val lockedSingleFrame = com.example.ai.TrackedGenderState(
+            emaFemaleConf = 0.86f,
+            latchedGender = DetectedGender.FEMALE,
+            hasReliableScore = true,
+            confirmedFrames = 1,
+            lastClassifiedAtMs = 1000L,
+            recentVotes = listOf(DetectedGender.FEMALE),
+            firstSeenAtMs = 1000L,
+            isIdentityLocked = true,
+            audioConfirmedMatch = false
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldSkipReinterrogationForLockedIdentity(
+                streamMode = true,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                cachedHuman = true,
+                genderState = lockedSingleFrame,
+                hasVerifiedLockUnderOverlay = false,
+                minLockedFrames = 3
+            )
+        )
+        val audioConfirmedSingleFrame = lockedSingleFrame.copy(
+            isIdentityLocked = false,
+            audioConfirmedMatch = true
+        )
+        assertTrue(
+            PersonDetectorEngine.shouldSkipReinterrogationForLockedIdentity(
+                streamMode = true,
+                personFilter = PersonFilter.WOMEN_ONLY,
+                cachedHuman = true,
+                genderState = audioConfirmedSingleFrame,
+                hasVerifiedLockUnderOverlay = false,
+                minLockedFrames = 3
+            )
+        )
+    }
+
+    @Test
+    fun zeroLagMotionTrackerSnapsFastAndClampsStationaryDeadband() {
+        val tracker = com.example.shared.SharedMotionTracker()
+        val start = com.example.shared.NormRect(0.20f, 0.25f, 0.40f, 0.55f)
+        tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(start),
+            nowElapsedMs = 1000L,
+            nowElapsedNanos = 1_000_000_000L
+        )
+        // Tiny sub-deadband jitter must stay frozen rock-solid with zero velocity
+        val jitter = com.example.shared.NormRect(0.203f, 0.252f, 0.403f, 0.552f)
+        val afterJitter = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(jitter),
+            nowElapsedMs = 1016L,
+            nowElapsedNanos = 1_016_000_000L
+        ).tracks.first()
+        assertEquals(start.left, afterJitter.bounds.left, 0.0001f)
+        assertEquals(0f, afterJitter.velocityPerSecX, 0.0001f)
+
+        // Rapid lateral shift must track near-instantly (high-alpha, minimal lag)
+        val moved = com.example.shared.NormRect(0.32f, 0.25f, 0.52f, 0.55f)
+        val afterMove = tracker.updateWithPersistence(
+            detectedNormalizedBounds = listOf(moved),
+            nowElapsedMs = 1040L,
+            nowElapsedNanos = 1_040_000_000L
+        ).tracks.first()
+        assertTrue(
+            "Expected zero-lag fast response close to 0.32f, got ${afterMove.bounds.left}",
+            afterMove.bounds.left >= 0.31f
         )
     }
 }

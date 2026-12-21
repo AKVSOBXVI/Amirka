@@ -2906,9 +2906,7 @@ private fun LiveTrackedVideoPreviewBox(
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == androidx.media3.common.Player.STATE_ENDED ||
-                    playbackState == androidx.media3.common.Player.STATE_IDLE
-                ) {
+                if (playbackState == androidx.media3.common.Player.STATE_ENDED) {
                     lastCapturedMediaTsMs = -1L
                     onResetTracking()
                 }

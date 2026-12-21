@@ -752,12 +752,11 @@ class PersonDetectorEngine(
                                         rawPrediction.femaleConfidence
                                     }
 
-                                    // Non-blocking Dual Audio-Visual Verification:
+                                    // Vision-First, Audio-Non-Veto:
+                                    // - Visual gender/shape/landmarks are the decisive primary source.
                                     // - Still images (!streamMode) and silent videos ALWAYS run purely visually.
-                                    // - In videos with audio, matching speech boosts & locks the target immediately.
-                                    // - In single-speaker scenes ONLY, strong opposite voice dampens borderline
-                                    //   faces to stop false blur on speaking men under WOMEN_ONLY (and vice versa).
-                                    // - In multi-person frames, audio never cancels blur on another matching person.
+                                    // - Matching speech positively boosts & reinforces the locked Unified Track ID.
+                                    // - Opposite/conflicting audio NEVER vetoes, dampens, or drops a visual match.
                                     val effectiveAudioHint = if (streamMode) audioGenderHint else AudioGenderHint.NONE
                                     val avFusion = AudioVisualFusionEngine.fuse(
                                         visualFemaleConf = rawCalibratedConf,
@@ -771,16 +770,11 @@ class PersonDetectorEngine(
                                     )
                                     val calibratedConf = avFusion.boostedFemaleConf
                                     val isJuvenileBlocked = avFusion.suppressChildAmbiguity
-                                    val alreadyLockedOrAudioConfirmed = prevGenderState?.isIdentityLocked == true ||
-                                        prevGenderState?.audioConfirmedMatch == true ||
-                                        hasVerifiedLockUnderOverlay
-                                    val audioConflictBlocked = avFusion.audioConflictDampened && !alreadyLockedOrAudioConfirmed
                                     val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY &&
                                         rawPrediction.lowerFaceMaleCueScore >= 0.28f &&
                                         calibratedConf < 0.85f
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
-                                        audioConflictBlocked ||
                                         clearMaleCueBlock ||
                                         shouldSuppressLowQualityLock(
                                             streamMode = streamMode,
@@ -2839,9 +2833,12 @@ class PersonDetectorEngine(
         ): Boolean {
             if (!streamMode || personFilter == PersonFilter.WOMEN_AND_MEN) return false
             if (cachedHuman != true || genderState == null) return false
-            return (genderState.isIdentityLocked || hasVerifiedLockUnderOverlay) &&
+            // Continuous appearance-bound lock (No 3-5s drop / No 2s blink): once identity is locked,
+            // verified under overlay, or audio-confirmed with confirmedFrames >= 1, skip heavy periodic
+            // re-interrogation unconditionally while the subject stays in the scene.
+            return (genderState.isIdentityLocked || hasVerifiedLockUnderOverlay || genderState.audioConfirmedMatch) &&
                 genderState.latchedGender != DetectedGender.UNKNOWN &&
-                genderState.confirmedFrames >= minLockedFrames
+                genderState.confirmedFrames >= 1
         }
 
         /**

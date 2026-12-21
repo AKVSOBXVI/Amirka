@@ -1580,8 +1580,8 @@ class GhaddViewModel(
                 var effectiveCaptureNanos = captureNanos
                 if (capturedFrameTsMs >= 0L) {
                     val soughtOrLooped = prevTsMs >= 0L && (
-                        capturedFrameTsMs + 250L < prevTsMs ||
-                            (capturedFrameTsMs - prevTsMs) > 2800L
+                        capturedFrameTsMs + 400L < prevTsMs ||
+                            (capturedFrameTsMs - prevTsMs) > 12_000L
                         )
                     if (soughtOrLooped) {
                         // Video looped or sought: immediately clear stale tracks & re-anchor clock

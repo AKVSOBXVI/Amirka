@@ -2156,9 +2156,28 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
             if (matchedPrevIdx >= 0) {
                 usedPrev[matchedPrevIdx] = true
-                displayRectPool[i].set(prevDisplaySnapshot[matchedPrevIdx])
+                val prevRect = prevDisplaySnapshot[matchedPrevIdx]
+                val moveDelta = max(
+                    max(abs(targetRect.left - prevRect.left), abs(targetRect.right - prevRect.right)),
+                    max(abs(targetRect.top - prevRect.top), abs(targetRect.bottom - prevRect.bottom))
+                )
+                val isMovingNow = abs(velocityPerSecXPool[i]) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
+                    abs(velocityPerSecYPool[i]) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
+                    moveDelta >= 0.012f
+                if (isMovingNow) {
+                    // Zero-Lag Motion Lock: immediately align onto the fresh frame pose during movement
+                    val seedAlpha = 0.94f
+                    displayRectPool[i].set(
+                        prevRect.left + (targetRect.left - prevRect.left) * seedAlpha,
+                        prevRect.top + (targetRect.top - prevRect.top) * seedAlpha,
+                        prevRect.right + (targetRect.right - prevRect.right) * seedAlpha,
+                        prevRect.bottom + (targetRect.bottom - prevRect.bottom) * seedAlpha
+                    )
+                } else {
+                    displayRectPool[i].set(prevRect)
+                }
                 val prevAng = prevAngleSnapshot[matchedPrevIdx]
-                displayAnglePool[i] = prevAng
+                displayAnglePool[i] = if (isMovingNow && !keepExistingAngles) inAngle else prevAng
                 targetAnglePool[i] = if (keepExistingAngles) prevAng else inAngle
             } else {
                 displayRectPool[i].set(targetRect)
@@ -2312,11 +2331,11 @@ private class ShieldOverlayView(context: Context) : View(context) {
             val angDiff = abs(targetAng - curAng)
             val speedMag = abs(vxSec) + abs(vySec)
             val adaptiveTauMs = when {
-                abs(vxSec) >= 0.25f || speedMag >= 0.30f || delta >= 0.030f -> 3.5
-                abs(vxSec) >= 0.09f || speedMag >= 0.10f || delta >= 0.012f -> 9.5
-                else -> 22.0
+                abs(vxSec) >= 0.16f || speedMag >= 0.20f || delta >= 0.016f -> 1.2
+                abs(vxSec) >= 0.06f || speedMag >= 0.07f || delta >= 0.008f -> 3.2
+                else -> 8.0
             }
-            val posAlpha = (1.0 - kotlin.math.exp(-dtMs / adaptiveTauMs)).toFloat().coerceIn(0.03f, 0.96f)
+            val posAlpha = (1.0 - kotlin.math.exp(-dtMs / adaptiveTauMs)).toFloat().coerceIn(0.08f, 0.99f)
             if (delta > 0.0012f || angDiff > 0.25f || (damping > 0.08f && speedMag > com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC)) {
                 anySignificantDelta = true
             }
@@ -2342,6 +2361,11 @@ private class ShieldOverlayView(context: Context) : View(context) {
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 1f || vh <= 1f) return
+        // Direct Frame-Synced Pose: update mask coordinates on the exact draw frame with zero Animator lag
+        val drawNanos = System.nanoTime()
+        if (lastConfirmedNanos > 0L) {
+            stepLerpTowardTargets(SystemClock.uptimeMillis(), drawNanos)
+        }
 
         val intensityNorm = ((currentIntensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
         val (baseColor, centerAlpha, useBmp) = when (currentStyle) {

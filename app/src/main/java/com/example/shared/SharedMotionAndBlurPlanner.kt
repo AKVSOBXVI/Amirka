@@ -48,12 +48,12 @@ data class SharedTrackedRegion(
         )
         val speedMag = max(abs(velocityPerSecX), abs(velocityPerSecY))
         val isStationary = speedMag < SharedMotionTracker.DEADBAND_SPEED_PER_SEC
-        val leadFactor = if (framesMissed == 0 && !isStationary) 0.55f else 0f
+        val leadFactor = if (framesMissed == 0 && !isStationary) 0.78f else 0f
         val leadCapSec = min(windowMs / 1000f, SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
         return if (elapsedMs <= windowMs) {
             val t = (elapsedMs / windowMs).coerceIn(0f, 1f)
-            // C1 Hermite Smoothstep with deadband-gated lead so stationary faces stay frozen rock-solid
-            val smoothT = t * t * (3f - 2f * t)
+            // Ease-out quadratic ramp for immediate zero-lag movement while stationary targets stay deadband-frozen
+            val smoothT = 1f - (1f - t) * (1f - t)
             val elapsedSec = min(elapsedMs / 1000f, SharedMotionTracker.MAX_PREDICT_EXTRAPOLATION_SEC)
             val accelDtSq = 0.5f * elapsedSec * elapsedSec
             val fwdX = if (isStationary) {
@@ -560,8 +560,8 @@ class SharedMotionTracker(
                 val dtSteps = if (existing.framesMissed > 0) 0.60f else (rawDtMs / 16.67f).coerceIn(0.24f, 1.50f)
                 val accelLeadX = 0.5f * existing.accelPerSecX * dtSec * dtSec
                 val accelLeadY = 0.5f * existing.accelPerSecY * dtSec * dtSec
-                val priorShiftX = (existing.velocityX * dtSteps * 0.78f + accelLeadX * 0.55f).coerceIn(-0.24f, 0.24f)
-                val priorShiftY = (existing.velocityY * dtSteps * 0.78f + accelLeadY * 0.55f).coerceIn(-0.20f, 0.20f)
+                val priorShiftX = (existing.velocityX * dtSteps * 0.88f + accelLeadX * 0.60f).coerceIn(-0.24f, 0.24f)
+                val priorShiftY = (existing.velocityY * dtSteps * 0.88f + accelLeadY * 0.60f).coerceIn(-0.20f, 0.20f)
                 val priorW = existing.bounds.width
                 val priorH = existing.bounds.height
                 val priorLeft = (existing.bounds.left + priorShiftX).coerceIn(0f, (1f - priorW).coerceAtLeast(0f))
@@ -640,15 +640,16 @@ class SharedMotionTracker(
                     axisReversed: Boolean,
                     axisSizeDeltaRel: Float
                 ): Float = when {
-                    existing.framesMissed > 0 || axisReversed || prevAxisSpeed >= 0.28f ||
-                        axisInnov >= 0.028f || axisRelInnov >= 0.18f || axisSizeDeltaRel >= 0.22f -> 0.95f
-                    (prevAxisSpeed >= 0.12f && instAxisSpeed >= 0.12f) ||
-                        axisInnov >= 0.015f || axisRelInnov >= 0.11f -> 0.72f
-                    max(prevAxisSpeed, instAxisSpeed) < 0.06f && axisInnov < 0.008f && axisRelInnov < 0.06f -> 0.14f
+                    existing.framesMissed > 0 || axisReversed || prevAxisSpeed >= 0.20f ||
+                        axisInnov >= 0.018f || axisRelInnov >= 0.12f || axisSizeDeltaRel >= 0.16f -> 0.96f
+                    (prevAxisSpeed >= 0.07f && instAxisSpeed >= 0.07f) ||
+                        axisInnov >= 0.015f || axisRelInnov >= 0.09f -> 0.86f
+                    max(prevAxisSpeed, instAxisSpeed) < 0.06f && axisInnov < 0.008f && axisRelInnov < 0.06f -> 0.18f
                     else -> KALMAN_EMA_ALPHA
                 }
 
-                // Per-axis Adaptive EMA: anchors tightly to detected face bounds during movement
+                // Per-axis High-Alpha Adaptive Tracking: instant zero-lag lock during motion & turns,
+                // crisp damping near rest so stationary targets never jitter.
                 val gainX = adaptiveAxisGain(prevSpeedXPerSec, abs(instVxPerSec), absInnovX, relInnovX, reversedDirX, absSizeDeltaW)
                 val gainY = adaptiveAxisGain(prevSpeedYPerSec, abs(instVyPerSec), absInnovY, relInnovY, reversedDirY, absSizeDeltaH)
 
@@ -659,14 +660,14 @@ class SharedMotionTracker(
                     bottom = (priorBounds.bottom + (matched.bottom - priorBounds.bottom) * gainY).coerceIn(0f, 1f)
                 )
                 val velAlphaX = when {
-                    reversedDirX || max(prevSpeedXPerSec, abs(instVxPerSec)) >= 0.32f || relInnovX >= 0.16f -> 0.78f
+                    reversedDirX || max(prevSpeedXPerSec, abs(instVxPerSec)) >= 0.22f || relInnovX >= 0.12f -> 0.88f
                     max(prevSpeedXPerSec, abs(instVxPerSec)) < DEADBAND_SPEED_PER_SEC && absInnovX < DEADBAND_POSITION_NORM -> 0.18f
-                    else -> KALMAN_EMA_ALPHA
+                    else -> 0.75f
                 }
                 val velAlphaY = when {
-                    reversedDirY || max(prevSpeedYPerSec, abs(instVyPerSec)) >= 0.32f || relInnovY >= 0.16f -> 0.78f
+                    reversedDirY || max(prevSpeedYPerSec, abs(instVyPerSec)) >= 0.22f || relInnovY >= 0.12f -> 0.88f
                     max(prevSpeedYPerSec, abs(instVyPerSec)) < DEADBAND_SPEED_PER_SEC && absInnovY < DEADBAND_POSITION_NORM -> 0.18f
-                    else -> KALMAN_EMA_ALPHA
+                    else -> 0.75f
                 }
                 // Immediately flush stale opposing momentum on back-and-forth reversals to eliminate overshoot & lag
                 val rawSmoothVx = if (reversedDirX) dx else existing.velocityX * (1f - velAlphaX) + dx * velAlphaX
