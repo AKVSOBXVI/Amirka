@@ -1080,24 +1080,9 @@ object BlurRenderer {
                 }
             }
             BlurTarget.FULL_FACE -> {
-                // FULL_FACE routing: face box only, except automatic full-body escalation on revealing attire.
+                // Strict FULL_FACE routing: face box only; never draw full/lower body silhouettes.
                 for (region in regionsToRender) {
-                    if (region.escalatedToFullBody) {
-                        if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
-                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
-                        } else {
-                            drawFeatheredRoundedRect(
-                                canvas = maskCanvas,
-                                cx = region.bounds.centerX(),
-                                cy = region.bounds.centerY(),
-                                halfW = region.bounds.width() * 0.50f,
-                                halfH = region.bounds.height() * 0.50f,
-                                scratch = scratch,
-                                featherRatio = 0.14f,
-                                cornerRatio = 0.24f
-                            )
-                        }
-                    } else if (region.isFullBodyFallback) {
+                    if (region.isFullBodyFallback) {
                         val headRect = PersonMotionTracker.deriveHeadBoxFromBody(region.bounds)
                         if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
                             drawSquareBoxMask(maskCanvas, headRect, scratch)
