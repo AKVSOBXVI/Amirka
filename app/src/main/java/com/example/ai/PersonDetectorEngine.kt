@@ -824,11 +824,14 @@ class PersonDetectorEngine(
                                 val isAngledOrUnclear = abs(baseRegion.headEulerAngleY) >= 18f ||
                                     rawPrediction.isAmbiguous ||
                                     (!streamMode && (!landmarksCoherent || rawPrediction.femaleConfidence in 0.22f..0.78f))
+                                // Supreme rule: inspect body attire for revealing/lingerie clothing BEFORE category filtering
+                                // across ALL filter modes (MEN / WOMEN / ALL) whenever no strong beard veto is present.
                                 val shouldCheckBodyForRevealing =
-                                    personFilter == PersonFilter.MEN_ONLY &&
-                                        regionBeardScore < 0.35f &&
-                                        rawPrediction.femaleConfidence >= 0.35f &&
-                                        (!streamMode || prevGenderState == null || regionRevealingClothing)
+                                    regionBeardScore < 0.55f &&
+                                        (rawPrediction.femaleConfidence >= 0.25f ||
+                                            !streamMode ||
+                                            prevGenderState == null ||
+                                            regionRevealingClothing)
 
                                 if ((isAngledOrUnclear || shouldCheckBodyForRevealing) && subjectSpeciesFilter != null) {
                                     val bodyCrop = extractBodyCropForFace(bitmap, baseRegion)
@@ -1156,14 +1159,18 @@ class PersonDetectorEngine(
 
                 allHumanFaceRegions.add(resolvedRegion)
 
+                val effectiveRevealing = regionRevealingClothing || (streamMode && getCachedRevealing(trackingId))
                 val revealingOverride = maybeBuildRevealingOverrideRegion(
-                    revealing = regionRevealingClothing,
+                    revealing = effectiveRevealing,
                     region = resolvedRegion,
                     beardScore = regionBeardScore,
                     frameW = frameW,
                     frameH = frameH
                 )
                 if (revealingOverride != null) {
+                    if (streamMode && trackingId != null) {
+                        putCachedRevealing(trackingId, true)
+                    }
                     clearReacquisitionSweep()
                     acceptedRegions.add(0, revealingOverride)
                     continue
@@ -1991,19 +1998,8 @@ class PersonDetectorEngine(
         for (i in orderedCandidates.indices) {
             val baseRegion = orderedCandidates[i].region
             val tid = baseRegion.trackingId
-            val cachedHuman = getCachedHuman(tid)
-            if (cachedHuman == false) continue
-
-            if (personFilter == PersonFilter.WOMEN_AND_MEN) {
-                provisionalAccepted.add(
-                    baseRegion.copy(
-                        matchState = TrackMatchState.MATCHED_LOCKED,
-                        isEligibleMatch = true
-                    )
-                )
-                continue
-            }
-
+            val cachedRevealing = getCachedRevealing(tid)
+            val cachedBeard = getCachedBeardScore(tid)
             val normRect = RectF(
                 (baseRegion.bounds.left / frameW).coerceIn(0f, 1f),
                 (baseRegion.bounds.top / frameH).coerceIn(0f, 1f),
@@ -2012,16 +2008,16 @@ class PersonDetectorEngine(
             )
             val cachedState = getCachedGenderState(tid)
                 ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
-
-            val cachedRevealing = getCachedRevealing(tid)
-            val cachedBeard = getCachedBeardScore(tid)
             val cachedFemaleScore = cachedState?.emaFemaleConf ?: 0.5f
 
+            // Supreme rule FIRST in provisional pass: never allow cachedHuman=false, MEN filter, or oppositeGender
+            // to suppress or delay a revealing-female BODY override.
             if (cachedRevealing) {
+                val estimatedBody = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH)
                 val revealingDecision = runUnifiedFourStageAudit(
                     trackId = (tid ?: baseRegion.hashCode()).toString(),
                     faceBox = baseRegion.bounds,
-                    bodyBox = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
+                    bodyBox = estimatedBody,
                     beardScore = cachedBeard,
                     femaleScore = cachedFemaleScore,
                     secondaryMaleAudio = false,
@@ -2034,7 +2030,7 @@ class PersonDetectorEngine(
                 if (revealingDecision.isFemaleLingerieOverride) {
                     provisionalAccepted.add(
                         baseRegion.copy(
-                            bounds = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
+                            bounds = estimatedBody,
                             gender = DetectedGender.FEMALE,
                             femaleConfidence = maxOf(cachedFemaleScore, revealingDecision.confidence),
                             isFullBodyFallback = true,
@@ -2045,6 +2041,19 @@ class PersonDetectorEngine(
                     )
                     continue
                 }
+            }
+
+            val cachedHuman = getCachedHuman(tid)
+            if (cachedHuman == false) continue
+
+            if (personFilter == PersonFilter.WOMEN_AND_MEN) {
+                provisionalAccepted.add(
+                    baseRegion.copy(
+                        matchState = TrackMatchState.MATCHED_LOCKED,
+                        isEligibleMatch = true
+                    )
+                )
+                continue
             }
 
             if (cachedState != null && cachedState.latchedGender == expectedGender && cachedState.isIdentityLocked) {
@@ -2067,10 +2076,15 @@ class PersonDetectorEngine(
             }
 
             val classifier = genderClassifier
+            var isLowLightCrop = false
+            var cropLightingAsym = 0f
             val quickPred = if (classifier != null) {
                 val crop = extractAlignedFaceCrop(bitmap, baseRegion)
                 if (crop != null) {
                     try {
+                        val lighting = estimateCropLighting(crop)
+                        isLowLightCrop = lighting.isLowLight
+                        cropLightingAsym = lighting.lightingAsymmetry
                         classifier.classifyFace(crop, highScrutiny = false)
                     } finally {
                         crop.recycle()
@@ -2093,7 +2107,9 @@ class PersonDetectorEngine(
                 personFilter = personFilter,
                 target = target,
                 hasExistingLock = cachedState?.isIdentityLocked == true,
-                faceRegion = baseRegion
+                faceRegion = baseRegion,
+                isLowLight = isLowLightCrop,
+                lightingAsymmetry = cropLightingAsym
             )
             if (auditDecision.isFemaleLingerieOverride) {
                 provisionalAccepted.add(
@@ -2870,11 +2886,25 @@ class PersonDetectorEngine(
         val canvas = Canvas(out)
         canvas.drawColor(Color.rgb(128, 128, 128))
 
+        val rollAngleDeg = if (region.leftEyeCenter != null && region.rightEyeCenter != null) {
+            val dx = region.rightEyeCenter.x - region.leftEyeCenter.x
+            val dy = region.rightEyeCenter.y - region.leftEyeCenter.y
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist >= 6f) {
+                val eyeRoll = Math.toDegrees(kotlin.math.atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                (eyeRoll * 0.82f + region.headEulerAngleZ * 0.18f).coerceIn(-55f, 55f)
+            } else {
+                region.headEulerAngleZ.coerceIn(-55f, 55f)
+            }
+        } else {
+            region.headEulerAngleZ.coerceIn(-55f, 55f)
+        }
+
         val scale = outSize.toFloat() / cropSize.toFloat()
         val matrix = Matrix().apply {
             postTranslate(-region.bounds.centerX(), -region.bounds.centerY())
-            if (abs(region.headEulerAngleZ) > 2f) {
-                postRotate(-region.headEulerAngleZ)
+            if (abs(rollAngleDeg) > 1.5f) {
+                postRotate(-rollAngleDeg)
             }
             postScale(scale, scale)
             postTranslate(outSize * 0.5f, outSize * 0.5f)
@@ -3319,6 +3349,48 @@ class PersonDetectorEngine(
             )
         }
 
+        private data class CropLightingStats(
+            val isLowLight: Boolean,
+            val lightingAsymmetry: Float
+        )
+
+        /**
+         * Fast 8x8 sparse luminance probe (<0.05ms, zero allocation) so Stage 3 mitigates low-light
+         * and side-lighting asymmetry using real crop pixel intensities.
+         */
+        private fun estimateCropLighting(crop: Bitmap): CropLightingStats {
+            val w = crop.width
+            val h = crop.height
+            if (w < 8 || h < 8 || crop.isRecycled) return CropLightingStats(false, 0f)
+            var leftSum = 0f
+            var rightSum = 0f
+            var totalCount = 0
+            val grid = 8
+            for (gy in 0 until grid) {
+                val py = ((gy + 0.5f) / grid * h).toInt().coerceIn(0, h - 1)
+                for (gx in 0 until grid) {
+                    val px = ((gx + 0.5f) / grid * w).toInt().coerceIn(0, w - 1)
+                    val c = crop.getPixel(px, py)
+                    val luma = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+                    if (gx < grid / 2) {
+                        leftSum += luma
+                    } else {
+                        rightSum += luma
+                    }
+                    totalCount++
+                }
+            }
+            val halfCount = (totalCount / 2).coerceAtLeast(1)
+            val leftMean = leftSum / halfCount
+            val rightMean = rightSum / halfCount
+            val overallMean = (leftMean + rightMean) * 0.5f
+            val asymmetry = abs(leftMean - rightMean).coerceIn(0f, 1f)
+            return CropLightingStats(
+                isLowLight = overallMean < 0.28f,
+                lightingAsymmetry = asymmetry
+            )
+        }
+
         private fun runUnifiedFourStageAudit(
             trackId: String,
             faceBox: RectF?,
@@ -3330,7 +3402,10 @@ class PersonDetectorEngine(
             personFilter: PersonFilter,
             target: BlurTarget,
             hasExistingLock: Boolean,
-            faceRegion: DetectedFaceRegion? = null
+            faceRegion: DetectedFaceRegion? = null,
+            bodyFemaleHint: Float = 0f,
+            isLowLight: Boolean = false,
+            lightingAsymmetry: Float = 0f
         ): AuditFeatureDecision {
             val clampedFemale = femaleScore.coerceIn(0f, 1f)
             val category = if (personFilter == PersonFilter.MEN_ONLY) {
@@ -3351,6 +3426,7 @@ class PersonDetectorEngine(
                     beardMustacheScore = beardScore,
                     maleVisualScore = (1f - clampedFemale).coerceIn(0f, 1f),
                     femaleVisualScore = clampedFemale,
+                    bodyFemaleHint = bodyFemaleHint,
                     secondaryMaleAudio = secondaryMaleAudio,
                     isRevealingClothing = isRevealingClothing,
                     faceContour = faceRegion?.faceContour ?: emptyList(),
@@ -3359,7 +3435,9 @@ class PersonDetectorEngine(
                     eyeWidth = faceRegion?.eyeWidth ?: 0f,
                     eyeHeight = faceRegion?.eyeHeight ?: 0f,
                     headEulerAngleZ = faceRegion?.headEulerAngleZ ?: 0f,
-                    headEulerAngleY = faceRegion?.headEulerAngleY ?: 0f
+                    headEulerAngleY = faceRegion?.headEulerAngleY ?: 0f,
+                    lightingAsymmetry = lightingAsymmetry,
+                    isLowLight = isLowLight
                 ),
                 selectedGender = category,
                 selectedMode = mode,
@@ -3387,7 +3465,8 @@ class PersonDetectorEngine(
                 personFilter = PersonFilter.MEN_ONLY,
                 target = BlurTarget.FULL_PERSON,
                 hasExistingLock = false,
-                faceRegion = region
+                faceRegion = region,
+                bodyFemaleHint = maxOf(region.femaleConfidence.coerceIn(0f, 1f), 0.72f)
             )
             if (!decision.isFemaleLingerieOverride) return null
             return region.copy(
@@ -3420,7 +3499,8 @@ class PersonDetectorEngine(
                 isRevealingClothing = true,
                 personFilter = PersonFilter.MEN_ONLY,
                 target = BlurTarget.FULL_PERSON,
-                hasExistingLock = false
+                hasExistingLock = false,
+                bodyFemaleHint = maxOf(femaleScore, 0.72f)
             )
             if (!decision.isFemaleLingerieOverride) return null
             return DetectedFaceRegion(

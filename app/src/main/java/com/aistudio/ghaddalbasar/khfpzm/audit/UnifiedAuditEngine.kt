@@ -315,14 +315,14 @@ class UnifiedAuditEngine(
     companion object {
         const val CHILD_HARD_REJECT_SCORE = 0.88f
         const val CHILD_BYPASS_MARGIN = 0.24f
-        const val WOMEN_ACCEPT_THRESHOLD = 0.42f
-        const val MEN_ACCEPT_THRESHOLD = 0.54f
+        const val WOMEN_ACCEPT_THRESHOLD = 0.40f
+        const val MEN_ACCEPT_THRESHOLD = 0.52f
         const val BEARD_MUSTACHE_ENTRY_BLOCK = 0.40f
         const val STATIONARY_CENTER_DELTA = 0.004f
         const val STATIONARY_SIZE_DELTA = 0.006f
 
-        private const val STRONG_MALE_THRESHOLD = 0.72f
-        private const val STRONG_FEMALE_THRESHOLD = 0.65f
+        private const val STRONG_MALE_THRESHOLD = 0.68f
+        private const val STRONG_FEMALE_THRESHOLD = 0.60f
 
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
@@ -341,20 +341,28 @@ class UnifiedAuditEngine(
             headEulerAngleZ: Float,
             headEulerAngleY: Float
         ): FaceAlignmentSpec {
-            val rollDeg = if (leftEye != null && rightEye != null) {
-                val dx = rightEye.x - leftEye.x
-                val dy = rightEye.y - leftEye.y
-                if (abs(dx) > 1f || abs(dy) > 1f) {
-                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat().coerceIn(-60f, 60f)
-                } else {
-                    headEulerAngleZ.coerceIn(-60f, 60f)
-                }
+            val eyeDx = if (leftEye != null && rightEye != null) rightEye.x - leftEye.x else 0f
+            val eyeDy = if (leftEye != null && rightEye != null) rightEye.y - leftEye.y else 0f
+            val eyeSpan = if (leftEye != null && rightEye != null) {
+                hypot(eyeDx.toDouble(), eyeDy.toDouble()).toFloat()
             } else {
-                headEulerAngleZ.coerceIn(-60f, 60f)
+                0f
             }
 
-            val iod = if (leftEye != null && rightEye != null) {
-                hypot((rightEye.x - leftEye.x).toDouble(), (rightEye.y - leftEye.y).toDouble()).toFloat()
+            val rollDeg = when {
+                eyeSpan >= 6f -> {
+                    val eyeRoll = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
+                    (eyeRoll * 0.82f + headEulerAngleZ * 0.18f).coerceIn(-60f, 60f)
+                }
+                eyeSpan >= 3f -> {
+                    val eyeRoll = Math.toDegrees(atan2(eyeDy.toDouble(), eyeDx.toDouble())).toFloat()
+                    (eyeRoll * 0.50f + headEulerAngleZ * 0.50f).coerceIn(-60f, 60f)
+                }
+                else -> headEulerAngleZ.coerceIn(-60f, 60f)
+            }
+
+            val iod = if (eyeSpan >= 2f) {
+                eyeSpan
             } else {
                 (faceBox?.width() ?: 0f) * 0.38f
             }
@@ -371,20 +379,27 @@ class UnifiedAuditEngine(
 
             val uprightOrderBonus = if (leftEye != null && rightEye != null && mouthCenter != null) {
                 val eyeMidY = (leftEye.y + rightEye.y) * 0.5f
-                if (mouthCenter.y > eyeMidY) 0.08f else -0.18f
+                if (mouthCenter.y > eyeMidY) 0.10f else -0.20f
             } else {
                 0f
             }
 
-            val yawPenalty = (abs(headEulerAngleY) / 70f).coerceIn(0f, 0.55f)
-            val rollPenalty = (abs(rollDeg) / 75f).coerceIn(0f, 0.35f)
-            val quality = (1f - yawPenalty - rollPenalty + uprightOrderBonus).coerceIn(0.15f, 1f)
+            val noseSymmetryPenalty = if (leftEye != null && rightEye != null && noseTip != null && iod > 4f) {
+                val eyeMidX = (leftEye.x + rightEye.x) * 0.5f
+                (abs(noseTip.x - eyeMidX) / iod * 0.18f).coerceIn(0f, 0.16f)
+            } else {
+                0f
+            }
+
+            val yawPenalty = (abs(headEulerAngleY) / 72f).coerceIn(0f, 0.50f)
+            val rollPenalty = (abs(rollDeg) / 78f).coerceIn(0f, 0.32f)
+            val quality = (1f - yawPenalty - rollPenalty - noseSymmetryPenalty + uprightOrderBonus).coerceIn(0.18f, 1f)
 
             return FaceAlignmentSpec(
                 rollAngleDeg = rollDeg,
                 interOcularDistancePx = iod,
                 isolatedFaceCenter = center,
-                isUprightReliable = quality >= 0.50f && (faceBox?.width() ?: 0f) >= 24f,
+                isUprightReliable = quality >= 0.45f && (faceBox?.width() ?: 0f) >= 18f,
                 alignmentQuality = quality
             )
         }
@@ -446,17 +461,27 @@ class UnifiedAuditEngine(
                 chinTaper = (chinWidth / jawWidth).coerceIn(0.25f, 1.0f)
             }
 
-            val jawMaleHint = if (hasRichContour && jawToCheek >= 0.84f) {
-                (((jawToCheek - 0.82f) * 2.1f) + if (chinTaper >= 0.62f) 0.06f else 0f).coerceIn(0f, 0.35f)
+            val jawMaleHint = if (hasRichContour && jawToCheek >= 0.83f) {
+                (((jawToCheek - 0.81f) * 2.35f) +
+                    (if (chinTaper >= 0.60f) 0.08f else 0f) +
+                    (if (noseToChinRatio >= 0.42f) 0.05f else 0f) +
+                    (if (browClearanceRatio in 0.01f..0.065f) 0.04f else 0f)).coerceIn(0f, 0.42f)
+            } else if (noseToChinRatio >= 0.44f && browClearanceRatio in 0.01f..0.06f && alignment.isUprightReliable) {
+                0.08f
             } else {
                 0f
             }
-            val femaleHint = if (hasRichContour && jawToCheek <= 0.73f) {
-                (((0.75f - jawToCheek) * 1.85f) +
-                    if (eyeOpeningRatio >= 0.36f) 0.07f else 0f +
-                    if (chinTaper <= 0.48f) 0.05f else 0f).coerceIn(0f, 0.35f)
-            } else if (eyeOpeningRatio >= 0.40f && alignment.isUprightReliable) {
-                0.08f
+
+            val femaleHint = if (hasRichContour && jawToCheek <= 0.74f) {
+                (((0.76f - jawToCheek) * 2.15f) +
+                    (if (eyeOpeningRatio >= 0.35f) 0.08f else 0f) +
+                    (if (browClearanceRatio >= 0.085f) 0.06f else 0f) +
+                    (if (interOcularRatio >= 0.38f) 0.05f else 0f) +
+                    (if (chinTaper <= 0.50f) 0.07f else 0f)).coerceIn(0f, 0.42f)
+            } else if (alignment.isUprightReliable) {
+                ((if (eyeOpeningRatio >= 0.39f) 0.07f else 0f) +
+                    (if (browClearanceRatio >= 0.095f) 0.05f else 0f) +
+                    (if (interOcularRatio >= 0.40f) 0.04f else 0f)).coerceIn(0f, 0.18f)
             } else {
                 0f
             }
@@ -484,20 +509,24 @@ class UnifiedAuditEngine(
             alignment: FaceAlignmentSpec,
             landmarks: FacialLandmarkFeatures
         ): DeepFeatureSignature {
-            val lightingPenalty = (input.lightingAsymmetry * 0.32f).coerceIn(0f, 0.24f) +
-                if (input.isLowLight) 0.10f else 0f
-            val occlusionPenalty = (if (input.hasGlassesHint) 0.06f else 0f) +
-                (if (input.isExpressionShifted) 0.05f else 0f)
-            val ageStability = if (input.ageMaturityHint in 0.25f..0.85f) 1.0f else 0.90f
-            val robustnessFactor = (1f - lightingPenalty - occlusionPenalty).coerceIn(0.45f, 1f) * ageStability
-            val visualReliability = (alignment.alignmentQuality * robustnessFactor).coerceIn(0.20f, 1f)
+            val lightingPenalty = (input.lightingAsymmetry * 0.24f).coerceIn(0f, 0.18f) +
+                if (input.isLowLight) 0.07f else 0f
+            val occlusionPenalty = (if (input.hasGlassesHint) 0.05f else 0f) +
+                (if (input.isExpressionShifted) 0.04f else 0f)
+            val ageStability = if (input.ageMaturityHint in 0.22f..0.88f) 1.0f else 0.92f
+            val robustnessFactor = (1f - lightingPenalty - occlusionPenalty).coerceIn(0.55f, 1f) * ageStability
+            val visualReliability = (alignment.alignmentQuality * robustnessFactor).coerceIn(0.28f, 1f)
 
+            // When glasses/low-light affect eye crops, rely slightly more on contour/jaw/brow geometry.
+            val eyeNoiseDamp = if (input.hasGlassesHint || input.isLowLight) 0.85f else 1.0f
+            val landmarkFemaleWeighted = landmarks.landmarkFemaleHint * visualReliability * eyeNoiseDamp
             val combinedJawMale = max(input.jawlineMaleHint.coerceIn(0f, 1f), landmarks.jawlineMaleHint)
+
             val femaleScore = computeFemaleFeatureScore(
                 baseFemaleScore = input.femaleVisualScore,
                 beardMustacheScore = input.beardMustacheScore,
                 bodyFemaleHint = input.bodyFemaleHint,
-                landmarkFemaleHint = landmarks.landmarkFemaleHint * visualReliability,
+                landmarkFemaleHint = landmarkFemaleWeighted,
                 isRevealingClothing = input.isRevealingClothing
             )
             val maleScore = computeMaleFeatureScore(
@@ -515,10 +544,14 @@ class UnifiedAuditEngine(
                 landmarks.jawToCheekRatio,
                 landmarks.chinTaperRatio,
                 landmarks.interOcularRatio,
-                landmarks.eyeOpeningRatio,
+                landmarks.eyeOpeningRatio * eyeNoiseDamp,
                 landmarks.browClearanceRatio,
                 landmarks.noseToChinRatio,
                 landmarks.faceAspectRatio,
+                input.bodyFemaleHint.coerceIn(0f, 1f),
+                combinedJawMale,
+                landmarkFemaleWeighted,
+                alignment.alignmentQuality,
                 visualReliability,
                 robustnessFactor
             )
@@ -604,15 +637,15 @@ class UnifiedAuditEngine(
 
             val hasExplicitBeard = input.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK
             val detectedSex = when {
-                hasExplicitBeard && maleSignals >= 0.60f && input.femaleVisualScore < 0.78f -> DetectedSex.MALE
-                maleSignals - femaleSignals >= 0.18f && maleSignals >= STRONG_MALE_THRESHOLD -> DetectedSex.MALE
-                femaleSignals - maleSignals >= 0.14f && femaleSignals >= STRONG_FEMALE_THRESHOLD -> DetectedSex.FEMALE
+                hasExplicitBeard && maleSignals >= 0.58f && input.femaleVisualScore < 0.78f -> DetectedSex.MALE
+                maleSignals - femaleSignals >= 0.15f && maleSignals >= STRONG_MALE_THRESHOLD -> DetectedSex.MALE
+                femaleSignals - maleSignals >= 0.11f && femaleSignals >= STRONG_FEMALE_THRESHOLD -> DetectedSex.FEMALE
                 else -> DetectedSex.UNCERTAIN
             }
 
             // Pre-Blur فوري عند عدم الحسم لمنع أي وميض قبل أن تلاحظ العين.
             if (detectedSex == DetectedSex.UNCERTAIN) {
-                val shouldPreBlur = selectedGender == TargetGender.WOMEN || !hasExistingLock
+                val shouldPreBlur = true
                 val effectiveMode = if (input.faceBox == null && input.bodyBox != null) {
                     BlurMode.BODY
                 } else {
@@ -627,8 +660,8 @@ class UnifiedAuditEngine(
                     forceBlur = shouldPreBlur,
                     isInstantPreBlur = shouldPreBlur,
                     effectiveMode = effectiveMode,
-                    blurBox = if (shouldPreBlur) resolveBlurBox(effectiveMode, input.faceBox, input.bodyBox) else null,
-                    reason = "INSTANT_PRE_BLUR_UNCERTAIN",
+                    blurBox = resolveBlurBox(effectiveMode, input.faceBox, input.bodyBox),
+                    reason = if (hasExistingLock) "INSTANT_PRE_BLUR_HOLD" else "INSTANT_PRE_BLUR_UNCERTAIN",
                     alignment = alignment,
                     landmarks = landmarks,
                     signature = signature
@@ -722,9 +755,9 @@ class UnifiedAuditEngine(
             hasFace: Boolean = true
         ): Boolean {
             if (!isRevealingClothing || !hasBodyCoverage) return false
-            if (beardMustacheScore >= 0.65f) return false
-            val liftedFemale = max(femaleVisualScore.coerceIn(0f, 1f), 0.72f)
-            return maleVisualScore.coerceIn(0f, 1f) < 0.68f && (liftedFemale >= 0.40f || !hasFace)
+            if (beardMustacheScore >= 0.68f) return false
+            val liftedFemale = max(femaleVisualScore.coerceIn(0f, 1f), 0.75f)
+            return maleVisualScore.coerceIn(0f, 1f) < 0.72f && (liftedFemale >= 0.38f || !hasFace)
         }
 
         private fun resolveBlurBox(
