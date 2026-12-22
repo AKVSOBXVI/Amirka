@@ -1238,7 +1238,9 @@ class GhaddViewModel(
                 val oppositeCameraBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    stabilizedFaces.filter { it.gender == oppositeCameraGender }.map { it.bounds }
+                    stabilizedFaces
+                        .filter { it.gender == oppositeCameraGender && !it.isRevealingBodyOverride }
+                        .map { it.bounds }
                 }
                 val rejectedForCameraEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
@@ -1756,7 +1758,9 @@ class GhaddViewModel(
                 val oppositeLiveBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()
                 } else {
-                    stabilizedFaces.filter { it.gender == oppositeLiveGender }.map { it.bounds }
+                    stabilizedFaces
+                        .filter { it.gender == oppositeLiveGender && !it.isRevealingBodyOverride }
+                        .map { it.bounds }
                 }
                 val rejectedForLiveEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                     emptyList()

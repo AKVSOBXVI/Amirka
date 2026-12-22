@@ -78,7 +78,8 @@ data class DetectedFaceRegion(
     val beardMustacheScore: Float = 0f,
     val childScore: Float = 0f,
     val voiceFemaleScore: Float? = null,
-    val voiceMaleScore: Float? = null
+    val voiceMaleScore: Float? = null,
+    val isRevealingBodyOverride: Boolean = false
 ) {
     val isLockedEligible: Boolean
         get() = isEligibleMatch && matchState == TrackMatchState.MATCHED_LOCKED
@@ -192,6 +193,11 @@ object StrictPersonFilterEngine {
         val rejected = ArrayList<RectF>()
 
         for (region in regions) {
+            if (region.isRevealingBodyOverride) {
+                accepted.add(region.copy(gender = DetectedGender.FEMALE, isFullBodyFallback = true))
+                continue
+            }
+
             val resolvedGender = resolveStrictGender(
                 region = region,
                 minFemaleConfidence = minFemaleConfidence,

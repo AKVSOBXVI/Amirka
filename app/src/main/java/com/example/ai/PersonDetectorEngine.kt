@@ -9,7 +9,12 @@ import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditorBlurMode
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditorCategory
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditorTarget
 import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.FastGenderLingerieAuditor
+import com.aistudio.ghaddalbasar.khfpzm.audit.FeatureAuditReport
 import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
 import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.domain.model.AiObservationLevel
@@ -111,6 +116,9 @@ class PersonDetectorEngine(
     }
     private val faceBeardScoreCache = object : LinkedHashMap<Int, Float>(160, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 160
+    }
+    private val faceRevealingCache = object : LinkedHashMap<Int, Boolean>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 160
     }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(96)
     private var streamScanSeq = 0
@@ -336,6 +344,7 @@ class PersonDetectorEngine(
         synchronized(faceHumanCache) { faceHumanCache.clear() }
         synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
         synchronized(faceBeardScoreCache) { faceBeardScoreCache.clear() }
+        synchronized(faceRevealingCache) { faceRevealingCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
         synchronized(lockedFilterTracks) { lockedFilterTracks.clear() }
         scopedAudioMemory.clear()
@@ -749,6 +758,7 @@ class PersonDetectorEngine(
                 var nextGenderState: TrackedGenderState? = prevGenderState
                 var usedBodyAttireFallback = false
                 var regionBeardScore = trackingId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+                var regionRevealingClothing = trackingId?.let { synchronized(faceRevealingCache) { faceRevealingCache[it] } } == true
                 var regionChildScore = if (prevGenderState?.isLikelyJuvenile == true) 0.92f else 0f
                 val regionVoiceFemale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
                 val regionVoiceMale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
@@ -780,9 +790,15 @@ class PersonDetectorEngine(
                             if (cropAnalysis != null) {
                                 isHuman = !cropAnalysis.isNonHuman
                                 auxBias = cropAnalysis.auxiliaryGenderBias
+                                if (cropAnalysis.isRevealingClothing) {
+                                    regionRevealingClothing = true
+                                }
                                 if (streamMode && trackingId != null) {
                                     synchronized(faceHumanCache) { faceHumanCache[trackingId] = isHuman }
                                     synchronized(faceAuxBiasCache) { faceAuxBiasCache[trackingId] = auxBias }
+                                    if (cropAnalysis.isRevealingClothing) {
+                                        synchronized(faceRevealingCache) { faceRevealingCache[trackingId] = true }
+                                    }
                                 }
                             }
 
@@ -792,8 +808,13 @@ class PersonDetectorEngine(
                                 val isAngledOrUnclear = abs(baseRegion.headEulerAngleY) >= 18f ||
                                     rawPrediction.isAmbiguous ||
                                     (!streamMode && (!landmarksCoherent || rawPrediction.femaleConfidence in 0.22f..0.78f))
+                                val shouldCheckBodyForRevealing =
+                                    personFilter == PersonFilter.MEN_ONLY &&
+                                        regionBeardScore < 0.35f &&
+                                        rawPrediction.femaleConfidence >= 0.35f &&
+                                        (!streamMode || prevGenderState == null || regionRevealingClothing)
 
-                                if (isAngledOrUnclear && subjectSpeciesFilter != null) {
+                                if ((isAngledOrUnclear || shouldCheckBodyForRevealing) && subjectSpeciesFilter != null) {
                                     val bodyCrop = extractBodyCropForFace(bitmap, baseRegion)
                                     if (bodyCrop != null) {
                                         try {
@@ -803,10 +824,18 @@ class PersonDetectorEngine(
                                                 if (streamMode && trackingId != null) {
                                                     synchronized(faceHumanCache) { faceHumanCache[trackingId] = false }
                                                 }
-                                            } else if (abs(bodyAnalysis.auxiliaryGenderBias) > 0.001f) {
-                                                totalBias = (totalBias + bodyAnalysis.auxiliaryGenderBias).coerceIn(-0.28f, 0.26f)
-                                                if (bodyAnalysis.auxiliaryGenderBias >= 0.10f) {
-                                                    usedBodyAttireFallback = true
+                                            } else {
+                                                if (bodyAnalysis.isRevealingClothing) {
+                                                    regionRevealingClothing = true
+                                                    if (streamMode && trackingId != null) {
+                                                        synchronized(faceRevealingCache) { faceRevealingCache[trackingId] = true }
+                                                    }
+                                                }
+                                                if (abs(bodyAnalysis.auxiliaryGenderBias) > 0.001f) {
+                                                    totalBias = (totalBias + bodyAnalysis.auxiliaryGenderBias).coerceIn(-0.28f, 0.26f)
+                                                    if (bodyAnalysis.auxiliaryGenderBias >= 0.10f) {
+                                                        usedBodyAttireFallback = true
+                                                    }
                                                 }
                                             }
                                         } finally {
@@ -1114,6 +1143,41 @@ class PersonDetectorEngine(
                 val resolvedRegion = resolvedRegionBase
 
                 allHumanFaceRegions.add(resolvedRegion)
+
+                // Mandatory override: even under MEN_ONLY, a revealing/lingerie female immediately escalates to BODY blur.
+                val lingerieOverrideReport = if (regionRevealingClothing) {
+                    runFastGenderLingerieAudit(
+                        trackId = (trackingId ?: resolvedRegion.hashCode()).toString(),
+                        faceBox = resolvedRegion.bounds,
+                        bodyBox = estimateBodyBoxFromFace(resolvedRegion.bounds, frameW, frameH),
+                        beardScore = regionBeardScore,
+                        femaleScore = resolvedRegion.femaleConfidence,
+                        secondaryMaleAudio = (regionVoiceMale ?: 0f) >= 0.58f,
+                        isRevealingClothing = true,
+                        personFilter = personFilter,
+                        target = target,
+                        hasExistingLock = prevGenderState?.isIdentityLocked == true
+                    )
+                } else {
+                    null
+                }
+                if (lingerieOverrideReport?.isFemaleLingerieOverride == true) {
+                    val overrideBodyBounds = estimateBodyBoxFromFace(resolvedRegion.bounds, frameW, frameH)
+                    clearReacquisitionSweep()
+                    acceptedRegions.add(
+                        0,
+                        resolvedRegion.copy(
+                            bounds = overrideBodyBounds,
+                            gender = DetectedGender.FEMALE,
+                            femaleConfidence = maxOf(resolvedRegion.femaleConfidence, lingerieOverrideReport.confidence),
+                            isFullBodyFallback = true,
+                            isRevealingBodyOverride = true,
+                            matchState = TrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
+                    )
+                    continue
+                }
 
                 if (personFilter == PersonFilter.WOMEN_AND_MEN) {
                     clearReacquisitionSweep()
@@ -1560,7 +1624,40 @@ class PersonDetectorEngine(
                             }
                             val combinedBodyBias = (bodyAnalysis.auxiliaryGenderBias + headCueBias * 0.85f).coerceIn(-0.28f, 0.28f)
 
-                            if (personFilter == PersonFilter.WOMEN_ONLY) {
+                            val blobAuditReport = if (bodyAnalysis.isRevealingClothing) {
+                                runFastGenderLingerieAudit(
+                                    trackId = "blob_${normBlob.hashCode()}",
+                                    faceBox = poseHeadRect ?: seededHeadBounds,
+                                    bodyBox = pixelBlob,
+                                    beardScore = if (combinedBodyBias <= -0.14f) 0.7f else 0f,
+                                    femaleScore = (0.55f + combinedBodyBias).coerceIn(0f, 1f),
+                                    secondaryMaleAudio = audioGenderHint.isFresh(nowMs) &&
+                                        audioGenderHint.type == AudioGenderHintType.LIKELY_MALE &&
+                                        audioGenderHint.confidence >= 0.58f,
+                                    isRevealingClothing = true,
+                                    personFilter = personFilter,
+                                    target = target,
+                                    hasExistingLock = latched != null
+                                )
+                            } else {
+                                null
+                            }
+                            if (blobAuditReport?.isFemaleLingerieOverride == true) {
+                                hasForegroundPersonPresence = true
+                                acceptedRegions.add(
+                                    0,
+                                    DetectedFaceRegion(
+                                        trackingId = null,
+                                        bounds = pixelBlob,
+                                        gender = DetectedGender.FEMALE,
+                                        femaleConfidence = maxOf(0.95f, blobAuditReport.confidence),
+                                        isFullBodyFallback = true,
+                                        isRevealingBodyOverride = true,
+                                        matchState = TrackMatchState.MATCHED_LOCKED,
+                                        isEligibleMatch = true
+                                    )
+                                )
+                            } else if (personFilter == PersonFilter.WOMEN_ONLY) {
                                 val priorWomanLocked = latched == DetectedGender.FEMALE &&
                                     confirmed >= 1 &&
                                     seedConf >= maxOf(0.58f, minFemConf - 0.08f)
@@ -1953,6 +2050,38 @@ class PersonDetectorEngine(
             val cachedState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
                 ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
 
+            val cachedRevealing = tid?.let { synchronized(faceRevealingCache) { faceRevealingCache[it] } } == true
+            val cachedBeard = tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+
+            if (cachedRevealing) {
+                val report = runFastGenderLingerieAudit(
+                    trackId = (tid ?: baseRegion.hashCode()).toString(),
+                    faceBox = baseRegion.bounds,
+                    bodyBox = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
+                    beardScore = cachedBeard,
+                    femaleScore = cachedState?.emaFemaleConf ?: 0.5f,
+                    secondaryMaleAudio = false,
+                    isRevealingClothing = true,
+                    personFilter = personFilter,
+                    target = target,
+                    hasExistingLock = cachedState?.isIdentityLocked == true
+                )
+                if (report.isFemaleLingerieOverride) {
+                    provisionalAccepted.add(
+                        baseRegion.copy(
+                            bounds = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
+                            gender = DetectedGender.FEMALE,
+                            femaleConfidence = maxOf(cachedState?.emaFemaleConf ?: 0.95f, report.confidence),
+                            isFullBodyFallback = true,
+                            isRevealingBodyOverride = true,
+                            matchState = TrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
+                    )
+                    continue
+                }
+            }
+
             if (cachedState != null && cachedState.latchedGender == expectedGender && cachedState.isIdentityLocked) {
                 provisionalAccepted.add(
                     baseRegion.copy(
@@ -1972,29 +2101,56 @@ class PersonDetectorEngine(
                 continue
             }
 
-            // Zero-Leak gate: never emit an unverified/non-locked face provisionally under WOMEN_ONLY/MEN_ONLY.
-            val classifier = genderClassifier ?: continue
-            val crop = extractAlignedFaceCrop(bitmap, baseRegion) ?: continue
-            val quickPred = try {
-                classifier.classifyFace(crop, highScrutiny = false)
-            } finally {
-                crop.recycle()
+            // Instant zero-flash Pre-Blur via ML Kit / LiteRT + FastGenderLingerieAuditor:
+            // emit immediate provisional protection for new/uncertain detections before the eye notices a flash.
+            val classifier = genderClassifier
+            val quickPred = if (classifier != null) {
+                val crop = extractAlignedFaceCrop(bitmap, baseRegion)
+                if (crop != null) {
+                    try {
+                        classifier.classifyFace(crop, highScrutiny = false)
+                    } finally {
+                        crop.recycle()
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
             }
-            if (!quickPred.hasModelScore) continue
-            val quickConf = quickPred.femaleConfidence
-            val strongLockMatch = when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> quickConf >= minFemConf
-                PersonFilter.MEN_ONLY -> quickConf <= maxFemForMale
-                PersonFilter.WOMEN_AND_MEN -> true
-            }
-            if (strongLockMatch) {
+            val quickFemaleScore = if (quickPred?.hasModelScore == true) quickPred.femaleConfidence else 0.5f
+            val auditReport = runFastGenderLingerieAudit(
+                trackId = (tid ?: baseRegion.hashCode()).toString(),
+                faceBox = baseRegion.bounds,
+                bodyBox = if (cachedRevealing) estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH) else null,
+                beardScore = cachedBeard,
+                femaleScore = quickFemaleScore,
+                secondaryMaleAudio = false,
+                isRevealingClothing = cachedRevealing,
+                personFilter = personFilter,
+                target = target,
+                hasExistingLock = cachedState?.isIdentityLocked == true
+            )
+            if (auditReport.isFemaleLingerieOverride) {
+                provisionalAccepted.add(
+                    baseRegion.copy(
+                        bounds = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
+                        gender = DetectedGender.FEMALE,
+                        femaleConfidence = maxOf(quickFemaleScore, auditReport.confidence),
+                        isFullBodyFallback = true,
+                        isRevealingBodyOverride = true,
+                        matchState = TrackMatchState.MATCHED_LOCKED,
+                        isEligibleMatch = true
+                    )
+                )
+            } else if (auditReport.forceBlur) {
                 provisionalAccepted.add(
                     baseRegion.copy(
                         gender = expectedGender,
                         femaleConfidence = if (expectedGender == DetectedGender.FEMALE) {
-                            maxOf(quickConf, minFemConf)
+                            maxOf(quickFemaleScore, minFemConf)
                         } else {
-                            minOf(quickConf, maxFemForMale)
+                            minOf(quickFemaleScore, maxFemForMale)
                         },
                         matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
@@ -3182,6 +3338,61 @@ class PersonDetectorEngine(
             // Secondary audio assists only on borderline visual scores; NEVER drops a clear visual man.
             val borderlineAudioAssist = calibratedConf in 0.52f..0.64f && freshVoiceFemale >= 0.65f && maleScore < 0.70f
             return visualFemaleBlock || borderlineAudioAssist
+        }
+
+        internal fun estimateBodyBoxFromFace(
+            faceBox: RectF,
+            frameW: Float,
+            frameH: Float
+        ): RectF {
+            val fw = faceBox.width().coerceAtLeast(16f)
+            val fh = faceBox.height().coerceAtLeast(16f)
+            return RectF(
+                (faceBox.left - fw * 1.10f).coerceIn(0f, frameW),
+                (faceBox.top - fh * 0.25f).coerceIn(0f, frameH),
+                (faceBox.right + fw * 1.10f).coerceIn(0f, frameW),
+                (faceBox.bottom + fh * 4.80f).coerceIn(0f, frameH)
+            )
+        }
+
+        internal fun runFastGenderLingerieAudit(
+            trackId: String,
+            faceBox: RectF?,
+            bodyBox: RectF?,
+            beardScore: Float,
+            femaleScore: Float,
+            secondaryMaleAudio: Boolean,
+            isRevealingClothing: Boolean,
+            personFilter: PersonFilter,
+            target: BlurTarget,
+            hasExistingLock: Boolean
+        ): FeatureAuditReport {
+            val clampedFemale = femaleScore.coerceIn(0f, 1f)
+            val category = if (personFilter == PersonFilter.MEN_ONLY) {
+                AuditorCategory.MEN
+            } else {
+                AuditorCategory.WOMEN
+            }
+            val mode = when (target) {
+                BlurTarget.EYES_ONLY -> AuditorBlurMode.EYES
+                BlurTarget.FULL_FACE -> AuditorBlurMode.FACE
+                BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> AuditorBlurMode.BODY
+            }
+            return FastGenderLingerieAuditor.auditTarget(
+                target = AuditorTarget(
+                    trackId = trackId,
+                    faceBox = faceBox,
+                    bodyBox = bodyBox,
+                    hasBeardOrMustache = beardScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK,
+                    maleVisualScore = (1f - clampedFemale).coerceIn(0f, 1f),
+                    femaleVisualScore = clampedFemale,
+                    secondaryMaleAudio = secondaryMaleAudio,
+                    isRevealingClothing = isRevealingClothing
+                ),
+                selectedCategory = category,
+                selectedMode = mode,
+                hasExistingLock = hasExistingLock
+            )
         }
 
         private fun resolveDualAuditWomanBounds(

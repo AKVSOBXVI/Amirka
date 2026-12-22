@@ -479,6 +479,28 @@ object SharedSpeciesFilterRules {
         "woman", "women", "girl", "lady"
     )
 
+    private val REVEALING_ATTIRE_TOKENS = setOf(
+        "swimsuit", "swimwear", "bikini", "camisole", "brassiere", "bra",
+        "lingerie", "underwear", "undergarment", "sleepwear", "nightgown",
+        "miniskirt", "halter", "strapless", "bodysuit", "corset",
+        "negligee", "thong", "monokini"
+    )
+
+    fun isRevealingAttireLabels(labels: List<SharedSubjectLabel>): Boolean {
+        if (labels.isEmpty()) return false
+        for (label in labels) {
+            val conf = label.confidence.coerceIn(0f, 1f)
+            if (conf < 0.42f) continue
+            val tokens = label.text.lowercase()
+                .split(TOKEN_SPLIT_REGEX)
+                .filter { it.isNotEmpty() }
+            if (tokens.any { it in REVEALING_ATTIRE_TOKENS }) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun computeAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {
         if (labels.isEmpty()) return 0f
         var maleBias = 0f

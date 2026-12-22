@@ -362,7 +362,9 @@ object VideoProcessor {
                         val oppositeFilterBounds = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             emptyList()
                         } else {
-                            stabilizedFaces.filter { it.gender == oppositeGenderForFilter }.map { it.bounds }
+                            stabilizedFaces
+                                .filter { it.gender == oppositeGenderForFilter && !it.isRevealingBodyOverride }
+                                .map { it.bounds }
                         }
                         val rejectedBoundsForEviction = if (settings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             emptyList()

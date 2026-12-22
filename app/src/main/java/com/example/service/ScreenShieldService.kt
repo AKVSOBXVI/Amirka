@@ -560,7 +560,9 @@ class ScreenShieldService : Service() {
                         val oppositeShieldBounds = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             emptyList()
                         } else {
-                            stabilizedRegions.filter { it.gender == oppositeShieldGender }.map { it.bounds }
+                            stabilizedRegions
+                                .filter { it.gender == oppositeShieldGender && !it.isRevealingBodyOverride }
+                                .map { it.bounds }
                         }
                         val rejectedForShieldEviction = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             emptyList()

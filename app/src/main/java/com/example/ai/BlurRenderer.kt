@@ -1072,17 +1072,43 @@ object BlurRenderer {
 
         when (target) {
             BlurTarget.EYES_ONLY -> {
-                // Strict EYES_ONLY routing: AI eye landmarks strip only; never draw full/lower body fallbacks.
+                // Strict EYES_ONLY routing: AI eye landmarks strip only; escalate only revealing body overrides.
                 for (region in regionsToRender) {
-                    if (!region.isFullBodyFallback) {
+                    if (region.isRevealingBodyOverride) {
+                        drawFeatheredRoundedRect(
+                            canvas = maskCanvas,
+                            cx = region.bounds.centerX(),
+                            cy = region.bounds.centerY(),
+                            halfW = region.bounds.width() * 0.50f,
+                            halfH = region.bounds.height() * 0.50f,
+                            scratch = scratch,
+                            featherRatio = 0.14f,
+                            cornerRatio = 0.24f
+                        )
+                    } else if (!region.isFullBodyFallback) {
                         drawEyesOnlyMask(maskCanvas, region, scratch, outEyeBars)
                     }
                 }
             }
             BlurTarget.FULL_FACE -> {
-                // Strict FULL_FACE routing: face box only; never draw full/lower body silhouettes.
+                // Strict FULL_FACE routing: face box only; escalate only revealing body overrides.
                 for (region in regionsToRender) {
-                    if (region.isFullBodyFallback) {
+                    if (region.isRevealingBodyOverride) {
+                        if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
+                            drawSquareBoxMask(maskCanvas, region.bounds, scratch)
+                        } else {
+                            drawFeatheredRoundedRect(
+                                canvas = maskCanvas,
+                                cx = region.bounds.centerX(),
+                                cy = region.bounds.centerY(),
+                                halfW = region.bounds.width() * 0.50f,
+                                halfH = region.bounds.height() * 0.50f,
+                                scratch = scratch,
+                                featherRatio = 0.14f,
+                                cornerRatio = 0.24f
+                            )
+                        }
+                    } else if (region.isFullBodyFallback) {
                         val headRect = PersonMotionTracker.deriveHeadBoxFromBody(region.bounds)
                         if (faceMaskShape == FaceMaskShape.SQUARE_BOX) {
                             drawSquareBoxMask(maskCanvas, headRect, scratch)

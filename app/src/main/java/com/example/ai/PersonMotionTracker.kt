@@ -434,6 +434,18 @@ class PersonMotionTracker(
                 BlurTarget.EYES_ONLY -> {
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
+                            if (region.isRevealingBodyOverride) {
+                                normalizedDetections.add(
+                                    RectF(
+                                        (region.bounds.left / w).coerceIn(0f, 1f),
+                                        (region.bounds.top / h).coerceIn(0f, 1f),
+                                        (region.bounds.right / w).coerceIn(0f, 1f),
+                                        (region.bounds.bottom / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(0f)
+                                continue
+                            }
                             if (region.isFullBodyFallback) {
                                 // Strict EYES_ONLY mode never emits a full/lower body rectangle.
                                 continue
@@ -538,6 +550,18 @@ class PersonMotionTracker(
                 BlurTarget.FULL_FACE -> {
                     if (result.faceRegions.isNotEmpty()) {
                         for (region in result.faceRegions) {
+                            if (region.isRevealingBodyOverride) {
+                                normalizedDetections.add(
+                                    RectF(
+                                        (region.bounds.left / w).coerceIn(0f, 1f),
+                                        (region.bounds.top / h).coerceIn(0f, 1f),
+                                        (region.bounds.right / w).coerceIn(0f, 1f),
+                                        (region.bounds.bottom / h).coerceIn(0f, 1f)
+                                    )
+                                )
+                                detectedAnglesDeg.add(0f)
+                                continue
+                            }
                             val face = if (region.isFullBodyFallback) {
                                 deriveHeadBoxFromBody(region.bounds)
                             } else {

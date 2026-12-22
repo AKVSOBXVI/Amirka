@@ -20,7 +20,8 @@ data class SubjectLabelScore(
 
 data class SubjectCropAnalysis(
     val isNonHuman: Boolean,
-    val auxiliaryGenderBias: Float = 0f
+    val auxiliaryGenderBias: Float = 0f,
+    val isRevealingClothing: Boolean = false
 )
 
 interface SubjectSpeciesFilter : AutoCloseable {
@@ -79,7 +80,8 @@ class AnimalExclusionFilter(
             val nonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false)
             SubjectCropAnalysis(
                 isNonHuman = nonHuman,
-                auxiliaryGenderBias = if (nonHuman) 0f else computeAuxiliaryGenderBias(mapped)
+                auxiliaryGenderBias = if (nonHuman) 0f else computeAuxiliaryGenderBias(mapped),
+                isRevealingClothing = !nonHuman && isRevealingAttireLabels(mapped)
             )
         }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f))
     }
@@ -94,7 +96,8 @@ class AnimalExclusionFilter(
             val nonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false)
             SubjectCropAnalysis(
                 isNonHuman = nonHuman,
-                auxiliaryGenderBias = if (nonHuman) 0f else computeBodyAuxiliaryGenderBias(mapped)
+                auxiliaryGenderBias = if (nonHuman) 0f else computeBodyAuxiliaryGenderBias(mapped),
+                isRevealingClothing = !nonHuman && isRevealingAttireLabels(mapped)
             )
         }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f))
     }
@@ -130,6 +133,11 @@ class AnimalExclusionFilter(
 
         fun computeBodyAuxiliaryGenderBias(labels: List<SubjectLabelScore>): Float =
             SharedSpeciesFilterRules.computeBodyAuxiliaryGenderBias(
+                labels.map { SharedSubjectLabel(it.text, it.confidence) }
+            )
+
+        fun isRevealingAttireLabels(labels: List<SubjectLabelScore>): Boolean =
+            SharedSpeciesFilterRules.isRevealingAttireLabels(
                 labels.map { SharedSubjectLabel(it.text, it.confidence) }
             )
 
