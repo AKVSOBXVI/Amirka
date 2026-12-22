@@ -115,6 +115,41 @@ class PersonDetectorEngine(
     private val faceRevealingCache = object : LinkedHashMap<Int, Boolean>(160, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 160
     }
+    private fun getCachedGenderState(trackId: Int?): TrackedGenderState? =
+        trackId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+
+    private fun putCachedGenderState(trackId: Int, state: TrackedGenderState) {
+        synchronized(genderTrackStates) { genderTrackStates[trackId] = state }
+    }
+
+    private fun getCachedHuman(trackId: Int?): Boolean? =
+        trackId?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
+
+    private fun putCachedHuman(trackId: Int, isHuman: Boolean) {
+        synchronized(faceHumanCache) { faceHumanCache[trackId] = isHuman }
+    }
+
+    private fun getCachedAuxBias(trackId: Int?): Float =
+        trackId?.let { synchronized(faceAuxBiasCache) { faceAuxBiasCache[it] } } ?: 0f
+
+    private fun putCachedAuxBias(trackId: Int, auxBias: Float) {
+        synchronized(faceAuxBiasCache) { faceAuxBiasCache[trackId] = auxBias }
+    }
+
+    private fun getCachedBeardScore(trackId: Int?): Float =
+        trackId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+
+    private fun putCachedBeardScore(trackId: Int, score: Float) {
+        synchronized(faceBeardScoreCache) { faceBeardScoreCache[trackId] = score }
+    }
+
+    private fun getCachedRevealing(trackId: Int?): Boolean =
+        trackId?.let { synchronized(faceRevealingCache) { faceRevealingCache[it] } } == true
+
+    private fun putCachedRevealing(trackId: Int, revealing: Boolean) {
+        synchronized(faceRevealingCache) { faceRevealingCache[trackId] = revealing }
+    }
+
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(96)
     private var streamScanSeq = 0
     private data class LockedFilterEntry(
@@ -627,16 +662,8 @@ class PersonDetectorEngine(
                 }
                 val prevLockedTrackId = matchedLockedEntry?.trackId ?: lockedFilterTrackId
                 val prevLockedBounds = matchedLockedEntry?.normBounds ?: lockedFilterNormBounds
-                val ownTrackGenderState = if (streamMode) {
-                    trackingId?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
-                } else {
-                    null
-                }
-                val ownBeardScore = if (streamMode) {
-                    trackingId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
-                } else {
-                    0f
-                }
+                val ownTrackGenderState = if (streamMode) getCachedGenderState(trackingId) else null
+                val ownBeardScore = if (streamMode) getCachedBeardScore(trackingId) else 0f
                 val ownTrackIsOpposite = ownTrackGenderState != null && when (personFilter) {
                     PersonFilter.WOMEN_ONLY ->
                         ownTrackGenderState.latchedGender == DetectedGender.MALE ||
@@ -669,26 +696,17 @@ class PersonDetectorEngine(
                 val isHardLockedCandidate = matchesHardLockById || matchesHardLockByOverlap
 
                 val cachedHuman = if (streamMode) {
-                    trackingId?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
-                        ?: spatialSeed?.isHuman
+                    getCachedHuman(trackingId) ?: spatialSeed?.isHuman
                 } else {
                     null
                 }
-                val cachedAuxBias = if (streamMode) {
-                    trackingId?.let { synchronized(faceAuxBiasCache) { faceAuxBiasCache[it] } } ?: 0f
-                } else {
-                    0f
-                }
+                val cachedAuxBias = if (streamMode) getCachedAuxBias(trackingId) else 0f
 
                 val prevGenderState = if (streamMode) {
                     ownTrackGenderState
                         ?: if (ownTrackIsOpposite) null else spatialSeed?.genderState?.takeIf { it.hasReliableScore }
-                        ?: if (ownTrackIsOpposite) null else matchedLockedEntry?.trackId?.let { lockedId ->
-                            synchronized(genderTrackStates) { genderTrackStates[lockedId] }
-                        }
-                        ?: prevLockedTrackId?.takeIf { matchesHardLockByOverlap }?.let { lockedId ->
-                            synchronized(genderTrackStates) { genderTrackStates[lockedId] }
-                        }
+                        ?: if (ownTrackIsOpposite) null else getCachedGenderState(matchedLockedEntry?.trackId)
+                        ?: getCachedGenderState(prevLockedTrackId?.takeIf { matchesHardLockByOverlap })
                 } else {
                     null
                 }
@@ -752,8 +770,8 @@ class PersonDetectorEngine(
                 var auxBias = cachedAuxBias
                 var nextGenderState: TrackedGenderState? = prevGenderState
                 var usedBodyAttireFallback = false
-                var regionBeardScore = trackingId?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
-                var regionRevealingClothing = trackingId?.let { synchronized(faceRevealingCache) { faceRevealingCache[it] } } == true
+                var regionBeardScore = getCachedBeardScore(trackingId)
+                var regionRevealingClothing = getCachedRevealing(trackingId)
                 var regionChildScore = if (prevGenderState?.isLikelyJuvenile == true) 0.92f else 0f
                 val regionVoiceFemale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
                 val regionVoiceMale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
@@ -789,10 +807,10 @@ class PersonDetectorEngine(
                                     regionRevealingClothing = true
                                 }
                                 if (streamMode && trackingId != null) {
-                                    synchronized(faceHumanCache) { faceHumanCache[trackingId] = isHuman }
-                                    synchronized(faceAuxBiasCache) { faceAuxBiasCache[trackingId] = auxBias }
+                                    putCachedHuman(trackingId, isHuman)
+                                    putCachedAuxBias(trackingId, auxBias)
                                     if (cropAnalysis.isRevealingClothing) {
-                                        synchronized(faceRevealingCache) { faceRevealingCache[trackingId] = true }
+                                        putCachedRevealing(trackingId, true)
                                     }
                                 }
                             }
@@ -817,13 +835,13 @@ class PersonDetectorEngine(
                                             if (bodyAnalysis.isNonHuman) {
                                                 isHuman = false
                                                 if (streamMode && trackingId != null) {
-                                                    synchronized(faceHumanCache) { faceHumanCache[trackingId] = false }
+                                                    putCachedHuman(trackingId, false)
                                                 }
                                             } else {
                                                 if (bodyAnalysis.isRevealingClothing) {
                                                     regionRevealingClothing = true
                                                     if (streamMode && trackingId != null) {
-                                                        synchronized(faceRevealingCache) { faceRevealingCache[trackingId] = true }
+                                                        putCachedRevealing(trackingId, true)
                                                     }
                                                 }
                                                 if (abs(bodyAnalysis.auxiliaryGenderBias) > 0.001f) {
@@ -942,9 +960,7 @@ class PersonDetectorEngine(
                                     regionBeardScore = rawPrediction.lowerFaceMaleCueScore
                                     regionChildScore = childExclusionScore
                                     if (trackingId != null) {
-                                        synchronized(faceBeardScoreCache) {
-                                            faceBeardScoreCache[trackingId] = rawPrediction.lowerFaceMaleCueScore
-                                        }
+                                        putCachedBeardScore(trackingId, rawPrediction.lowerFaceMaleCueScore)
                                     }
 
                                     val suppressLowQualitySingleLock = isJuvenileBlocked ||
@@ -1083,9 +1099,7 @@ class PersonDetectorEngine(
                                             audioConfirmedMatch = nextGenderState.audioConfirmedMatch || avConfirmedMatch
                                         )
                                         nextGenderState = finalizedState
-                                        synchronized(genderTrackStates) {
-                                            genderTrackStates[trackingId] = finalizedState
-                                        }
+                                        putCachedGenderState(trackingId, finalizedState)
                                     }
                                 }
                             }
@@ -1375,11 +1389,8 @@ class PersonDetectorEngine(
                 }
                 val auditSignals = acceptedRegions.mapIndexed { idx, r ->
                     val tid = r.trackingId
-                    val beardScore = max(
-                        r.beardMustacheScore,
-                        tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
-                    )
-                    val gState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+                    val beardScore = max(r.beardMustacheScore, getCachedBeardScore(tid))
+                    val gState = getCachedGenderState(tid)
                     val childScore = max(r.childScore, if (gState?.isLikelyJuvenile == true) 0.92f else 0f)
                     val vFemale = r.voiceFemaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
                     val vMale = r.voiceMaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
@@ -1977,7 +1988,7 @@ class PersonDetectorEngine(
         for (i in orderedCandidates.indices) {
             val baseRegion = orderedCandidates[i].region
             val tid = baseRegion.trackingId
-            val cachedHuman = tid?.let { synchronized(faceHumanCache) { faceHumanCache[it] } }
+            val cachedHuman = getCachedHuman(tid)
             if (cachedHuman == false) continue
 
             if (personFilter == PersonFilter.WOMEN_AND_MEN) {
@@ -1996,11 +2007,11 @@ class PersonDetectorEngine(
                 (baseRegion.bounds.right / frameW).coerceIn(0f, 1f),
                 (baseRegion.bounds.bottom / frameH).coerceIn(0f, 1f)
             )
-            val cachedState = tid?.let { synchronized(genderTrackStates) { genderTrackStates[it] } }
+            val cachedState = getCachedGenderState(tid)
                 ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
 
-            val cachedRevealing = tid?.let { synchronized(faceRevealingCache) { faceRevealingCache[it] } } == true
-            val cachedBeard = tid?.let { synchronized(faceBeardScoreCache) { faceBeardScoreCache[it] } } ?: 0f
+            val cachedRevealing = getCachedRevealing(tid)
+            val cachedBeard = getCachedBeardScore(tid)
             val cachedFemaleScore = cachedState?.emaFemaleConf ?: 0.5f
 
             if (cachedRevealing && UnifiedAuditEngine.isFemaleRevealingOverride(
