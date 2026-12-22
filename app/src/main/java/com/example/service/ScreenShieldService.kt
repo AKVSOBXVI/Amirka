@@ -2289,9 +2289,13 @@ private class ShieldOverlayView(context: Context) : View(context) {
         removeCallbacks(staleWatchdogRunnable)
         postDelayed(staleWatchdogRunnable, OVERLAY_WATCHDOG_CHECK_MS)
 
-        stepLerpTowardTargets(lastConfirmedUiMs, nowNanos)
+        val keepAnimating = stepLerpTowardTargets(lastConfirmedUiMs, nowNanos)
         invalidate()
-        scheduleNextAnimFrame()
+        if (keepAnimating) {
+            scheduleNextAnimFrame()
+        } else {
+            cancelAnimFrame()
+        }
     }
 
     fun clearOverlay() {
