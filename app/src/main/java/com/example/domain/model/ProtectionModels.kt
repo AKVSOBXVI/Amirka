@@ -373,7 +373,8 @@ data class AppSettings(
     val blurImageHands: Boolean = true,
     val blurImageLegs: Boolean = true,
     val aiAutoBlurStrength: Boolean = true,
-    val showTrackingIndicator: Boolean = false
+    val showTrackingIndicator: Boolean = false,
+    val autoShieldPackages: Set<String> = emptySet()
 ) {
     val blurStrengthLevel: Int
         get() = intensityToLevel(blurIntensity)
@@ -423,6 +424,13 @@ data class ProtectedAppEntry(
 ) {
     val isInstalled: Boolean get() = installedPackage != null
 }
+
+data class AutoShieldAppCandidate(
+    val packageName: String,
+    val label: String,
+    val isSelected: Boolean,
+    val isKnownProtected: Boolean = false
+)
 
 data class ProcessingStats(
     val photosProtected: Int = 0,
@@ -494,7 +502,10 @@ sealed interface ScreenShieldStatus {
     data class Active(
         val isPaused: Boolean,
         val detectedRegions: Int,
-        val lastScanMs: Long
+        val lastScanMs: Long,
+        val isAutoLocked: Boolean = false,
+        val isManualSession: Boolean = true,
+        val foregroundPackage: String? = null
     ) : ScreenShieldStatus
     data class Error(val messageAr: String) : ScreenShieldStatus
 }

@@ -39,6 +39,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_TRIGGER_PROTECTED_APPS = booleanPreferencesKey("auto_trigger_protected_apps")
         val NON_PERSONALIZED_ADS_ONLY = booleanPreferencesKey("non_personalized_ads_only")
         val ENABLED_PROTECTED_APPS = stringSetPreferencesKey("enabled_protected_apps")
+        val AUTO_SHIELD_PACKAGES = stringSetPreferencesKey("auto_shield_packages")
         val AI_OBSERVATION_LEVEL = stringPreferencesKey("ai_observation_level")
         val CONFIDENCE_THRESHOLD = floatPreferencesKey("confidence_threshold")
         val IMMEDIATE_CLEAR_ON_ABSENCE = booleanPreferencesKey("immediate_clear_on_absence")
@@ -87,7 +88,8 @@ class SettingsRepository(private val context: Context) {
             blurImageHands = prefs[Keys.BLUR_IMAGE_HANDS] ?: true,
             blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true,
             aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true,
-            showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: false
+            showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: false,
+            autoShieldPackages = prefs[Keys.AUTO_SHIELD_PACKAGES] ?: emptySet()
         )
     }
 
@@ -153,6 +155,20 @@ class SettingsRepository(private val context: Context) {
         context.privacyDataStore.edit { prefs ->
             val current = prefs[Keys.ENABLED_PROTECTED_APPS] ?: AppSettings.DEFAULT_PROTECTED_IDS
             prefs[Keys.ENABLED_PROTECTED_APPS] = if (enabled) current + appId else current - appId
+        }
+    }
+
+    suspend fun setAutoShieldPackageSelected(packageName: String, selected: Boolean) {
+        if (packageName.isBlank()) return
+        context.privacyDataStore.edit { prefs ->
+            val current = prefs[Keys.AUTO_SHIELD_PACKAGES] ?: emptySet()
+            prefs[Keys.AUTO_SHIELD_PACKAGES] = if (selected) current + packageName else current - packageName
+        }
+    }
+
+    suspend fun setAutoShieldPackages(packages: Set<String>) {
+        context.privacyDataStore.edit { prefs ->
+            prefs[Keys.AUTO_SHIELD_PACKAGES] = packages.filter { it.isNotBlank() }.toSet()
         }
     }
 

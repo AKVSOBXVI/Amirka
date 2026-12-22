@@ -52,6 +52,7 @@ import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
 import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
 import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.IntentCompat
 import com.example.MainActivity
@@ -109,18 +110,32 @@ class ScreenShieldService : Service() {
         const val ACTION_TOGGLE_PAUSE = "com.example.service.ACTION_TOGGLE_PAUSE"
         const val EXTRA_RESULT_CODE = "extra_result_code"
         const val EXTRA_RESULT_DATA = "extra_result_data"
+        const val EXTRA_MANUAL_START = "extra_manual_start"
+        const val EXTRA_FROM_GHADD_APP = "extra_from_ghadd_app"
+        const val EXTRA_INITIAL_TARGET_PACKAGE = "extra_initial_target_package"
 
         private const val CHANNEL_ID = "ghadd_screen_shield_channel"
         private const val NOTIFICATION_ID = 4019
+        private const val LOCKED_NOTICE_COOLDOWN_MS = 1800L
 
         private val _status = MutableStateFlow<ScreenShieldStatus>(ScreenShieldStatus.Inactive)
         val status: StateFlow<ScreenShieldStatus> = _status.asStateFlow()
 
-        fun start(context: Context, resultCode: Int, data: Intent) {
+        fun start(
+            context: Context,
+            resultCode: Int,
+            data: Intent,
+            manualStart: Boolean = true,
+            initialTargetPackage: String? = null
+        ) {
             val intent = Intent(context, ScreenShieldService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_RESULT_DATA, data)
+                putExtra(EXTRA_MANUAL_START, manualStart)
+                if (!initialTargetPackage.isNullOrBlank()) {
+                    putExtra(EXTRA_INITIAL_TARGET_PACKAGE, initialTargetPackage)
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 context.startForegroundService(intent)
@@ -129,16 +144,18 @@ class ScreenShieldService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, fromGhaddApp: Boolean = false) {
             val intent = Intent(context, ScreenShieldService::class.java).apply {
                 action = ACTION_STOP
+                putExtra(EXTRA_FROM_GHADD_APP, fromGhaddApp)
             }
             context.startService(intent)
         }
 
-        fun togglePause(context: Context) {
+        fun togglePause(context: Context, fromGhaddApp: Boolean = false) {
             val intent = Intent(context, ScreenShieldService::class.java).apply {
                 action = ACTION_TOGGLE_PAUSE
+                putExtra(EXTRA_FROM_GHADD_APP, fromGhaddApp)
             }
             context.startService(intent)
         }
@@ -246,6 +263,16 @@ class ScreenShieldService : Service() {
     private var captureWidth = 480
     private var captureHeight = 853
     private var isPaused = false
+    @Volatile
+    private var isManualSession = true
+    @Volatile
+    private var isAutoLocked = false
+    @Volatile
+    private var currentForegroundPackage: String? = null
+    @Volatile
+    private var isScreenInteractive = true
+    private var watchdogJob: Job? = null
+    private var lastLockedNoticeMs = 0L
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -257,8 +284,18 @@ class ScreenShieldService : Service() {
 
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
-                resetAllTrackingAndOverlay(resetScenes = true)
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    isScreenInteractive = false
+                    stopForegroundWatchdog()
+                    resetAllTrackingAndOverlay(resetScenes = true)
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    isScreenInteractive = true
+                    if (mediaProjection != null) {
+                        startForegroundWatchdog()
+                    }
+                }
             }
         }
     }
@@ -270,9 +307,13 @@ class ScreenShieldService : Service() {
         detector = PersonDetectorEngine(applicationContext)
         settingsRepo = SettingsRepository(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        isScreenInteractive = ForegroundAppWatchdog.isScreenInteractive(applicationContext)
         createNotificationChannel()
         runCatching {
-            val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(screenStateReceiver, filter, RECEIVER_NOT_EXPORTED)
             } else {
@@ -283,6 +324,14 @@ class ScreenShieldService : Service() {
         serviceScope.launch {
             settingsRepo?.settingsFlow?.collect { updated ->
                 currentSettings = updated
+                if (mediaProjection != null && !updated.autoTriggerProtectedApps && isAutoLocked) {
+                    isAutoLocked = false
+                    publishActiveStatus(
+                        detectedRegions = activeNormalizedRegions.size,
+                        lastScanMs = (_status.value as? ScreenShieldStatus.Active)?.lastScanMs ?: 0L
+                    )
+                    updateNotification()
+                }
             }
         }
     }
@@ -314,34 +363,23 @@ class ScreenShieldService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                val fromGhaddApp = intent.getBooleanExtra(EXTRA_FROM_GHADD_APP, false)
+                if (!fromGhaddApp && isStopLockedNow()) {
+                    showStopBlockedNotice()
+                    updateNotification()
+                    return START_STICKY
+                }
                 stopShieldInternal()
                 return START_NOT_STICKY
             }
             ACTION_TOGGLE_PAUSE -> {
-                isPaused = !isPaused
-                mainHandler.post {
-                    if (isPaused) {
-                        overlayView?.clearOverlay()
-                    }
-                    overlayView?.visibility = if (isPaused) View.GONE else View.VISIBLE
+                val fromGhaddApp = intent.getBooleanExtra(EXTRA_FROM_GHADD_APP, false)
+                if (!fromGhaddApp && !isPaused && isStopLockedNow()) {
+                    showStopBlockedNotice()
+                    updateNotification()
+                    return START_STICKY
                 }
-                if (isPaused) {
-                    hasActiveDetections = false
-                    hasLockedOverlayBitmap = false
-                    activeNormalizedRegions = emptyList()
-                    activeEyeAnglesDeg = emptyList()
-                    lastDetectorRunMsAtomic.set(0L)
-                    motionTracker.reset()
-                    haloTracker.reset()
-                    genderStabilizer.clear()
-                    sceneAnalyzer.reset()
-                    passiveOutsideAnalyzer.reset()
-                }
-                val current = _status.value
-                if (current is ScreenShieldStatus.Active) {
-                    _status.value = current.copy(isPaused = isPaused)
-                }
-                updateNotification()
+                setShieldPaused(!isPaused)
                 return START_STICKY
             }
             ACTION_START -> {
@@ -358,6 +396,17 @@ class ScreenShieldService : Service() {
                     return START_NOT_STICKY
                 }
 
+                isManualSession = intent.getBooleanExtra(EXTRA_MANUAL_START, true)
+                val initialPkg = intent.getStringExtra(EXTRA_INITIAL_TARGET_PACKAGE)
+                if (!initialPkg.isNullOrBlank()) {
+                    currentForegroundPackage = initialPkg
+                    isAutoLocked = currentSettings.autoTriggerProtectedApps &&
+                        currentSettings.autoShieldPackages.contains(initialPkg)
+                } else {
+                    isAutoLocked = false
+                }
+                isPaused = false
+
                 startForegroundWithType()
                 setupDisplayMetrics()
                 attachOverlayWindow()
@@ -365,6 +414,162 @@ class ScreenShieldService : Service() {
             }
         }
         return START_STICKY
+    }
+
+    private fun setShieldPaused(paused: Boolean) {
+        if (isPaused == paused) return
+        isPaused = paused
+        mainHandler.post {
+            if (isPaused) {
+                overlayView?.clearOverlay()
+            }
+            overlayView?.visibility = if (isPaused) View.GONE else View.VISIBLE
+        }
+        if (isPaused) {
+            hasActiveDetections = false
+            hasLockedOverlayBitmap = false
+            activeNormalizedRegions = emptyList()
+            activeEyeAnglesDeg = emptyList()
+            lastDetectorRunMsAtomic.set(0L)
+            motionTracker.reset()
+            haloTracker.reset()
+            genderStabilizer.clear()
+            unifiedAuditEngine.clear()
+            sceneAnalyzer.reset()
+            passiveOutsideAnalyzer.reset()
+        }
+        publishActiveStatus(
+            detectedRegions = activeNormalizedRegions.size,
+            lastScanMs = (_status.value as? ScreenShieldStatus.Active)?.lastScanMs ?: 0L
+        )
+        updateNotification()
+    }
+
+    private fun publishActiveStatus(detectedRegions: Int, lastScanMs: Long) {
+        if (mediaProjection == null) return
+        _status.value = ScreenShieldStatus.Active(
+            isPaused = isPaused,
+            detectedRegions = detectedRegions,
+            lastScanMs = lastScanMs,
+            isAutoLocked = isAutoLocked,
+            isManualSession = isManualSession,
+            foregroundPackage = currentForegroundPackage
+        )
+    }
+
+    private fun isStopLockedNow(): Boolean {
+        val observed = ForegroundAppWatchdog.queryForegroundPackage(applicationContext)
+        if (observed != null) {
+            currentForegroundPackage = observed
+            if (observed == packageName) {
+                isAutoLocked = false
+                return false
+            }
+            if (currentSettings.autoTriggerProtectedApps &&
+                currentSettings.autoShieldPackages.contains(observed)
+            ) {
+                isAutoLocked = true
+                return true
+            }
+        }
+        return isAutoLocked && currentForegroundPackage != packageName
+    }
+
+    private fun showStopBlockedNotice() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastLockedNoticeMs < LOCKED_NOTICE_COOLDOWN_MS) return
+        lastLockedNoticeMs = now
+        val message = getString(R.string.auto_shield_stop_blocked_toast)
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun startForegroundWatchdog() {
+        if (!isScreenInteractive || mediaProjection == null) return
+        watchdogJob?.cancel()
+        watchdogJob = serviceScope.launch(Dispatchers.Default) {
+            while (isActive && isScreenInteractive && mediaProjection != null) {
+                val activeSettings = currentSettings
+                if (activeSettings.autoTriggerProtectedApps &&
+                    activeSettings.autoShieldPackages.isNotEmpty() &&
+                    ForegroundAppWatchdog.hasUsageStatsPermission(applicationContext)
+                ) {
+                    val observed = ForegroundAppWatchdog.queryForegroundPackage(applicationContext)
+                    val transition = ForegroundAppWatchdog.evaluateTransition(
+                        observedPackage = observed,
+                        ownPackageName = packageName,
+                        autoShieldEnabled = activeSettings.autoTriggerProtectedApps,
+                        targetPackages = activeSettings.autoShieldPackages,
+                        isManualSession = isManualSession,
+                        currentlyPaused = isPaused,
+                        currentlyAutoLocked = isAutoLocked
+                    )
+                    applyWatchdogTransition(transition)
+                }
+                delay(ForegroundAppWatchdog.POLL_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopForegroundWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+    }
+
+    private fun applyWatchdogTransition(transition: WatchdogTransition) {
+        when (transition) {
+            WatchdogTransition.NoChange -> Unit
+            is WatchdogTransition.InOwnApp -> {
+                currentForegroundPackage = transition.foregroundPackage
+                if (transition.shouldUnlock) {
+                    isAutoLocked = false
+                    publishActiveStatus(
+                        detectedRegions = activeNormalizedRegions.size,
+                        lastScanMs = (_status.value as? ScreenShieldStatus.Active)?.lastScanMs ?: 0L
+                    )
+                    updateNotification()
+                }
+            }
+            is WatchdogTransition.EnterTargetApp -> {
+                currentForegroundPackage = transition.foregroundPackage
+                var changed = false
+                if (transition.shouldLock) {
+                    isAutoLocked = true
+                    changed = true
+                }
+                if (transition.shouldResumeBlur) {
+                    setShieldPaused(false)
+                    changed = false
+                }
+                if (changed) {
+                    publishActiveStatus(
+                        detectedRegions = activeNormalizedRegions.size,
+                        lastScanMs = (_status.value as? ScreenShieldStatus.Active)?.lastScanMs ?: 0L
+                    )
+                    updateNotification()
+                }
+            }
+            is WatchdogTransition.ExitTargetApp -> {
+                currentForegroundPackage = transition.foregroundPackage
+                var changed = false
+                if (transition.shouldUnlock) {
+                    isAutoLocked = false
+                    changed = true
+                }
+                if (transition.shouldPauseAutoBlur) {
+                    setShieldPaused(true)
+                    changed = false
+                }
+                if (changed) {
+                    publishActiveStatus(
+                        detectedRegions = activeNormalizedRegions.size,
+                        lastScanMs = (_status.value as? ScreenShieldStatus.Active)?.lastScanMs ?: 0L
+                    )
+                    updateNotification()
+                }
+            }
+        }
     }
 
     private fun startForegroundWithType() {
@@ -454,13 +659,10 @@ class ScreenShieldService : Service() {
             captureHandler
         )
 
-        _status.value = ScreenShieldStatus.Active(
-            isPaused = isPaused,
-            detectedRegions = 0,
-            lastScanMs = 0L
-        )
+        publishActiveStatus(detectedRegions = 0, lastScanMs = 0L)
         updateNotification()
         startScanLoop()
+        startForegroundWatchdog()
     }
 
     private fun startScanLoop() {
@@ -912,7 +1114,7 @@ class ScreenShieldService : Service() {
                     }
 
                     if (isPaused) {
-                        delay(80L)
+                        delay(250L)
                         continue
                     }
 
@@ -1073,8 +1275,7 @@ class ScreenShieldService : Service() {
                     }
 
                     val elapsed = (SystemClock.elapsedRealtime() - loopStart).coerceAtLeast(1L)
-                    _status.value = ScreenShieldStatus.Active(
-                        isPaused = false,
+                    publishActiveStatus(
                         detectedRegions = activeNormalizedRegions.size,
                         lastScanMs = elapsed
                     )
@@ -1243,6 +1444,10 @@ class ScreenShieldService : Service() {
     }
 
     private fun stopShieldInternal() {
+        stopForegroundWatchdog()
+        isAutoLocked = false
+        isManualSession = true
+        currentForegroundPackage = null
         val scanJobToCancel = scanJob
         scanJob = null
         scanJobToCancel?.cancel()
@@ -1299,6 +1504,7 @@ class ScreenShieldService : Service() {
             runCatching { unregisterReceiver(screenStateReceiver) }
             screenReceiverRegistered = false
         }
+        stopForegroundWatchdog()
         val activeScan = scanJob
         scanJob = null
         activeScan?.cancel()
@@ -1335,30 +1541,57 @@ class ScreenShieldService : Service() {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
-            Intent(this, MainActivity::class.java),
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val pauseIntent = PendingIntent.getService(
             this,
             1,
-            Intent(this, ScreenShieldService::class.java).apply { action = ACTION_TOGGLE_PAUSE },
+            Intent(this, ScreenShieldService::class.java).apply {
+                action = ACTION_TOGGLE_PAUSE
+                putExtra(EXTRA_FROM_GHADD_APP, false)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val stopIntent = PendingIntent.getService(
             this,
             2,
-            Intent(this, ScreenShieldService::class.java).apply { action = ACTION_STOP },
+            Intent(this, ScreenShieldService::class.java).apply {
+                action = ACTION_STOP
+                putExtra(EXTRA_FROM_GHADD_APP, false)
+            },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
+        val lockedInTargetApp = isAutoLocked && currentForegroundPackage != packageName
+        if (lockedInTargetApp) {
+            return NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_launcher_foreground)
+                .setContentTitle(getString(R.string.auto_shield_locked_title))
+                .setContentText(getString(R.string.auto_shield_locked_text))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(getString(R.string.auto_shield_locked_text)))
+                .setOngoing(true)
+                .setAutoCancel(false)
+                .setContentIntent(openAppIntent)
+                .addAction(0, getString(R.string.auto_shield_open_app), openAppIntent)
+                .build()
+        }
+
         val pauseTitle = if (isPaused) "استئناف" else "إيقاف مؤقت"
-        val statusText = if (isPaused) "الحماية متوقفة مؤقتاً" else "درع الشاشة نشط محلياً"
+        val statusText = when {
+            isPaused && !isManualSession -> "المراقب التلقائي جاهز — بانتظار فتح تطبيق مستهدف"
+            isPaused -> "الحماية متوقفة مؤقتاً"
+            else -> "درع الشاشة نشط محلياً"
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(statusText)
             .setOngoing(true)
+            .setAutoCancel(false)
             .setContentIntent(openAppIntent)
             .addAction(0, pauseTitle, pauseIntent)
             .addAction(0, "إيقاف", stopIntent)

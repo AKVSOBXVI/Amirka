@@ -26,9 +26,11 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneIphone
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -71,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import com.example.service.ForegroundAppWatchdog
 import com.example.service.ScreenShieldService
 
 @Composable
@@ -87,6 +90,8 @@ fun ProtectedAppsScreen(
     onOpenInternalBrowser: () -> Unit,
     autoTriggerEnabled: Boolean = true,
     onAutoTriggerChange: (Boolean) -> Unit = {},
+    autoShieldSelectedCount: Int = 0,
+    onOpenAutoShieldSelector: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -101,7 +106,20 @@ fun ProtectedAppsScreen(
     }
 
     val context = LocalContext.current
+    var hasUsageAccess by remember {
+        mutableStateOf(ForegroundAppWatchdog.hasUsageStatsPermission(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasUsageAccess = ForegroundAppWatchdog.hasUsageStatsPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val isShieldRunning = shieldStatus is ScreenShieldStatus.Active && !shieldStatus.isPaused
+    val isAutoLocked = shieldStatus is ScreenShieldStatus.Active && shieldStatus.isAutoLocked
     val installedCount = remember(apps) { apps.count { it.isInstalled } }
     var pendingLaunchPkg by remember { mutableStateOf<String?>(null) }
 
@@ -111,7 +129,13 @@ fun ProtectedAppsScreen(
         val pkg = pendingLaunchPkg
         pendingLaunchPkg = null
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            ScreenShieldService.start(context, result.resultCode, result.data!!)
+            ScreenShieldService.start(
+                context = context,
+                resultCode = result.resultCode,
+                data = result.data!!,
+                manualStart = false,
+                initialTargetPackage = pkg
+            )
         }
         if (pkg != null) {
             onLaunchApp(pkg)
@@ -256,9 +280,62 @@ fun ProtectedAppsScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Switch(
                             checked = autoTriggerEnabled,
-                            onCheckedChange = onAutoTriggerChange,
+                            onCheckedChange = { enabled ->
+                                onAutoTriggerChange(enabled)
+                                if (enabled && !hasUsageAccess) {
+                                    ForegroundAppWatchdog.openUsageAccessSettings(context)
+                                }
+                            },
                             modifier = Modifier.testTag("auto_trigger_apps_switch")
                         )
+                    }
+
+                    Surface(
+                        onClick = onOpenAutoShieldSelector,
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .testTag("open_auto_shield_selector_button")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "إدارة التطبيقات المستهدفة (Auto-Shield)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = when {
+                                        isAutoLocked -> "الحماية مقفلة حالياً • الإيقاف من داخل غضّ البصر فقط"
+                                        !hasUsageAccess -> "اضغط لاختيار التطبيقات • يتطلب منح Usage Access"
+                                        autoShieldSelectedCount > 0 -> "تطبيقات محددة للتشغيل والقفل التلقائي: $autoShieldSelectedCount"
+                                        else -> "اختر التطبيقات التي يُفعّل فيها التمويه تلقائياً مع قفل الإيقاف"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = "فتح قائمة Auto-Shield",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
                     }
                 }
             }

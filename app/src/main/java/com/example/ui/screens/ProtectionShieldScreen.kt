@@ -109,6 +109,7 @@ import com.example.domain.model.ImageStudioState
 import com.example.domain.model.PersonFilter
 import com.example.domain.model.ScreenShieldStatus
 import com.example.domain.model.VideoStudioState
+import com.example.service.ForegroundAppWatchdog
 import com.example.service.ScreenShieldService
 import com.example.shared.SharedSubframeMotionDelta
 import com.example.ui.components.CompactEmeraldCtaButton
@@ -728,6 +729,7 @@ private fun AndroidOverlayShieldPane(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var hasOverlayPermission by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var hasUsageAccess by remember { mutableStateOf(ForegroundAppWatchdog.hasUsageStatsPermission(context)) }
     var hasNotificationPermission by remember {
         mutableStateOf(
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
@@ -742,6 +744,7 @@ private fun AndroidOverlayShieldPane(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasOverlayPermission = Settings.canDrawOverlays(context)
+                hasUsageAccess = ForegroundAppWatchdog.hasUsageStatsPermission(context)
                 hasNotificationPermission =
                     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
                         ContextCompat.checkSelfPermission(
@@ -793,7 +796,7 @@ private fun AndroidOverlayShieldPane(
                         }
                     }
                 },
-                onTogglePause = { ScreenShieldService.togglePause(context) },
+                onTogglePause = { ScreenShieldService.togglePause(context, fromGhaddApp = true) },
                 onStopShield = onStopShield
             )
 
@@ -819,7 +822,7 @@ private fun AndroidOverlayShieldPane(
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         PermissionStepRow(
                             title = "2. إذن الإشعارات الدائمة",
-                            subtitle = "لعرض زر الإيقاف السريع في شريط الإشعارات أثناء عمل الدرع.",
+                            subtitle = "لعرض حالة الدرع وقفل الإيقاف في شريط الإشعارات أثناء عمله.",
                             granted = hasNotificationPermission,
                             actionText = "منح الإذن",
                             onAction = {
@@ -829,6 +832,16 @@ private fun AndroidOverlayShieldPane(
                             }
                         )
                     }
+
+                    PermissionStepRow(
+                        title = "3. صلاحية مراقبة التطبيقات (Usage Access)",
+                        subtitle = "لتفعيل التمويه تلقائياً وقفل الإيقاف عند فتح التطبيقات المختارة (Auto-Shield).",
+                        granted = hasUsageAccess,
+                        actionText = "فتح الإعدادات",
+                        onAction = {
+                            ForegroundAppWatchdog.openUsageAccessSettings(context)
+                        }
+                    )
                 }
             }
         }
@@ -918,7 +931,10 @@ private fun ShieldStatusCard(
                     Text(
                         text = when (shieldStatus) {
                             ScreenShieldStatus.Inactive -> "يعمل مجاناً وبلا حدود فوق التطبيقات الأخرى دون أي إعلانات أثناء التمويه."
-                            is ScreenShieldStatus.Active -> "مناطق محمية: ${shieldStatus.detectedRegions} • زمن الفحص: ${shieldStatus.lastScanMs} مللي ثانية"
+                            is ScreenShieldStatus.Active -> {
+                                val lockTag = if (shieldStatus.isAutoLocked) " • مقفل تلقائياً" else ""
+                                "مناطق محمية: ${shieldStatus.detectedRegions} • زمن الفحص: ${shieldStatus.lastScanMs} مللي ثانية$lockTag"
+                            }
                             is ScreenShieldStatus.Error -> shieldStatus.messageAr
                         },
                         style = MaterialTheme.typography.bodySmall,

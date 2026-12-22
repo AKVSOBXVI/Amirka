@@ -65,6 +65,12 @@
     <string name="shield_notif_stop">إيقاف الدرع</string>
     <string name="shield_notif_pause">إيقاف مؤقت</string>
     <string name="shield_notif_resume">استئناف</string>
+    <string name="auto_shield_locked_title">غضّ البصر • حماية مقفلة تلقائياً</string>
+    <string name="auto_shield_locked_text">التمويه مقفل داخل التطبيق المختار؛ الإيقاف يتم من داخل تطبيق «غضّ البصر» فقط.</string>
+    <string name="auto_shield_open_app">فتح غضّ البصر</string>
+    <string name="auto_shield_stop_blocked_toast">الإيقاف يتم من داخل تطبيق «غضّ البصر» فقط</string>
+    <string name="auto_shield_title">التطبيقات المستهدفة (Auto-Shield)</string>
+    <string name="auto_shield_toggle_title">تشغيل التمويه تلقائياً عند فتحها</string>
 
     <!-- Person Filter & Accuracy Disclaimer -->
     <string name="person_filter_title">اختيار الأشخاص</string>

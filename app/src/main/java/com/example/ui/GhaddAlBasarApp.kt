@@ -90,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.model.ScreenShieldStatus
+import com.example.ui.screens.AutoShieldAppsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.ProtectedAppsScreen
 import com.example.ui.screens.ProtectionShieldScreen
@@ -167,6 +168,7 @@ fun GhaddAlBasarApp(
     val adConsentState by viewModel.adConsentState.collectAsStateWithLifecycle()
     val unityAdsState by viewModel.unityAdsState.collectAsStateWithLifecycle()
     val protectedApps by viewModel.protectedApps.collectAsStateWithLifecycle()
+    val autoShieldCandidates by viewModel.autoShieldCandidates.collectAsStateWithLifecycle()
     val imageState by viewModel.imageStudioState.collectAsStateWithLifecycle()
     val videoState by viewModel.videoStudioState.collectAsStateWithLifecycle()
     val liveVideoRegions by viewModel.liveVideoRegions.collectAsStateWithLifecycle()
@@ -181,6 +183,7 @@ fun GhaddAlBasarApp(
     var studioMode by rememberSaveable { mutableStateOf(StudioMode.PHOTO) }
     var shieldTab by rememberSaveable { mutableStateOf(ShieldTab.MEDIA) }
     var showSplash by rememberSaveable { mutableStateOf(showSplashInitially) }
+    var showAutoShieldPicker by rememberSaveable { mutableStateOf(false) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(Unit) {
@@ -622,7 +625,9 @@ fun GhaddAlBasarApp(
                                         navigateToPage(PageIndex.SHIELD)
                                     },
                                     autoTriggerEnabled = settings.autoTriggerProtectedApps,
-                                    onAutoTriggerChange = viewModel::setAutoTriggerProtectedApps
+                                    onAutoTriggerChange = viewModel::setAutoTriggerProtectedApps,
+                                    autoShieldSelectedCount = settings.autoShieldPackages.size,
+                                    onOpenAutoShieldSelector = { showAutoShieldPicker = true }
                                 )
 
                                 PageIndex.SETTINGS -> SettingsPlatformsScreen(
@@ -654,6 +659,27 @@ fun GhaddAlBasarApp(
                     }
                 }
             }
+        }
+
+        AnimatedVisibility(
+            visible = showAutoShieldPicker,
+            exit = fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing))
+        ) {
+            AutoShieldAppsScreen(
+                candidates = autoShieldCandidates,
+                autoShieldEnabled = settings.autoTriggerProtectedApps,
+                shieldStatus = shieldStatus,
+                loadIcon = viewModel::getAppIcon,
+                onToggleAutoShieldEnabled = viewModel::setAutoTriggerProtectedApps,
+                onTogglePackage = viewModel::toggleAutoShieldPackage,
+                onRefreshCandidates = viewModel::refreshAutoShieldCandidates,
+                onOpenShieldSetup = {
+                    showAutoShieldPicker = false
+                    shieldTab = ShieldTab.OVERLAY
+                    navigateToPage(PageIndex.SHIELD)
+                },
+                onBack = { showAutoShieldPicker = false }
+            )
         }
 
         AnimatedVisibility(

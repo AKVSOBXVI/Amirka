@@ -36,6 +36,7 @@ import com.example.data.SettingsRepository
 import com.example.domain.model.AccountUiState
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
+import com.example.domain.model.AutoShieldAppCandidate
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectedGender
@@ -153,6 +154,9 @@ class GhaddViewModel(
     private val _protectedApps = MutableStateFlow<List<ProtectedAppEntry>>(emptyList())
     val protectedApps: StateFlow<List<ProtectedAppEntry>> = _protectedApps.asStateFlow()
 
+    private val _autoShieldCandidates = MutableStateFlow<List<AutoShieldAppCandidate>>(emptyList())
+    val autoShieldCandidates: StateFlow<List<AutoShieldAppCandidate>> = _autoShieldCandidates.asStateFlow()
+
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val uiMessages = _uiMessages.asSharedFlow()
 
@@ -163,6 +167,15 @@ class GhaddViewModel(
                 .distinctUntilChanged()
                 .collectLatest { enabledIds ->
                     _protectedApps.value = protectedAppsRepo.loadApps(enabledIds)
+                }
+        }
+
+        viewModelScope.launch {
+            settingsRepo.settingsFlow
+                .map { it.autoShieldPackages }
+                .distinctUntilChanged()
+                .collectLatest { selectedPackages ->
+                    _autoShieldCandidates.value = protectedAppsRepo.loadLaunchableApps(selectedPackages)
                 }
         }
 
@@ -217,7 +230,7 @@ class GhaddViewModel(
      * فقط إذا كان جاهزاً في الخلفية ودون تعطيل التوقف أبداً عند انقطاع الإنترنت.
      */
     fun stopShieldAndShowAdIfReady(activity: Activity?) {
-        ScreenShieldService.stop(appContext)
+        ScreenShieldService.stop(appContext, fromGhaddApp = true)
         unityAdsManager.onProtectionActiveChanged(false)
         unityAdsManager.showInterstitialIfReady(
             activity = activity,
@@ -243,12 +256,29 @@ class GhaddViewModel(
     fun refreshProtectedApps() {
         viewModelScope.launch {
             _protectedApps.value = protectedAppsRepo.loadApps(settings.value.enabledProtectedApps)
+            _autoShieldCandidates.value = protectedAppsRepo.loadLaunchableApps(settings.value.autoShieldPackages)
+        }
+    }
+
+    fun refreshAutoShieldCandidates() {
+        viewModelScope.launch {
+            _autoShieldCandidates.value = protectedAppsRepo.loadLaunchableApps(settings.value.autoShieldPackages)
         }
     }
 
     fun toggleProtectedApp(appId: String, enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setProtectedAppEnabled(appId, enabled)
+            val pkg = _protectedApps.value.firstOrNull { it.id == appId }?.installedPackage
+            if (!pkg.isNullOrBlank()) {
+                settingsRepo.setAutoShieldPackageSelected(pkg, enabled)
+            }
+        }
+    }
+
+    fun toggleAutoShieldPackage(packageName: String, selected: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setAutoShieldPackageSelected(packageName, selected)
         }
     }
 
@@ -264,12 +294,13 @@ class GhaddViewModel(
         val activeSettings = settings.value
         val matchingEntry = _protectedApps.value.firstOrNull { it.installedPackage == packageName }
         val shouldAutoTrigger = activeSettings.autoTriggerProtectedApps &&
-            (matchingEntry == null || matchingEntry.isEnabled)
+            (activeSettings.autoShieldPackages.contains(packageName) ||
+                matchingEntry == null || matchingEntry.isEnabled)
 
         if (shouldAutoTrigger) {
             val currentStatus = ScreenShieldService.status.value
             if (currentStatus is ScreenShieldStatus.Active && currentStatus.isPaused) {
-                ScreenShieldService.togglePause(appContext)
+                ScreenShieldService.togglePause(appContext, fromGhaddApp = true)
                 _uiMessages.tryEmit("تم استئناف درع غضّ البصر تلقائياً قبل فتح ${matchingEntry?.displayNameAr ?: "التطبيق"}.")
             }
         }

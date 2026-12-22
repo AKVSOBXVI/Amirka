@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
+import com.example.domain.model.AutoShieldAppCandidate
 import com.example.domain.model.ProtectedAppCategory
 import com.example.domain.model.ProtectedAppEntry
 import kotlinx.coroutines.Dispatchers
@@ -160,6 +161,62 @@ class ProtectedAppsRepository(private val context: Context) {
 
         result
     }
+
+    suspend fun loadLaunchableApps(selectedPackages: Set<String>): List<AutoShieldAppCandidate> =
+        withContext(Dispatchers.IO) {
+            val pm = context.packageManager
+            val knownPackageSet = knownApps.flatMap { it.candidatePackages }.toSet()
+            val launcherIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(
+                        launcherIntent,
+                        PackageManager.ResolveInfoFlags.of(0L)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(launcherIntent, 0)
+                }
+            }.getOrDefault(emptyList())
+
+            val seen = mutableSetOf<String>()
+            val candidates = mutableListOf<AutoShieldAppCandidate>()
+
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == context.packageName || !seen.add(pkg)) continue
+                val label = runCatching { info.loadLabel(pm).toString() }.getOrNull().orEmpty().ifBlank { pkg }
+                candidates.add(
+                    AutoShieldAppCandidate(
+                        packageName = pkg,
+                        label = label,
+                        isSelected = selectedPackages.contains(pkg),
+                        isKnownProtected = knownPackageSet.contains(pkg)
+                    )
+                )
+            }
+
+            // Ensure any previously saved package names stay visible even if package visibility changed.
+            for (pkg in selectedPackages) {
+                if (pkg == context.packageName || !seen.add(pkg)) continue
+                candidates.add(
+                    AutoShieldAppCandidate(
+                        packageName = pkg,
+                        label = pkg,
+                        isSelected = true,
+                        isKnownProtected = knownPackageSet.contains(pkg)
+                    )
+                )
+            }
+
+            candidates.sortedWith(
+                compareByDescending<AutoShieldAppCandidate> { it.isSelected }
+                    .thenByDescending { it.isKnownProtected }
+                    .thenBy { it.label.lowercase() }
+            )
+        }
 
     fun loadAppIcon(packageName: String): Drawable? {
         return runCatching {

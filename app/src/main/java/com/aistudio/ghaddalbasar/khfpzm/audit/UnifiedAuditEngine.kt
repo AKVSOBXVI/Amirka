@@ -1,12 +1,61 @@
 package com.aistudio.ghaddalbasar.khfpzm.audit
 
+import android.graphics.PointF
 import android.graphics.RectF
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sqrt
 
 enum class TargetGender { WOMEN, MEN }
 enum class BlurMode { FACE, BODY, EYES }
+enum class DetectedSex { FEMALE, MALE, UNCERTAIN }
+
+/**
+ * المرحلة 1 — المعالجة المسبقة ومحاذاة الوجه (Pre-processing & Alignment):
+ * عزل إحداثيات الهدف وحساب زاوية الميلان ومقياس المسافة بين العينين لتقليل أثر الزوايا المائلة.
+ */
+data class FaceAlignmentSpec(
+    val rollAngleDeg: Float,
+    val interOcularDistancePx: Float,
+    val isolatedFaceCenter: PointF?,
+    val isUprightReliable: Boolean,
+    val alignmentQuality: Float
+)
+
+/**
+ * المرحلة 2 — المعالم الهندسية للوجه (Facial Landmarks):
+ * قياسات نسبية خفيفة من نقاط ML Kit (المسافة بين العينين، فتحة العين/الحاجب، عرض الوجنتين مقابل خط الفك،
+ * تدرج الذقن، وتناسب الوجه).
+ */
+data class FacialLandmarkFeatures(
+    val interOcularRatio: Float,
+    val eyeOpeningRatio: Float,
+    val browClearanceRatio: Float,
+    val jawToCheekRatio: Float,
+    val chinTaperRatio: Float,
+    val noseToChinRatio: Float,
+    val faceAspectRatio: Float,
+    val jawlineMaleHint: Float,
+    val landmarkFemaleHint: Float,
+    val hasRichContour: Boolean
+)
+
+/**
+ * المرحلة 3 — استخراج الميزات العميقة (Deep Feature Extraction):
+ * بصمة رقمية موحّدة (متجه مطبّع بطول L2) تدمج مخرجات LiteRT المحلية وملمس اللحية/الإضاءة
+ * والمعالم الهندسية، مع مراعاة الإضاءة المنخفضة، النظارات، تغيّر التعابير، والعمر.
+ */
+data class DeepFeatureSignature(
+    val vector: FloatArray,
+    val normalizedVector: FloatArray,
+    val fusedFemaleScore: Float,
+    val fusedMaleScore: Float,
+    val visualReliability: Float,
+    val robustnessFactor: Float
+)
 
 data class CandidateSignal(
     val trackId: String,
@@ -36,12 +85,60 @@ data class LockedTarget(
     val isFemaleLingerieOverride: Boolean = false
 )
 
+data class AuditFeatureInput(
+    val trackId: String,
+    val faceBox: RectF?,
+    val bodyBox: RectF?,
+    val beardMustacheScore: Float = 0f,
+    val maleVisualScore: Float,
+    val femaleVisualScore: Float,
+    val jawlineMaleHint: Float = 0f,
+    val bodyFemaleHint: Float = 0f,
+    val secondaryMaleAudio: Boolean = false,
+    val secondaryFemaleAudio: Boolean = false,
+    val isRevealingClothing: Boolean = false,
+    val faceContour: List<PointF> = emptyList(),
+    val leftEyeCenter: PointF? = null,
+    val rightEyeCenter: PointF? = null,
+    val noseTip: PointF? = null,
+    val mouthCenter: PointF? = null,
+    val eyeWidth: Float = 0f,
+    val eyeHeight: Float = 0f,
+    val headEulerAngleZ: Float = 0f,
+    val headEulerAngleY: Float = 0f,
+    val lightingAsymmetry: Float = 0f,
+    val isLowLight: Boolean = false,
+    val hasGlassesHint: Boolean = false,
+    val isExpressionShifted: Boolean = false,
+    val ageMaturityHint: Float = 0.5f
+)
+
+data class AuditFeatureDecision(
+    val sex: DetectedSex,
+    val confidence: Float,
+    val femaleProbability: Float,
+    val maleProbability: Float,
+    val isFemaleLingerieOverride: Boolean,
+    val forceBlur: Boolean,
+    val isInstantPreBlur: Boolean,
+    val effectiveMode: BlurMode,
+    val blurBox: RectF?,
+    val reason: String,
+    val alignment: FaceAlignmentSpec,
+    val landmarks: FacialLandmarkFeatures,
+    val signature: DeepFeatureSignature
+)
+
 /**
- * محرك التدقيق الموحّد الأساسي لتطبيق غض البصر:
- * - يستبعد الفئة المعاكسة (اللحية/الشوارب أو الصوت الذكوري الموثّق مع ملامح غير أنثوية) عند الدخول للقفل.
- * - يمنع فلتر الأطفال من إسقاط امرأة مطابقة أو هدف مقفول (Female-First).
- * - قاعدة إلزامية: حتى في وضع الرجال (MEN)، إذا ظهرت امرأة بملابس داخلية أو كاشفة يُصعَّد التمويه فوراً إلى كامل الجسم (BODY).
- * - يُبقي القفل دائماً طوال وجود الهدف دون أي مؤقت إسقاط دوري، ولا يحذفه إلا بعد غياب فعلي يتجاوز gracePeriodMs.
+ * محرك التدقيق الموحّد لتطبيق غض البصر (معتمد حصرياً على إشارات ML Kit / LiteRT المحلية):
+ * 1) المعالجة المسبقة والمحاذاة (Pre-processing & Alignment).
+ * 2) تحديد المعالم الهندسية للوجه (Facial Landmarks).
+ * 3) استخراج الميزات العميقة كمتجه مطبّع (Deep Feature Extraction).
+ * 4) التصنيف واتخاذ القرار مع Pre-Blur فوري عند عدم الحسم.
+ *
+ * قاعدة إلزامية لا تُستثنى:
+ * - حتى إذا كان الوضع المختار "رجال" (MEN)، عند رصد امرأة بملابس داخلية أو كاشفة يُصعَّد التمويه فوراً إلى كامل الجسم (BODY).
+ * - الملامح البصرية لها الأولوية الكاملة دائماً، والصوت إشارة ثانوية مساندة فقط.
  */
 class UnifiedAuditEngine(
     private val gracePeriodMs: Long = 2600L,
@@ -64,7 +161,8 @@ class UnifiedAuditEngine(
             val voiceFemale = signal.voiceFemaleScore ?: 0f
             val voiceMale = signal.voiceMaleScore ?: 0f
 
-            val isRevealingOverride = isFemaleRevealingOverride(
+            val wasLingerieOverride = existing?.isFemaleLingerieOverride == true
+            val isRevealingOverride = wasLingerieOverride || isFemaleRevealingOverride(
                 isRevealingClothing = signal.isRevealingClothing,
                 beardMustacheScore = signal.beardMustacheScore,
                 femaleVisualScore = signal.femaleVisualScore,
@@ -223,14 +321,397 @@ class UnifiedAuditEngine(
         const val STATIONARY_CENTER_DELTA = 0.004f
         const val STATIONARY_SIZE_DELTA = 0.006f
 
+        private const val STRONG_MALE_THRESHOLD = 0.72f
+        private const val STRONG_FEMALE_THRESHOLD = 0.65f
+
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
             TargetGender.MEN -> MEN_ACCEPT_THRESHOLD
         }
 
         /**
-         * Mandatory override rule: even when MEN is selected, a woman in lingerie or revealing
-         * attire escalates immediately to full BODY blur (never triggered for clear bearded males).
+         * المرحلة 1 — المعالجة المسبقة ومحاذاة الوجه (Pre-processing & Alignment).
+         */
+        fun computeAlignmentSpec(
+            faceBox: RectF?,
+            leftEye: PointF?,
+            rightEye: PointF?,
+            noseTip: PointF?,
+            mouthCenter: PointF?,
+            headEulerAngleZ: Float,
+            headEulerAngleY: Float
+        ): FaceAlignmentSpec {
+            val rollDeg = if (leftEye != null && rightEye != null) {
+                val dx = rightEye.x - leftEye.x
+                val dy = rightEye.y - leftEye.y
+                if (abs(dx) > 1f || abs(dy) > 1f) {
+                    Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat().coerceIn(-60f, 60f)
+                } else {
+                    headEulerAngleZ.coerceIn(-60f, 60f)
+                }
+            } else {
+                headEulerAngleZ.coerceIn(-60f, 60f)
+            }
+
+            val iod = if (leftEye != null && rightEye != null) {
+                hypot((rightEye.x - leftEye.x).toDouble(), (rightEye.y - leftEye.y).toDouble()).toFloat()
+            } else {
+                (faceBox?.width() ?: 0f) * 0.38f
+            }
+
+            val center = when {
+                noseTip != null -> PointF(noseTip.x, noseTip.y)
+                leftEye != null && rightEye != null && mouthCenter != null -> PointF(
+                    (leftEye.x + rightEye.x + mouthCenter.x) / 3f,
+                    (leftEye.y + rightEye.y + mouthCenter.y) / 3f
+                )
+                faceBox != null -> PointF(faceBox.centerX(), faceBox.centerY())
+                else -> null
+            }
+
+            val uprightOrderBonus = if (leftEye != null && rightEye != null && mouthCenter != null) {
+                val eyeMidY = (leftEye.y + rightEye.y) * 0.5f
+                if (mouthCenter.y > eyeMidY) 0.08f else -0.18f
+            } else {
+                0f
+            }
+
+            val yawPenalty = (abs(headEulerAngleY) / 70f).coerceIn(0f, 0.55f)
+            val rollPenalty = (abs(rollDeg) / 75f).coerceIn(0f, 0.35f)
+            val quality = (1f - yawPenalty - rollPenalty + uprightOrderBonus).coerceIn(0.15f, 1f)
+
+            return FaceAlignmentSpec(
+                rollAngleDeg = rollDeg,
+                interOcularDistancePx = iod,
+                isolatedFaceCenter = center,
+                isUprightReliable = quality >= 0.50f && (faceBox?.width() ?: 0f) >= 24f,
+                alignmentQuality = quality
+            )
+        }
+
+        /**
+         * المرحلة 2 — المعالم الهندسية للوجه (Facial Landmarks).
+         */
+        fun extractGeometricLandmarkFeatures(
+            faceBox: RectF?,
+            faceContour: List<PointF>,
+            alignment: FaceAlignmentSpec,
+            noseTip: PointF?,
+            mouthCenter: PointF?,
+            eyeWidth: Float,
+            eyeHeight: Float
+        ): FacialLandmarkFeatures {
+            val w = (faceBox?.width() ?: 0f).coerceAtLeast(1f)
+            val h = (faceBox?.height() ?: 0f).coerceAtLeast(1f)
+            val interOcularRatio = (alignment.interOcularDistancePx / w).coerceIn(0f, 1f)
+            val eyeOpeningRatio = if (eyeWidth > 1f) (eyeHeight / eyeWidth).coerceIn(0f, 1f) else 0.34f
+            val browClearanceRatio = (eyeHeight / h).coerceIn(0f, 0.45f)
+            val faceAspectRatio = (h / w).coerceIn(0.6f, 2.0f)
+
+            val noseToChinRatio = if (noseTip != null && faceBox != null) {
+                ((faceBox.bottom - noseTip.y) / h).coerceIn(0.15f, 0.65f)
+            } else if (mouthCenter != null && faceBox != null) {
+                ((faceBox.bottom - mouthCenter.y) / h * 1.6f).coerceIn(0.15f, 0.65f)
+            } else {
+                0.38f
+            }
+
+            var jawToCheek = 0.78f
+            var chinTaper = 0.72f
+            var hasRichContour = false
+            if (faceContour.size >= 12 && faceBox != null) {
+                hasRichContour = true
+                val top = faceBox.top
+                val cheekBand = faceContour.filter { it.y in (top + h * 0.32f)..(top + h * 0.62f) }
+                val jawBand = faceContour.filter { it.y in (top + h * 0.70f)..(top + h * 0.90f) }
+                val chinBand = faceContour.filter { it.y in (top + h * 0.88f)..(top + h * 1.02f) }
+
+                val cheekWidth = if (cheekBand.size >= 2) {
+                    (cheekBand.maxOf { it.x } - cheekBand.minOf { it.x }).coerceAtLeast(1f)
+                } else {
+                    w
+                }
+                val jawWidth = if (jawBand.size >= 2) {
+                    (jawBand.maxOf { it.x } - jawBand.minOf { it.x }).coerceAtLeast(1f)
+                } else {
+                    w * 0.76f
+                }
+                val chinWidth = if (chinBand.size >= 2) {
+                    (chinBand.maxOf { it.x } - chinBand.minOf { it.x }).coerceAtLeast(1f)
+                } else {
+                    jawWidth * 0.55f
+                }
+
+                jawToCheek = (jawWidth / cheekWidth).coerceIn(0.50f, 1.05f)
+                chinTaper = (chinWidth / jawWidth).coerceIn(0.25f, 1.0f)
+            }
+
+            val jawMaleHint = if (hasRichContour && jawToCheek >= 0.84f) {
+                (((jawToCheek - 0.82f) * 2.1f) + if (chinTaper >= 0.62f) 0.06f else 0f).coerceIn(0f, 0.35f)
+            } else {
+                0f
+            }
+            val femaleHint = if (hasRichContour && jawToCheek <= 0.73f) {
+                (((0.75f - jawToCheek) * 1.85f) +
+                    if (eyeOpeningRatio >= 0.36f) 0.07f else 0f +
+                    if (chinTaper <= 0.48f) 0.05f else 0f).coerceIn(0f, 0.35f)
+            } else if (eyeOpeningRatio >= 0.40f && alignment.isUprightReliable) {
+                0.08f
+            } else {
+                0f
+            }
+
+            return FacialLandmarkFeatures(
+                interOcularRatio = interOcularRatio,
+                eyeOpeningRatio = eyeOpeningRatio,
+                browClearanceRatio = browClearanceRatio,
+                jawToCheekRatio = jawToCheek,
+                chinTaperRatio = chinTaper,
+                noseToChinRatio = noseToChinRatio,
+                faceAspectRatio = faceAspectRatio,
+                jawlineMaleHint = jawMaleHint,
+                landmarkFemaleHint = femaleHint,
+                hasRichContour = hasRichContour
+            )
+        }
+
+        /**
+         * المرحلة 3 — استخراج الميزات العميقة (Deep Feature Extraction):
+         * بناء متجه/بصمة ملامح رقمية مطبّعة (L2-normalized) من LiteRT / ML Kit دون أي تبعيات خارجية.
+         */
+        fun extractFeatureSignature(
+            input: AuditFeatureInput,
+            alignment: FaceAlignmentSpec,
+            landmarks: FacialLandmarkFeatures
+        ): DeepFeatureSignature {
+            val lightingPenalty = (input.lightingAsymmetry * 0.32f).coerceIn(0f, 0.24f) +
+                if (input.isLowLight) 0.10f else 0f
+            val occlusionPenalty = (if (input.hasGlassesHint) 0.06f else 0f) +
+                (if (input.isExpressionShifted) 0.05f else 0f)
+            val ageStability = if (input.ageMaturityHint in 0.25f..0.85f) 1.0f else 0.90f
+            val robustnessFactor = (1f - lightingPenalty - occlusionPenalty).coerceIn(0.45f, 1f) * ageStability
+            val visualReliability = (alignment.alignmentQuality * robustnessFactor).coerceIn(0.20f, 1f)
+
+            val combinedJawMale = max(input.jawlineMaleHint.coerceIn(0f, 1f), landmarks.jawlineMaleHint)
+            val femaleScore = computeFemaleFeatureScore(
+                baseFemaleScore = input.femaleVisualScore,
+                beardMustacheScore = input.beardMustacheScore,
+                bodyFemaleHint = input.bodyFemaleHint,
+                landmarkFemaleHint = landmarks.landmarkFemaleHint * visualReliability,
+                isRevealingClothing = input.isRevealingClothing
+            )
+            val maleScore = computeMaleFeatureScore(
+                baseMaleScore = input.maleVisualScore,
+                beardMustacheScore = input.beardMustacheScore,
+                jawlineMaleHint = combinedJawMale * visualReliability,
+                secondaryMaleAudio = input.secondaryMaleAudio,
+                rawFemaleVisual = input.femaleVisualScore
+            )
+
+            val rawVec = floatArrayOf(
+                input.femaleVisualScore.coerceIn(0f, 1f),
+                input.maleVisualScore.coerceIn(0f, 1f),
+                input.beardMustacheScore.coerceIn(0f, 1f),
+                landmarks.jawToCheekRatio,
+                landmarks.chinTaperRatio,
+                landmarks.interOcularRatio,
+                landmarks.eyeOpeningRatio,
+                landmarks.browClearanceRatio,
+                landmarks.noseToChinRatio,
+                landmarks.faceAspectRatio,
+                visualReliability,
+                robustnessFactor
+            )
+            var sumSq = 0.0
+            for (v in rawVec) sumSq += (v * v)
+            val norm = sqrt(sumSq).toFloat().coerceAtLeast(1e-5f)
+            val normVec = FloatArray(rawVec.size) { i -> rawVec[i] / norm }
+
+            return DeepFeatureSignature(
+                vector = rawVec,
+                normalizedVector = normVec,
+                fusedFemaleScore = femaleScore,
+                fusedMaleScore = maleScore,
+                visualReliability = visualReliability,
+                robustnessFactor = robustnessFactor
+            )
+        }
+
+        /**
+         * المرحلة 4 — التصنيف واتخاذ القرار (Classification & Decision):
+         * - يحسب احتمالية واضحة (MALE / FEMALE / UNCERTAIN) مع أولوية كاملة للملامح البصرية على الصوت.
+         * - يفعّل Pre-Blur فورياً عند عدم الحسم لمنع أي وميض قبل أن تلاحظ العين.
+         * - يفرض تصعيد كامل الجسم (BODY) للمرأة بملابس داخلية أو كاشفة حتى في وضع الرجال (MEN).
+         */
+        fun evaluateFeatureAudit(
+            input: AuditFeatureInput,
+            selectedGender: TargetGender,
+            selectedMode: BlurMode,
+            hasExistingLock: Boolean
+        ): AuditFeatureDecision {
+            val alignment = computeAlignmentSpec(
+                faceBox = input.faceBox,
+                leftEye = input.leftEyeCenter,
+                rightEye = input.rightEyeCenter,
+                noseTip = input.noseTip,
+                mouthCenter = input.mouthCenter,
+                headEulerAngleZ = input.headEulerAngleZ,
+                headEulerAngleY = input.headEulerAngleY
+            )
+            val landmarks = extractGeometricLandmarkFeatures(
+                faceBox = input.faceBox,
+                faceContour = input.faceContour,
+                alignment = alignment,
+                noseTip = input.noseTip,
+                mouthCenter = input.mouthCenter,
+                eyeWidth = input.eyeWidth,
+                eyeHeight = input.eyeHeight
+            )
+            val signature = extractFeatureSignature(input, alignment, landmarks)
+            val femaleSignals = signature.fusedFemaleScore
+            val maleSignals = signature.fusedMaleScore
+            val totalProb = (femaleSignals + maleSignals).coerceAtLeast(1e-4f)
+            val femaleProb = (femaleSignals / totalProb).coerceIn(0f, 1f)
+            val maleProb = (maleSignals / totalProb).coerceIn(0f, 1f)
+
+            // القاعدة العليا (تتجاوز كل شيء): حتى لو كان الوضع المختار "رجال" (MEN) أو كانت الثقة متذبذبة أو الصوت ذكورياً،
+            // أي امرأة بملابس داخلية أو كاشفة تُموّه فوراً كجسم كامل (BODY) قبل أي فلتر أو تصنيف متأخر.
+            if (isFemaleRevealingOverride(
+                    isRevealingClothing = input.isRevealingClothing,
+                    beardMustacheScore = input.beardMustacheScore,
+                    femaleVisualScore = input.femaleVisualScore,
+                    maleVisualScore = input.maleVisualScore,
+                    hasBodyCoverage = input.bodyBox != null,
+                    hasFace = input.faceBox != null
+                )
+            ) {
+                return AuditFeatureDecision(
+                    sex = DetectedSex.FEMALE,
+                    confidence = max(femaleSignals, 0.96f),
+                    femaleProbability = max(femaleProb, 0.96f),
+                    maleProbability = min(maleProb, 0.04f),
+                    isFemaleLingerieOverride = true,
+                    forceBlur = true,
+                    isInstantPreBlur = true,
+                    effectiveMode = BlurMode.BODY,
+                    blurBox = input.bodyBox ?: input.faceBox,
+                    reason = "FEMALE_LINGERIE_OVERRIDE",
+                    alignment = alignment,
+                    landmarks = landmarks,
+                    signature = signature
+                )
+            }
+
+            val hasExplicitBeard = input.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK
+            val detectedSex = when {
+                hasExplicitBeard && maleSignals >= 0.60f && input.femaleVisualScore < 0.78f -> DetectedSex.MALE
+                maleSignals - femaleSignals >= 0.18f && maleSignals >= STRONG_MALE_THRESHOLD -> DetectedSex.MALE
+                femaleSignals - maleSignals >= 0.14f && femaleSignals >= STRONG_FEMALE_THRESHOLD -> DetectedSex.FEMALE
+                else -> DetectedSex.UNCERTAIN
+            }
+
+            // Pre-Blur فوري عند عدم الحسم لمنع أي وميض قبل أن تلاحظ العين.
+            if (detectedSex == DetectedSex.UNCERTAIN) {
+                val shouldPreBlur = selectedGender == TargetGender.WOMEN || !hasExistingLock
+                val effectiveMode = if (input.faceBox == null && input.bodyBox != null) {
+                    BlurMode.BODY
+                } else {
+                    selectedMode
+                }
+                return AuditFeatureDecision(
+                    sex = DetectedSex.UNCERTAIN,
+                    confidence = max(femaleSignals, maleSignals),
+                    femaleProbability = femaleProb,
+                    maleProbability = maleProb,
+                    isFemaleLingerieOverride = false,
+                    forceBlur = shouldPreBlur,
+                    isInstantPreBlur = shouldPreBlur,
+                    effectiveMode = effectiveMode,
+                    blurBox = if (shouldPreBlur) resolveBlurBox(effectiveMode, input.faceBox, input.bodyBox) else null,
+                    reason = "INSTANT_PRE_BLUR_UNCERTAIN",
+                    alignment = alignment,
+                    landmarks = landmarks,
+                    signature = signature
+                )
+            }
+
+            val matchesSelection = when (selectedGender) {
+                TargetGender.WOMEN -> detectedSex == DetectedSex.FEMALE
+                TargetGender.MEN -> detectedSex == DetectedSex.MALE
+            }
+
+            val effectiveMode = when {
+                input.isRevealingClothing && detectedSex == DetectedSex.FEMALE -> BlurMode.BODY
+                selectedMode == BlurMode.FACE && input.faceBox == null && input.bodyBox != null -> BlurMode.BODY
+                else -> selectedMode
+            }
+
+            return AuditFeatureDecision(
+                sex = detectedSex,
+                confidence = if (detectedSex == DetectedSex.FEMALE) femaleSignals else maleSignals,
+                femaleProbability = femaleProb,
+                maleProbability = maleProb,
+                isFemaleLingerieOverride = false,
+                forceBlur = matchesSelection,
+                isInstantPreBlur = false,
+                effectiveMode = effectiveMode,
+                blurBox = if (matchesSelection) resolveBlurBox(effectiveMode, input.faceBox, input.bodyBox) else null,
+                reason = if (matchesSelection) "CATEGORY_MATCH" else "CATEGORY_EXCLUDED",
+                alignment = alignment,
+                landmarks = landmarks,
+                signature = signature
+            )
+        }
+
+        private fun computeFemaleFeatureScore(
+            baseFemaleScore: Float,
+            beardMustacheScore: Float,
+            bodyFemaleHint: Float,
+            landmarkFemaleHint: Float,
+            isRevealingClothing: Boolean
+        ): Float {
+            var score = baseFemaleScore.coerceIn(0f, 1f)
+            if (beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK) {
+                if (bodyFemaleHint > 0f) {
+                    score = max(score, (score + bodyFemaleHint * 0.14f).coerceIn(0f, 1f))
+                }
+                if (landmarkFemaleHint > 0f) {
+                    score = (score + landmarkFemaleHint * 0.18f).coerceIn(0f, 1f)
+                }
+            } else {
+                score *= 0.15f
+            }
+            if (isRevealingClothing && beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK) {
+                score = max(score, 0.72f)
+            }
+            return score.coerceIn(0f, 1f)
+        }
+
+        private fun computeMaleFeatureScore(
+            baseMaleScore: Float,
+            beardMustacheScore: Float,
+            jawlineMaleHint: Float,
+            secondaryMaleAudio: Boolean,
+            rawFemaleVisual: Float
+        ): Float {
+            var score = baseMaleScore.coerceIn(0f, 1f)
+            if (jawlineMaleHint > 0f) {
+                score = (score + jawlineMaleHint * 0.16f).coerceIn(0f, 1f)
+            }
+            if (beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK) {
+                score = max(score, 0.92f)
+            }
+            // الصوت إشارة ثانوية مساندة فقط للحالات غير الحاسمة ولا يُسقط امرأة واضحة بصرياً.
+            if (secondaryMaleAudio && rawFemaleVisual < 0.55f) {
+                score = (score + 0.08f).coerceIn(0f, 1f)
+            }
+            return score.coerceIn(0f, 1f)
+        }
+
+        /**
+         * القاعدة العليا التي تتجاوز كل شيء: حتى في وضع الرجال (MEN) أو مع تذبذب الثقة أو وجود صوت ذكوري،
+         * إذا ظهرت امرأة بملابس داخلية أو كاشفة يُصعَّد التمويه فوراً إلى كامل الجسم (BODY).
+         * لا يُستثنى إلا وجود لحية/شارب صريح واضح جداً (>= 0.65f).
          */
         fun isFemaleRevealingOverride(
             isRevealingClothing: Boolean,
@@ -241,9 +722,18 @@ class UnifiedAuditEngine(
             hasFace: Boolean = true
         ): Boolean {
             if (!isRevealingClothing || !hasBodyCoverage) return false
-            if (beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK) return false
+            if (beardMustacheScore >= 0.65f) return false
             val liftedFemale = max(femaleVisualScore.coerceIn(0f, 1f), 0.72f)
-            return maleVisualScore < 0.50f && (liftedFemale >= 0.45f || !hasFace)
+            return maleVisualScore.coerceIn(0f, 1f) < 0.68f && (liftedFemale >= 0.40f || !hasFace)
+        }
+
+        private fun resolveBlurBox(
+            effectiveMode: BlurMode,
+            faceBox: RectF?,
+            bodyBox: RectF?
+        ): RectF? = when (effectiveMode) {
+            BlurMode.BODY -> bodyBox ?: faceBox
+            BlurMode.FACE, BlurMode.EYES -> faceBox ?: bodyBox
         }
 
         fun isOppositeEntryBlocked(
@@ -257,13 +747,11 @@ class UnifiedAuditEngine(
             TargetGender.WOMEN -> {
                 val maleVisual = maleVisualScore >= 0.62f && femaleVisualScore < 0.70f
                 val facialHair = beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK && femaleVisualScore < 0.78f
-                // Secondary audio only assists borderline visual scores; never drops a clear visual woman (>= 0.64f).
                 val beardAndVoice = beardMustacheScore >= 0.30f && voiceMaleScore >= 0.62f && femaleVisualScore < 0.64f
                 maleVisual || facialHair || beardAndVoice
             }
             TargetGender.MEN -> {
                 val femaleVisual = femaleVisualScore >= 0.65f && maleVisualScore < 0.70f
-                // Secondary audio only assists borderline visual scores; never drops a clear visual man (>= 0.60f).
                 val femaleVisualAndVoice = femaleVisualScore >= 0.56f && voiceFemaleScore >= 0.65f && maleVisualScore < 0.60f
                 femaleVisual || femaleVisualAndVoice
             }
