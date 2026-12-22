@@ -20,7 +20,8 @@ data class SubjectLabelScore(
 
 data class SubjectCropAnalysis(
     val isNonHuman: Boolean,
-    val auxiliaryGenderBias: Float = 0f
+    val auxiliaryGenderBias: Float = 0f,
+    val isRevealingAttire: Boolean = false
 )
 
 interface SubjectSpeciesFilter : AutoCloseable {
@@ -94,9 +95,10 @@ class AnimalExclusionFilter(
             val nonHuman = isNonHumanOrInanimateLabels(mapped, isSegmentationBlobWithoutFace = false)
             SubjectCropAnalysis(
                 isNonHuman = nonHuman,
-                auxiliaryGenderBias = if (nonHuman) 0f else computeBodyAuxiliaryGenderBias(mapped)
+                auxiliaryGenderBias = if (nonHuman) 0f else computeBodyAuxiliaryGenderBias(mapped),
+                isRevealingAttire = !nonHuman && (hasRevealingAttireLabels(mapped) || isExposedTorsoOrLegSkin(bodyCrop))
             )
-        }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f))
+        }.getOrDefault(SubjectCropAnalysis(isNonHuman = false, auxiliaryGenderBias = 0f, isRevealingAttire = false))
     }
 
     override suspend fun isNonHumanOrInanimateBlob(cropBitmap: Bitmap): Boolean =
@@ -143,6 +145,53 @@ class AnimalExclusionFilter(
             labels = labels.map { SharedSubjectLabel(it.text, it.confidence) },
             isSegmentationBlobWithoutFace = isSegmentationBlobWithoutFace
         )
+
+        fun hasRevealingAttireLabels(labels: List<SubjectLabelScore>): Boolean =
+            SharedSpeciesFilterRules.hasRevealingAttireLabels(
+                labels.map { SharedSubjectLabel(it.text, it.confidence) }
+            )
+
+        /**
+         * Conservative on-device YCbCr skin exposure check over the torso/midriff/upper-leg band
+         * (excluding the head area) to detect swimwear, underwear, crop tops, shorts, or bare lower torso.
+         */
+        fun isExposedTorsoOrLegSkin(bodyCrop: Bitmap): Boolean {
+            if (bodyCrop.isRecycled || bodyCrop.width < 24 || bodyCrop.height < 40) return false
+            val w = bodyCrop.width
+            val h = bodyCrop.height
+            val startX = (w * 0.16f).toInt().coerceIn(0, w - 1)
+            val endX = (w * 0.84f).toInt().coerceIn(startX + 1, w)
+            val startY = (h * 0.36f).toInt().coerceIn(0, h - 1)
+            val endY = (h * 0.94f).toInt().coerceIn(startY + 1, h)
+            val stepX = ((endX - startX) / 14).coerceAtLeast(1)
+            val stepY = ((endY - startY) / 16).coerceAtLeast(1)
+
+            var skinPixels = 0
+            var totalPixels = 0
+            var y = startY
+            while (y < endY) {
+                var x = startX
+                while (x < endX) {
+                    val argb = bodyCrop.getPixel(x, y)
+                    val r = (argb ushr 16) and 0xFF
+                    val g = (argb ushr 8) and 0xFF
+                    val b = argb and 0xFF
+                    val yLuma = (0.299f * r + 0.587f * g + 0.114f * b)
+                    if (yLuma in 45f..238f) {
+                        val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+                        val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+                        if (cb in 77f..127f && cr in 133f..173f) {
+                            skinPixels++
+                        }
+                    }
+                    totalPixels++
+                    x += stepX
+                }
+                y += stepY
+            }
+            if (totalPixels < 40) return false
+            return (skinPixels.toFloat() / totalPixels.toFloat()) >= 0.32f
+        }
     }
 }
 

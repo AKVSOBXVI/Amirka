@@ -78,7 +78,8 @@ data class DetectedFaceRegion(
     val beardMustacheScore: Float = 0f,
     val childScore: Float = 0f,
     val voiceFemaleScore: Float? = null,
-    val voiceMaleScore: Float? = null
+    val voiceMaleScore: Float? = null,
+    val escalatedToFullBody: Boolean = false
 ) {
     val isLockedEligible: Boolean
         get() = isEligibleMatch && matchState == TrackMatchState.MATCHED_LOCKED

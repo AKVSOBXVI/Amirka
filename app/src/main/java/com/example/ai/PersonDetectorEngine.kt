@@ -112,6 +112,9 @@ class PersonDetectorEngine(
     private val faceBeardScoreCache = object : LinkedHashMap<Int, Float>(160, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 160
     }
+    private val faceRevealingEscalationCache = object : LinkedHashMap<Int, Boolean>(160, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 160
+    }
     private val recentSpatialStates = ArrayDeque<SpatialTrackSnapshot>(96)
     private var streamScanSeq = 0
     private data class LockedFilterEntry(
@@ -336,6 +339,7 @@ class PersonDetectorEngine(
         synchronized(faceHumanCache) { faceHumanCache.clear() }
         synchronized(faceAuxBiasCache) { faceAuxBiasCache.clear() }
         synchronized(faceBeardScoreCache) { faceBeardScoreCache.clear() }
+        synchronized(faceRevealingEscalationCache) { faceRevealingEscalationCache.clear() }
         synchronized(recentSpatialStates) { recentSpatialStates.clear() }
         synchronized(lockedFilterTracks) { lockedFilterTracks.clear() }
         scopedAudioMemory.clear()
@@ -808,6 +812,14 @@ class PersonDetectorEngine(
                                                 if (bodyAnalysis.auxiliaryGenderBias >= 0.10f) {
                                                     usedBodyAttireFallback = true
                                                 }
+                                                if (personFilter == PersonFilter.WOMEN_ONLY &&
+                                                    bodyAnalysis.isRevealingAttire &&
+                                                    trackingId != null
+                                                ) {
+                                                    synchronized(faceRevealingEscalationCache) {
+                                                        faceRevealingEscalationCache[trackingId] = true
+                                                    }
+                                                }
                                             }
                                         } finally {
                                             bodyCrop.recycle()
@@ -1153,10 +1165,16 @@ class PersonDetectorEngine(
                             PersonFilter.MEN_ONLY -> minOf(resolvedRegion.femaleConfidence, maxFemForMale)
                             PersonFilter.WOMEN_AND_MEN -> resolvedRegion.femaleConfidence
                         }
-                        val matchedRegion = resolvedRegion.copy(
+                        val baseMatchedRegion = resolvedRegion.copy(
                             femaleConfidence = effectiveAcceptedConf,
                             matchState = TrackMatchState.MATCHED_LOCKED,
                             isEligibleMatch = true
+                        )
+                        val matchedRegion = maybeEscalateRevealingWoman(
+                            bitmap = bitmap,
+                            region = baseMatchedRegion,
+                            personFilter = personFilter,
+                            target = target
                         )
                         if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN) {
                             recordLockedFilterTrack(
@@ -1581,8 +1599,7 @@ class PersonDetectorEngine(
                                     seededHeadBounds = seededHeadBounds,
                                     poseHeadRect = poseHeadRect,
                                     upperHeadRect = upperHeadRect,
-                                    overlapsOccludedTrack = overlapsOccludedTrack,
-                                    explicitFemaleBodyOrHijabCue = explicitFemaleBodyOrHijabCue
+                                    shouldTransferToBody = priorWomanLocked || explicitFemaleBodyOrHijabCue || occludedWomanFallback
                                 )
                                 val isFullBodyRegion = tightHeadBounds === pixelBlob && spatialSeed == null
                                 val allowEyeBlobEmit = target != BlurTarget.EYES_ONLY ||
@@ -1596,13 +1613,15 @@ class PersonDetectorEngine(
                                             maxOf(0.76f, minFemConf),
                                             (0.66f + combinedBodyBias).coerceIn(0.74f, 0.95f)
                                         )
+                                        val escalateBlob = bodyAnalysis.isRevealingAttire && target != BlurTarget.EYES_ONLY
                                         acceptedRegions.add(
                                             DetectedFaceRegion(
                                                 trackingId = null,
-                                                bounds = tightHeadBounds,
+                                                bounds = if (escalateBlob) pixelBlob else tightHeadBounds,
                                                 gender = DetectedGender.FEMALE,
                                                 femaleConfidence = conf,
-                                                isFullBodyFallback = isFullBodyRegion
+                                                isFullBodyFallback = isFullBodyRegion || escalateBlob,
+                                                escalatedToFullBody = escalateBlob
                                             )
                                         )
                                         hasAmbiguousFemaleFallback = true
@@ -1625,13 +1644,16 @@ class PersonDetectorEngine(
                                 val occludedManFallback = overlapsOccludedTrack &&
                                     latched != DetectedGender.FEMALE &&
                                     combinedBodyBias < 0.10f
-                                val tightHeadBounds = when {
-                                    !wantsHeadOnlyTarget -> pixelBlob
-                                    seededHeadBounds != null -> seededHeadBounds
-                                    poseHeadRect != null -> poseHeadRect
-                                    else -> upperHeadRect
-                                }
-                                val isFullBodyRegion = !wantsHeadOnlyTarget && tightHeadBounds === pixelBlob && spatialSeed == null
+                                val tightHeadBounds = resolveDualAuditManBounds(
+                                    wantsHeadOnlyTarget = wantsHeadOnlyTarget,
+                                    target = target,
+                                    pixelBlob = pixelBlob,
+                                    seededHeadBounds = seededHeadBounds,
+                                    poseHeadRect = poseHeadRect,
+                                    upperHeadRect = upperHeadRect,
+                                    shouldTransferToBody = priorManLocked || explicitMaleBodyCue || occludedManFallback
+                                )
+                                val isFullBodyRegion = tightHeadBounds === pixelBlob && spatialSeed == null
                                 val allowEyeBlobEmit = target != BlurTarget.EYES_ONLY ||
                                     seededHeadBounds != null ||
                                     poseHeadRect != null ||
@@ -2776,6 +2798,67 @@ class PersonDetectorEngine(
         return extractRectCrop(bitmap, bodyRect)
     }
 
+    private fun computeEscalatedFullBodyRect(bitmap: Bitmap, region: DetectedFaceRegion): RectF {
+        val bw = bitmap.width.toFloat()
+        val bh = bitmap.height.toFloat()
+        val b = region.bounds
+        val fw = b.width().coerceAtLeast(8f)
+        val fh = b.height().coerceAtLeast(8f)
+        return RectF(
+            (b.centerX() - fw * 1.35f).coerceIn(0f, bw),
+            (b.top - fh * 0.55f).coerceIn(0f, bh),
+            (b.centerX() + fw * 1.35f).coerceIn(0f, bw),
+            (b.bottom + fh * 4.8f).coerceIn(0f, bh)
+        )
+    }
+
+    private suspend fun maybeEscalateRevealingWoman(
+        bitmap: Bitmap,
+        region: DetectedFaceRegion,
+        personFilter: PersonFilter,
+        target: BlurTarget
+    ): DetectedFaceRegion {
+        if (personFilter != PersonFilter.WOMEN_ONLY || target != BlurTarget.FULL_FACE || region.isFullBodyFallback) {
+            return region
+        }
+        val tid = region.trackingId
+        val cachedEscalate = tid?.let {
+            synchronized(faceRevealingEscalationCache) { faceRevealingEscalationCache[it] }
+        } == true
+        val shouldEscalate = if (cachedEscalate) {
+            true
+        } else {
+            val bodyCrop = extractBodyCropForFace(bitmap, region)
+            val detected = if (bodyCrop != null) {
+                try {
+                    val species = subjectSpeciesFilter
+                    val analysisRevealing = if (species != null) {
+                        species.analyzeBodySubjectCrop(bodyCrop).let { !it.isNonHuman && it.isRevealingAttire }
+                    } else {
+                        AnimalExclusionFilter.isExposedTorsoOrLegSkin(bodyCrop)
+                    }
+                    analysisRevealing
+                } finally {
+                    bodyCrop.recycle()
+                }
+            } else {
+                false
+            }
+            if (detected && tid != null) {
+                synchronized(faceRevealingEscalationCache) {
+                    faceRevealingEscalationCache[tid] = true
+                }
+            }
+            detected
+        }
+        if (!shouldEscalate) return region
+        return region.copy(
+            bounds = computeEscalatedFullBodyRect(bitmap, region),
+            isFullBodyFallback = true,
+            escalatedToFullBody = true
+        )
+    }
+
     private fun extractRectCrop(bitmap: Bitmap, rect: RectF): Bitmap? {
         val left = rect.left.roundToInt().coerceIn(0, bitmap.width - 1)
         val top = rect.top.roundToInt().coerceIn(0, bitmap.height - 1)
@@ -3189,15 +3272,13 @@ class PersonDetectorEngine(
             seededHeadBounds: RectF?,
             poseHeadRect: RectF?,
             upperHeadRect: RectF,
-            overlapsOccludedTrack: Boolean,
-            explicitFemaleBodyOrHijabCue: Boolean
+            shouldTransferToBody: Boolean
         ): RectF {
             val useAutoBodyFallback = wantsHeadOnlyTarget &&
                 target != BlurTarget.EYES_ONLY &&
                 seededHeadBounds == null &&
                 poseHeadRect == null &&
-                !overlapsOccludedTrack &&
-                explicitFemaleBodyOrHijabCue
+                shouldTransferToBody
             return when {
                 !wantsHeadOnlyTarget || useAutoBodyFallback -> pixelBlob
                 seededHeadBounds != null -> seededHeadBounds
@@ -3205,6 +3286,24 @@ class PersonDetectorEngine(
                 else -> upperHeadRect
             }
         }
+
+        private fun resolveDualAuditManBounds(
+            wantsHeadOnlyTarget: Boolean,
+            target: BlurTarget,
+            pixelBlob: RectF,
+            seededHeadBounds: RectF?,
+            poseHeadRect: RectF?,
+            upperHeadRect: RectF,
+            shouldTransferToBody: Boolean
+        ): RectF = resolveDualAuditWomanBounds(
+            wantsHeadOnlyTarget = wantsHeadOnlyTarget,
+            target = target,
+            pixelBlob = pixelBlob,
+            seededHeadBounds = seededHeadBounds,
+            poseHeadRect = poseHeadRect,
+            upperHeadRect = upperHeadRect,
+            shouldTransferToBody = shouldTransferToBody
+        )
 
         /**
          * Female-First Before Child-Reject Zero-Leak exclusion guard.

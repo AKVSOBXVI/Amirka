@@ -131,8 +131,9 @@ object FacialDetailAnalyzer {
         val detailQualityOk = sharpnessScore >= 4.2f && lightingAsymmetry < 0.34f
         val lightingSkewed = lightingAsymmetry >= 0.24f
 
-        // Strong jaw/chin micro-contrast & darkening when sharp & evenly lit points toward stubble/beard texture
-        val rawMaleCue = when {
+        // Strong jaw/chin micro-contrast & darkening when sharp & evenly lit points toward stubble/beard texture.
+        // Dampen under skewed lighting so hijab/chin shadows never masquerade as an explicit beard.
+        val unskewedMaleCue = when {
             sharpnessScore < 4.5f -> 0f
             textureRatio >= 1.55f && lowerDarkDrop >= 0.08f ->
                 ((textureRatio - 1.35f) * 0.45f + lowerDarkDrop * 1.8f).coerceIn(0f, 1f)
@@ -140,6 +141,7 @@ object FacialDetailAnalyzer {
                 ((textureRatio - 1.30f) * 0.38f + lowerDarkDrop * 1.2f).coerceIn(0f, 0.75f)
             else -> 0f
         }
+        val rawMaleCue = if (lightingSkewed) (unskewedMaleCue * 0.55f).coerceIn(0f, 1f) else unskewedMaleCue
         val detailBias = if (lightingSkewed) {
             (-rawMaleCue * 0.06f).coerceIn(-0.14f, 0.04f)
         } else if (rawMaleCue > 0.08f) {
