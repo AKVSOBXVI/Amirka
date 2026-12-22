@@ -1027,10 +1027,8 @@ class ScreenShieldService : Service() {
                     } else if (interpolatedTracks.isNotEmpty()) {
                         val predictedNorm = interpolatedTracks.map { it.bounds }
                         activeNormalizedRegions = predictedNorm
-                        val hasVelocity = interpolatedTracks.any {
-                            abs(it.velocityPerSecX) > 0.004f || abs(it.velocityPerSecY) > 0.004f
-                        }
-                        val uiMoved = computeMaxDisplacement(lastUiPushedNorm, predictedNorm) >= 0.0012f
+                        val hasVelocity = hasSignificantVelocity(interpolatedTracks)
+                        val uiMoved = hasSignificantFrameDelta(lastUiPushedNorm, predictedNorm)
                         if (hasVelocity || uiMoved || dispatchedSceneChange != SceneChangeType.STATIC) {
                             lastUiPushMs = loopStart
                             lastUiPushedNorm = predictedNorm
@@ -1105,6 +1103,33 @@ class ScreenShieldService : Service() {
             if (d > maxD) maxD = d
         }
         return maxD
+    }
+
+    private fun hasSignificantVelocity(tracks: List<com.example.ai.TrackedPersonRegion>): Boolean {
+        val threshold = com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC
+        for (i in tracks.indices) {
+            val t = tracks[i]
+            if (abs(t.velocityPerSecX) >= threshold || abs(t.velocityPerSecY) >= threshold) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hasSignificantFrameDelta(prev: List<RectF>, next: List<RectF>): Boolean {
+        if (prev.size != next.size) return true
+        for (i in prev.indices) {
+            val a = prev[i]
+            val b = next[i]
+            if (abs(b.centerX() - a.centerX()) >= 0.003f ||
+                abs(b.centerY() - a.centerY()) >= 0.003f ||
+                abs(b.width() - a.width()) >= 0.004f ||
+                abs(b.height() - a.height()) >= 0.004f
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun cloneForMlWorker(source: Bitmap, maxSide: Int): Bitmap? {
@@ -1981,6 +2006,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private val baseTargetRectPool = mutableListOf<RectF>()
     private val displayRectPool = mutableListOf<RectF>()
     private val prevDisplaySnapshot = mutableListOf<RectF>()
+    private val prevBaseSnapshot = mutableListOf<RectF>()
+    private val prevVelSecXSnapshot = mutableListOf<Float>()
+    private val prevVelSecYSnapshot = mutableListOf<Float>()
     private val prevTrackIdSnapshot = mutableListOf<Int>()
     private val prevAngleSnapshot = mutableListOf<Float>()
     private val trackIdPool = mutableListOf<Int>()
@@ -2095,10 +2123,16 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         val prevCount = activeRectCount
         prevDisplaySnapshot.clear()
+        prevBaseSnapshot.clear()
+        prevVelSecXSnapshot.clear()
+        prevVelSecYSnapshot.clear()
         prevTrackIdSnapshot.clear()
         prevAngleSnapshot.clear()
         for (i in 0 until prevCount) {
             prevDisplaySnapshot.add(RectF(displayRectPool[i]))
+            prevBaseSnapshot.add(RectF(baseTargetRectPool[i]))
+            prevVelSecXSnapshot.add(velocityPerSecXPool[i])
+            prevVelSecYSnapshot.add(velocityPerSecYPool[i])
             prevTrackIdSnapshot.add(trackIdPool[i])
             prevAngleSnapshot.add(displayAnglePool[i])
         }
@@ -2169,16 +2203,30 @@ private class ShieldOverlayView(context: Context) : View(context) {
             if (matchedPrevIdx >= 0) {
                 usedPrev[matchedPrevIdx] = true
                 val prevRect = prevDisplaySnapshot[matchedPrevIdx]
-                val moveDelta = max(
-                    max(abs(targetRect.left - prevRect.left), abs(targetRect.right - prevRect.right)),
-                    max(abs(targetRect.top - prevRect.top), abs(targetRect.bottom - prevRect.bottom))
-                )
-                val isMovingNow = abs(velocityPerSecXPool[i]) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
-                    abs(velocityPerSecYPool[i]) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
-                    moveDelta >= 0.012f
+                val prevBase = prevBaseSnapshot[matchedPrevIdx]
+                val prevVxSec = prevVelSecXSnapshot[matchedPrevIdx]
+                val prevVySec = prevVelSecYSnapshot[matchedPrevIdx]
+                val centerDx = abs(targetRect.centerX() - prevBase.centerX())
+                val centerDy = abs(targetRect.centerY() - prevBase.centerY())
+                val widthDelta = abs(targetRect.width() - prevBase.width())
+                val heightDelta = abs(targetRect.height() - prevBase.height())
+                val curVxSec = velocityPerSecXPool[i]
+                val curVySec = velocityPerSecYPool[i]
+                val directionReversed =
+                    (prevVxSec * curVxSec < 0f && abs(curVxSec) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC) ||
+                        (prevVySec * curVySec < 0f && abs(curVySec) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC)
+                val isMovingNow =
+                    abs(curVxSec) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
+                        abs(curVySec) >= com.example.shared.SharedMotionTracker.DEADBAND_SPEED_PER_SEC ||
+                        centerDx >= 0.004f ||
+                        centerDy >= 0.004f ||
+                        widthDelta >= 0.006f ||
+                        heightDelta >= 0.006f ||
+                        directionReversed
                 if (isMovingNow) {
-                    // Zero-Lag Motion Lock: immediately align onto the fresh frame pose during movement
-                    val seedAlpha = 0.94f
+                    // Zero-Lag Motion Lock: immediately align onto fresh frame pose & direction on movement
+                    baseTargetRectPool[i].set(targetRect)
+                    val seedAlpha = if (directionReversed) 1.0f else 0.96f
                     displayRectPool[i].set(
                         prevRect.left + (targetRect.left - prevRect.left) * seedAlpha,
                         prevRect.top + (targetRect.top - prevRect.top) * seedAlpha,
@@ -2186,11 +2234,19 @@ private class ShieldOverlayView(context: Context) : View(context) {
                         prevRect.bottom + (targetRect.bottom - prevRect.bottom) * seedAlpha
                     )
                 } else {
+                    // Stationary Lock: freeze anchor, display rect, velocity, and angle with zero jitter
+                    baseTargetRectPool[i].set(prevRect)
                     displayRectPool[i].set(prevRect)
+                    velocityXPool[i] = 0f
+                    velocityYPool[i] = 0f
+                    velocityPerSecXPool[i] = 0f
+                    velocityPerSecYPool[i] = 0f
+                    accelPerSecXPool[i] = 0f
+                    accelPerSecYPool[i] = 0f
                 }
                 val prevAng = prevAngleSnapshot[matchedPrevIdx]
                 displayAnglePool[i] = if (isMovingNow && !keepExistingAngles) inAngle else prevAng
-                targetAnglePool[i] = if (keepExistingAngles) prevAng else inAngle
+                targetAnglePool[i] = if (!isMovingNow || keepExistingAngles) prevAng else inAngle
             } else {
                 displayRectPool[i].set(targetRect)
                 targetAnglePool[i] = inAngle

@@ -94,28 +94,51 @@ class UnifiedAuditEngine(
             if (!passesGate) continue
 
             val prevBounds = existing?.bounds ?: signal.bounds
-            val dtSec = max(0.001f, (nowMs - (existing?.lastSeenMs ?: nowMs)) / 1000f)
-            val vx = ((signal.bounds.centerX() - prevBounds.centerX()) / dtSec) * 0.75f + (existing?.velocityX ?: 0f) * 0.25f
-            val vy = ((signal.bounds.centerY() - prevBounds.centerY()) / dtSec) * 0.75f + (existing?.velocityY ?: 0f) * 0.25f
+            val centerDx = kotlin.math.abs(signal.bounds.centerX() - prevBounds.centerX())
+            val centerDy = kotlin.math.abs(signal.bounds.centerY() - prevBounds.centerY())
+            val widthDelta = kotlin.math.abs(signal.bounds.width() - prevBounds.width())
+            val heightDelta = kotlin.math.abs(signal.bounds.height() - prevBounds.height())
+            val isStationary = existing != null &&
+                centerDx < STATIONARY_CENTER_DELTA &&
+                centerDy < STATIONARY_CENTER_DELTA &&
+                widthDelta < STATIONARY_SIZE_DELTA &&
+                heightDelta < STATIONARY_SIZE_DELTA
 
-            val predicted = RectF(
-                signal.bounds.left + vx * lookaheadSec,
-                signal.bounds.top + vy * lookaheadSec,
-                signal.bounds.right + vx * lookaheadSec,
-                signal.bounds.bottom + vy * lookaheadSec
-            )
+            val nextBounds: RectF
+            val vx: Float
+            val vy: Float
+            if (isStationary) {
+                nextBounds = RectF(prevBounds)
+                vx = 0f
+                vy = 0f
+            } else {
+                val dtSec = max(0.001f, (nowMs - (existing?.lastSeenMs ?: nowMs)) / 1000f)
+                val rawVx = (signal.bounds.centerX() - prevBounds.centerX()) / dtSec
+                val rawVy = (signal.bounds.centerY() - prevBounds.centerY()) / dtSec
+                val prevVx = existing?.velocityX ?: 0f
+                val prevVy = existing?.velocityY ?: 0f
+                vx = if (prevVx * rawVx < 0f) rawVx else rawVx * 0.78f + prevVx * 0.22f
+                vy = if (prevVy * rawVy < 0f) rawVy else rawVy * 0.78f + prevVy * 0.22f
 
-            val smoothed = RectF(
-                lerp(prevBounds.left, predicted.left, motionAlpha),
-                lerp(prevBounds.top, predicted.top, motionAlpha),
-                lerp(prevBounds.right, predicted.right, motionAlpha),
-                lerp(prevBounds.bottom, predicted.bottom, motionAlpha)
-            )
+                val predicted = RectF(
+                    signal.bounds.left + vx * lookaheadSec,
+                    signal.bounds.top + vy * lookaheadSec,
+                    signal.bounds.right + vx * lookaheadSec,
+                    signal.bounds.bottom + vy * lookaheadSec
+                )
+
+                nextBounds = RectF(
+                    lerp(prevBounds.left, predicted.left, motionAlpha),
+                    lerp(prevBounds.top, predicted.top, motionAlpha),
+                    lerp(prevBounds.right, predicted.right, motionAlpha),
+                    lerp(prevBounds.bottom, predicted.bottom, motionAlpha)
+                )
+            }
 
             locks[signal.trackId] = LockedTarget(
                 trackId = signal.trackId,
                 gender = selectedGender,
-                bounds = smoothed,
+                bounds = nextBounds,
                 velocityX = vx,
                 velocityY = vy,
                 lockedSinceMs = existing?.lockedSinceMs ?: nowMs,
@@ -175,6 +198,8 @@ class UnifiedAuditEngine(
         const val WOMEN_ACCEPT_THRESHOLD = 0.42f
         const val MEN_ACCEPT_THRESHOLD = 0.54f
         const val BEARD_MUSTACHE_ENTRY_BLOCK = 0.40f
+        const val STATIONARY_CENTER_DELTA = 0.004f
+        const val STATIONARY_SIZE_DELTA = 0.006f
 
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
