@@ -736,7 +736,7 @@ class ScreenShieldService : Service() {
                         hasActiveDetections = predictedNorm.isNotEmpty()
                         activeNormalizedRegions = predictedNorm
 
-                        val rawShieldIntensity = if (shouldRenderBlurLayer) {
+                        val rawShieldIntensity = if (shouldRenderBlurLayer && !isProvisional) {
                             BlurRenderer.resolveEffectiveBlurIntensity(
                                 source = frameBitmap,
                                 detection = result,
@@ -746,23 +746,24 @@ class ScreenShieldService : Service() {
                                 trackedNormalizedRegions = predictedNorm
                             )
                         } else {
-                            lastRenderedIntensity
+                            if (isProvisional) activeSettings.blurIntensity else lastRenderedIntensity
                         }
-                        val effectiveShieldIntensity = if (activeSettings.aiAutoBlurStrength && shouldRenderBlurLayer) {
+                        val effectiveShieldIntensity = if (!isProvisional && activeSettings.aiAutoBlurStrength && shouldRenderBlurLayer) {
                             val prev = smoothedShieldAiIntensity
                             val next = if (prev == null) rawShieldIntensity else (prev * 0.72f + rawShieldIntensity * 0.28f)
                             smoothedShieldAiIntensity = next
                             next
                         } else {
-                            if (!activeSettings.aiAutoBlurStrength) smoothedShieldAiIntensity = null
+                            if (!isProvisional && !activeSettings.aiAutoBlurStrength) smoothedShieldAiIntensity = null
                             if (shouldRenderBlurLayer) activeSettings.blurIntensity else lastRenderedIntensity
                         }
 
                         val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
-                        val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle) {
+                        // Zero-Flash Pre-Blur: provisional ticks post instantly (<1ms) without stalling on CPU Gaussian blur.
+                        val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle && !isProvisional) {
                             val styleSource = downscaleForShieldBlurLayer(
                                 source = frameBitmap,
-                                maxSide = if (isProvisional) 224 else 320
+                                maxSide = 320
                             )
                             BlurRenderer.createStyledBackgroundLayer(
                                 source = styleSource,
@@ -816,7 +817,7 @@ class ScreenShieldService : Service() {
                                     blurIntensity = lastRenderedIntensity,
                                     grayscaleBlur = lastRenderedGrayscale,
                                     styledBitmap = styledLayer,
-                                    keepExistingBitmapIfNull = !isSolidStyle && styledLayer == null && predictedNorm.isNotEmpty(),
+                                    keepExistingBitmapIfNull = !isSolidStyle && !isFullSceneCut && styledLayer == null && predictedNorm.isNotEmpty(),
                                     normalizedVelocities = velocities,
                                     normalizedVelocitiesPerSec = velocitiesPerSec,
                                     normalizedAccelPerSec = accelPerSec,

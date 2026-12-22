@@ -1409,15 +1409,17 @@ class GhaddViewModel(
                         null
                     } else {
                         withContext(Dispatchers.Default) {
-                            val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
-                                source = frameBitmap,
-                                detection = stabilized.detection,
-                                target = activeSettings.blurTarget,
-                                baseIntensity = activeSettings.blurIntensity,
-                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms
-                            )
-                            val effectiveCameraIntensity = if (activeSettings.aiAutoBlurStrength) {
+                            val effectiveCameraIntensity = if (isProvisional) {
+                                activeSettings.blurIntensity
+                            } else if (activeSettings.aiAutoBlurStrength) {
+                                val rawCameraIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                                    source = frameBitmap,
+                                    detection = stabilized.detection,
+                                    target = activeSettings.blurTarget,
+                                    baseIntensity = activeSettings.blurIntensity,
+                                    aiAutoStrengthEnabled = true,
+                                    trackedNormalizedRegions = stabilized.fallbackTrackedNorms
+                                )
                                 val prev = smoothedLiveCameraAiIntensity
                                 val next = if (prev == null) rawCameraIntensity else (prev * 0.72f + rawCameraIntensity * 0.28f)
                                 smoothedLiveCameraAiIntensity = next
@@ -1429,7 +1431,7 @@ class GhaddViewModel(
                             BlurRenderer.renderSelectiveOverlayOnly(
                                 source = frameBitmap,
                                 detection = stabilized.detection,
-                                style = activeSettings.blurStyle,
+                                style = if (isProvisional && !isSolidStyleFast(activeSettings.blurStyle)) BlurStyle.FROSTED_SOLID else activeSettings.blurStyle,
                                 target = activeSettings.blurTarget,
                                 intensity = effectiveCameraIntensity,
                                 trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
@@ -1924,15 +1926,17 @@ class GhaddViewModel(
                         null
                     } else {
                         withContext(Dispatchers.Default) {
-                            val rawVideoIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
-                                source = frameBitmap,
-                                detection = stabilized.detection,
-                                target = activeSettings.blurTarget,
-                                baseIntensity = activeSettings.blurIntensity,
-                                aiAutoStrengthEnabled = activeSettings.aiAutoBlurStrength,
-                                trackedNormalizedRegions = stabilized.fallbackTrackedNorms
-                            )
-                            val effectiveVideoIntensity = if (activeSettings.aiAutoBlurStrength) {
+                            val effectiveVideoIntensity = if (isProvisional) {
+                                activeSettings.blurIntensity
+                            } else if (activeSettings.aiAutoBlurStrength) {
+                                val rawVideoIntensity = BlurRenderer.resolveEffectiveBlurIntensity(
+                                    source = frameBitmap,
+                                    detection = stabilized.detection,
+                                    target = activeSettings.blurTarget,
+                                    baseIntensity = activeSettings.blurIntensity,
+                                    aiAutoStrengthEnabled = true,
+                                    trackedNormalizedRegions = stabilized.fallbackTrackedNorms
+                                )
                                 val prev = smoothedLiveVideoAiIntensity
                                 val next = if (prev == null) rawVideoIntensity else (prev * 0.72f + rawVideoIntensity * 0.28f)
                                 smoothedLiveVideoAiIntensity = next
@@ -1944,15 +1948,15 @@ class GhaddViewModel(
                             BlurRenderer.renderSelectiveOverlayOnly(
                                 source = frameBitmap,
                                 detection = stabilized.detection,
-                                style = activeSettings.blurStyle,
+                                style = if (isProvisional && !isSolidStyleFast(activeSettings.blurStyle)) BlurStyle.FROSTED_SOLID else activeSettings.blurStyle,
                                 target = activeSettings.blurTarget,
                                 intensity = effectiveVideoIntensity,
                                 trackedNormalizedRegions = stabilized.fallbackTrackedNorms,
                                 trackedAnglesDeg = stabilized.fallbackTrackedAngles,
                                 grayscale = activeSettings.grayscaleBlur,
-                                tightFacialFeaturesOnly = true,
+                                tightFacialFeaturesOnly = false,
                                 referenceGaussianStyle = true,
-                                faceMaskShape = FaceMaskShape.FACIAL_FEATURES_TIGHT,
+                                faceMaskShape = FaceMaskShape.PERIPHERAL_FACE_SOFT,
                                 aiAutoBlurStrength = false,
                                 strictLockedEligibleOnly = true,
                                 showTrackingIndicator = false
@@ -2284,6 +2288,9 @@ class GhaddViewModel(
         }
         detector.close()
     }
+
+    private fun isSolidStyleFast(style: BlurStyle): Boolean =
+        style == BlurStyle.SOLID_BLACK || style == BlurStyle.SOLID_GRAY || style == BlurStyle.FROSTED_SOLID
 
     companion object {
         const val SCAN_RATE_HZ = PersonMotionTracker.SCAN_RATE_HZ
