@@ -1,6 +1,17 @@
-package com.aistudio.ghaddalbasar.khfpzm
+package com.aistudio.ghaddalbasar.khfpzm.audit
 
 import android.graphics.RectF
+
+enum class AuditorBlurMode {
+    FACE,
+    BODY,
+    EYES
+}
+
+enum class AuditorCategory {
+    WOMEN,
+    MEN
+}
 
 enum class FeatureSex {
     FEMALE,
@@ -8,12 +19,23 @@ enum class FeatureSex {
     UNCERTAIN
 }
 
+data class AuditorTarget(
+    val trackId: String,
+    val faceBox: RectF?,
+    val bodyBox: RectF?,
+    val hasBeardOrMustache: Boolean,
+    val maleVisualScore: Float,
+    val femaleVisualScore: Float,
+    val secondaryMaleAudio: Boolean,
+    val isRevealingClothing: Boolean
+)
+
 data class FeatureAuditReport(
     val sex: FeatureSex,
     val confidence: Float,
     val isFemaleLingerieOverride: Boolean,
     val forceBlur: Boolean,
-    val effectiveMode: BlurMode,
+    val effectiveMode: AuditorBlurMode,
     val reason: String
 )
 
@@ -24,35 +46,27 @@ data class FastAuditDecision(
     val isInstantPreBlur: Boolean
 )
 
-/**
- * مدقق سريع للملامح والملابس الداخلية:
- * - يفرّق بين ملامح المرأة والرجل بصرياً (اللحية/الشارب/خط الفك مقابل الملامح الأنثوية).
- * - يفرض التمويه الكامل على المرأة بملابس داخلية حتى لو كان الوضع المختار MEN.
- * - يطلق قناعاً استباقياً فورياً عند الحالات غير المحسومة لمنع وميض العين.
- */
 object FastGenderLingerieAuditor {
 
     private const val STRONG_MALE_THRESHOLD = 0.72f
     private const val STRONG_FEMALE_THRESHOLD = 0.65f
 
     fun auditTarget(
-        target: DetectedTarget,
-        selectedCategory: TargetCategory,
-        selectedMode: BlurMode,
+        target: AuditorTarget,
+        selectedCategory: AuditorCategory,
+        selectedMode: AuditorBlurMode,
         hasExistingLock: Boolean
     ): FeatureAuditReport {
         val femaleSignals = computeFemaleSignalScore(target)
         val maleSignals = computeMaleSignalScore(target)
 
-        // قاعدة إلزامية: إذا ظهرت امرأة بملابس داخلية يُموّه عليها حتى لو كان الوضع المختار "رجال"
-        val isFemaleLingerie = isFemaleInLingerie(target, femaleSignals, maleSignals)
-        if (isFemaleLingerie) {
+        if (isFemaleInLingerie(target, femaleSignals, maleSignals)) {
             return FeatureAuditReport(
                 sex = FeatureSex.FEMALE,
                 confidence = maxOf(femaleSignals, 0.95f),
                 isFemaleLingerieOverride = true,
                 forceBlur = true,
-                effectiveMode = BlurMode.BODY,
+                effectiveMode = AuditorBlurMode.BODY,
                 reason = "FEMALE_LINGERIE_OVERRIDE"
             )
         }
@@ -64,27 +78,32 @@ object FastGenderLingerieAuditor {
             else -> FeatureSex.UNCERTAIN
         }
 
-        // في حالة عدم الحسم الفوري، نُفعّل تمويهاً استباقياً إذا لم يكن هناك قفل سابق أو كان الوضع نساء
         if (detectedSex == FeatureSex.UNCERTAIN) {
-            val shouldPreBlur = selectedCategory == TargetCategory.WOMEN || !hasExistingLock
+            val shouldPreBlur = selectedCategory == AuditorCategory.WOMEN || !hasExistingLock
             return FeatureAuditReport(
                 sex = FeatureSex.UNCERTAIN,
                 confidence = maxOf(femaleSignals, maleSignals),
                 isFemaleLingerieOverride = false,
                 forceBlur = shouldPreBlur,
-                effectiveMode = if (target.faceBox == null && target.bodyBox != null) BlurMode.BODY else selectedMode,
+                effectiveMode = if (target.faceBox == null && target.bodyBox != null) {
+                    AuditorBlurMode.BODY
+                } else {
+                    selectedMode
+                },
                 reason = "INSTANT_PRE_BLUR_UNCERTAIN"
             )
         }
 
         val matchesSelection = when (selectedCategory) {
-            TargetCategory.WOMEN -> detectedSex == FeatureSex.FEMALE
-            TargetCategory.MEN -> detectedSex == FeatureSex.MALE
+            AuditorCategory.WOMEN -> detectedSex == FeatureSex.FEMALE
+            AuditorCategory.MEN -> detectedSex == FeatureSex.MALE
         }
 
         val effectiveMode = when {
-            target.isRevealingClothing && detectedSex == FeatureSex.FEMALE -> BlurMode.BODY
-            selectedMode == BlurMode.FACE && target.faceBox == null && target.bodyBox != null -> BlurMode.BODY
+            target.isRevealingClothing && detectedSex == FeatureSex.FEMALE -> AuditorBlurMode.BODY
+            selectedMode == AuditorBlurMode.FACE && target.faceBox == null && target.bodyBox != null -> {
+                AuditorBlurMode.BODY
+            }
             else -> selectedMode
         }
 
@@ -99,9 +118,9 @@ object FastGenderLingerieAuditor {
     }
 
     fun evaluateBatch(
-        targets: List<DetectedTarget>,
-        selectedCategory: TargetCategory,
-        selectedMode: BlurMode,
+        targets: List<AuditorTarget>,
+        selectedCategory: AuditorCategory,
+        selectedMode: AuditorBlurMode,
         lockedTrackIds: Set<String>
     ): List<FastAuditDecision> {
         return targets.map { target ->
@@ -113,8 +132,8 @@ object FastGenderLingerieAuditor {
             )
             val box = if (report.forceBlur) {
                 when (report.effectiveMode) {
-                    BlurMode.BODY -> target.bodyBox ?: target.faceBox
-                    BlurMode.FACE, BlurMode.EYES -> target.faceBox ?: target.bodyBox
+                    AuditorBlurMode.BODY -> target.bodyBox ?: target.faceBox
+                    AuditorBlurMode.FACE, AuditorBlurMode.EYES -> target.faceBox ?: target.bodyBox
                 }
             } else {
                 null
@@ -128,7 +147,7 @@ object FastGenderLingerieAuditor {
         }
     }
 
-    private fun computeFemaleSignalScore(target: DetectedTarget): Float {
+    private fun computeFemaleSignalScore(target: AuditorTarget): Float {
         var score = target.femaleVisualScore.coerceIn(0f, 1f)
         if (target.hasBeardOrMustache) {
             score *= 0.15f
@@ -139,12 +158,11 @@ object FastGenderLingerieAuditor {
         return score.coerceIn(0f, 1f)
     }
 
-    private fun computeMaleSignalScore(target: DetectedTarget): Float {
+    private fun computeMaleSignalScore(target: AuditorTarget): Float {
         var score = target.maleVisualScore.coerceIn(0f, 1f)
         if (target.hasBeardOrMustache) {
             score = maxOf(score, 0.92f)
         }
-        // الصوت الذكوري إشارة ثانوية فقط ولا يرفع درجة الذكورة فوق ملامح أنثوية واضحة
         if (target.secondaryMaleAudio && target.femaleVisualScore < 0.55f) {
             score = maxOf(score, score + 0.08f)
         }
@@ -152,7 +170,7 @@ object FastGenderLingerieAuditor {
     }
 
     private fun isFemaleInLingerie(
-        target: DetectedTarget,
+        target: AuditorTarget,
         femaleScore: Float,
         maleScore: Float
     ): Boolean {
