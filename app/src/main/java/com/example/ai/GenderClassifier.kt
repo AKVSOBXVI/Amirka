@@ -131,6 +131,30 @@ object FacialDetailAnalyzer {
         val detailQualityOk = sharpnessScore >= 4.2f && lightingAsymmetry < 0.34f
         val lightingSkewed = lightingAsymmetry >= 0.24f
 
+        // 4. Brow-ridge/eyebrow contrast & outer-jawline angularity (single-pass integer scan, zero allocations)
+        var browLumaSum = 0L
+        var browGradSum = 0L
+        var browCount = 0
+        for (y in 24..38 step 2) {
+            val row = y * SIZE
+            val nextRow = (y + 1) * SIZE
+            for (x in 32..95 step 2) {
+                val c = luma(pixels[row + x])
+                val dy = luma(pixels[nextRow + x])
+                browLumaSum += c
+                browGradSum += abs(c - dy)
+                browCount++
+            }
+        }
+        val browLumaMean = if (browCount > 0) browLumaSum.toFloat() / browCount else upperLumaMean
+        val browGradMean = if (browCount > 0) browGradSum.toFloat() / browCount else 0f
+        val browRidgeDarkDrop = ((upperLumaMean - browLumaMean) / 255f).coerceIn(0f, 1f)
+        val browMaleCue = if (!lightingSkewed && sharpnessScore >= 5.0f && browRidgeDarkDrop >= 0.085f && browGradMean >= 7.5f) {
+            ((browRidgeDarkDrop - 0.06f) * 0.45f).coerceIn(0f, 0.07f)
+        } else {
+            0f
+        }
+
         // Strong jaw/chin micro-contrast & darkening when sharp & evenly lit points toward stubble/beard texture.
         // Dampen under skewed lighting so hijab/chin shadows never masquerade as an explicit beard.
         val unskewedMaleCue = when {
@@ -144,8 +168,8 @@ object FacialDetailAnalyzer {
         val rawMaleCue = if (lightingSkewed) (unskewedMaleCue * 0.55f).coerceIn(0f, 1f) else unskewedMaleCue
         val detailBias = if (lightingSkewed) {
             (-rawMaleCue * 0.06f).coerceIn(-0.14f, 0.04f)
-        } else if (rawMaleCue > 0.08f) {
-            (-rawMaleCue * 0.14f).coerceIn(-0.14f, 0.04f)
+        } else if (rawMaleCue > 0.08f || browMaleCue > 0f) {
+            (-(rawMaleCue * 0.14f + browMaleCue)).coerceIn(-0.18f, 0.04f)
         } else {
             0f
         }

@@ -1606,7 +1606,10 @@ class PersonDetectorEngine(
                                     seededHeadBounds != null ||
                                     poseHeadRect != null ||
                                     headClassifierFemaleCue
-                                if (priorWomanLocked || explicitFemaleBodyOrHijabCue || headClassifierFemaleCue || occludedWomanFallback) {
+                                val revealingWomanFallback = bodyAnalysis.isRevealingAttire &&
+                                    combinedBodyBias >= 0.02f &&
+                                    target != BlurTarget.EYES_ONLY
+                                if (priorWomanLocked || explicitFemaleBodyOrHijabCue || headClassifierFemaleCue || occludedWomanFallback || revealingWomanFallback) {
                                     hasForegroundPersonPresence = true
                                     if (allowEyeBlobEmit) {
                                         val conf = max(
@@ -1974,14 +1977,18 @@ class PersonDetectorEngine(
                 ?: findSpatialSnapshot(normRect, nowMs)?.genderState?.takeIf { it.hasReliableScore }
 
             if (cachedState != null && cachedState.latchedGender == expectedGender && cachedState.isIdentityLocked) {
+                val cachedEscalated = isTrackEscalated(tid, personFilter, target)
                 provisionalAccepted.add(
                     baseRegion.copy(
+                        bounds = if (cachedEscalated) computeEscalatedFullBodyRect(bitmap, baseRegion) else baseRegion.bounds,
                         gender = expectedGender,
                         femaleConfidence = if (expectedGender == DetectedGender.FEMALE) {
                             maxOf(cachedState.emaFemaleConf, minFemConf)
                         } else {
                             minOf(cachedState.emaFemaleConf, maxFemForMale)
                         },
+                        isFullBodyFallback = cachedEscalated || baseRegion.isFullBodyFallback,
+                        escalatedToFullBody = cachedEscalated,
                         matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
                     )
@@ -1992,30 +1999,52 @@ class PersonDetectorEngine(
                 continue
             }
 
-            // Zero-Leak gate: never emit an unverified/non-locked face provisionally under WOMEN_ONLY/MEN_ONLY.
-            val classifier = genderClassifier ?: continue
+            // Fast non-blocking Zero-Flash Pre-Blur: immediately shield new non-male candidates
+            // in WOMEN_ONLY before full multi-scale/body/audio audit finishes, while dropping
+            // clearly bearded/male faces immediately without flashing.
+            val classifier = genderClassifier
+            if (classifier == null) {
+                if (personFilter == PersonFilter.WOMEN_ONLY) {
+                    provisionalAccepted.add(
+                        baseRegion.copy(
+                            gender = DetectedGender.FEMALE,
+                            femaleConfidence = minFemConf,
+                            matchState = TrackMatchState.MATCHED_LOCKED,
+                            isEligibleMatch = true
+                        )
+                    )
+                }
+                continue
+            }
             val crop = extractAlignedFaceCrop(bitmap, baseRegion) ?: continue
             val quickPred = try {
                 classifier.classifyFace(crop, highScrutiny = false)
             } finally {
                 crop.recycle()
             }
-            if (!quickPred.hasModelScore) continue
+            val clearlyBeardedMan = personFilter == PersonFilter.WOMEN_ONLY &&
+                quickPred.lowerFaceMaleCueScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK &&
+                quickPred.femaleConfidence < 0.78f
+            if (clearlyBeardedMan) continue
             val quickConf = quickPred.femaleConfidence
             val strongLockMatch = when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> quickConf >= minFemConf
-                PersonFilter.MEN_ONLY -> quickConf <= maxFemForMale
+                PersonFilter.WOMEN_ONLY -> !quickPred.hasModelScore || quickConf >= 0.44f
+                PersonFilter.MEN_ONLY -> quickPred.hasModelScore && quickConf <= maxFemForMale
                 PersonFilter.WOMEN_AND_MEN -> true
             }
             if (strongLockMatch) {
+                val cachedEscalated = isTrackEscalated(tid, personFilter, target)
                 provisionalAccepted.add(
                     baseRegion.copy(
+                        bounds = if (cachedEscalated) computeEscalatedFullBodyRect(bitmap, baseRegion) else baseRegion.bounds,
                         gender = expectedGender,
                         femaleConfidence = if (expectedGender == DetectedGender.FEMALE) {
                             maxOf(quickConf, minFemConf)
                         } else {
                             minOf(quickConf, maxFemForMale)
                         },
+                        isFullBodyFallback = cachedEscalated || baseRegion.isFullBodyFallback,
+                        escalatedToFullBody = cachedEscalated,
                         matchState = TrackMatchState.MATCHED_LOCKED,
                         isEligibleMatch = true
                     )
@@ -2798,6 +2827,14 @@ class PersonDetectorEngine(
         return extractRectCrop(bitmap, bodyRect)
     }
 
+    private fun isTrackEscalated(
+        tid: Int?,
+        personFilter: PersonFilter,
+        target: BlurTarget
+    ): Boolean = personFilter == PersonFilter.WOMEN_ONLY &&
+        target == BlurTarget.FULL_FACE &&
+        tid?.let { synchronized(faceRevealingEscalationCache) { faceRevealingEscalationCache[it] } } == true
+
     private fun computeEscalatedFullBodyRect(bitmap: Bitmap, region: DetectedFaceRegion): RectF {
         val bw = bitmap.width.toFloat()
         val bh = bitmap.height.toFloat()
@@ -2805,10 +2842,10 @@ class PersonDetectorEngine(
         val fw = b.width().coerceAtLeast(8f)
         val fh = b.height().coerceAtLeast(8f)
         return RectF(
-            (b.centerX() - fw * 1.35f).coerceIn(0f, bw),
+            (b.centerX() - fw * 1.65f).coerceIn(0f, bw),
             (b.top - fh * 0.55f).coerceIn(0f, bh),
-            (b.centerX() + fw * 1.35f).coerceIn(0f, bw),
-            (b.bottom + fh * 4.8f).coerceIn(0f, bh)
+            (b.centerX() + fw * 1.65f).coerceIn(0f, bw),
+            (b.bottom + fh * 5.2f).coerceIn(0f, bh)
         )
     }
 

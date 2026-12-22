@@ -484,11 +484,13 @@ object SharedSpeciesFilterRules {
         "underwear", "undergarment", "camisole", "miniskirt", "shorts",
         "midriff", "abdomen", "belly", "stomach", "cleavage", "thigh",
         "bare", "strapless", "corset", "bodysuit", "leotard", "hotpants",
-        "leggings", "tights", "crop", "undies", "panties"
+        "leggings", "tights", "crop", "undies", "panties", "sleeveless",
+        "calf", "knee", "backless"
     )
 
     fun hasRevealingAttireLabels(labels: List<SharedSubjectLabel>): Boolean {
         if (labels.isEmpty()) return false
+        var exposedLimbSignals = 0
         for (label in labels) {
             val conf = label.confidence.coerceIn(0f, 1f)
             if (conf < 0.46f) continue
@@ -498,7 +500,10 @@ object SharedSpeciesFilterRules {
                 normalized.contains("hot pants") ||
                 normalized.contains("tank top") ||
                 normalized.contains("swim suit") ||
-                normalized.contains("bathing suit")
+                normalized.contains("bathing suit") ||
+                normalized.contains("bare arm") ||
+                normalized.contains("bare leg") ||
+                normalized.contains("bare shoulder")
             ) {
                 return true
             }
@@ -506,8 +511,11 @@ object SharedSpeciesFilterRules {
             if (tokens.any { it in REVEALING_ATTIRE_TOKENS }) {
                 return true
             }
+            if (conf >= 0.52f && tokens.any { it == "arm" || it == "forearm" || it == "shoulder" || it == "leg" || it == "legs" }) {
+                exposedLimbSignals++
+            }
         }
-        return false
+        return exposedLimbSignals >= 2
     }
 
     fun computeAuxiliaryGenderBias(labels: List<SharedSubjectLabel>): Float {
