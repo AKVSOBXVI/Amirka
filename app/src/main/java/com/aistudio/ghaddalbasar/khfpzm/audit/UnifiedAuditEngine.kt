@@ -72,7 +72,11 @@ class UnifiedAuditEngine(
                 if (blockedAsOpposite) continue
             }
 
-            val audioCue = when (selectedGender) {
+            val isBorderlineVisual = when (selectedGender) {
+                TargetGender.WOMEN -> signal.femaleVisualScore in 0.34f..0.63f
+                TargetGender.MEN -> signal.maleVisualScore in 0.44f..0.63f
+            }
+            val audioCue = isBorderlineVisual && when (selectedGender) {
                 TargetGender.WOMEN -> voiceFemale >= 0.58f && voiceMale < 0.50f
                 TargetGender.MEN -> voiceMale >= 0.58f && voiceFemale < 0.50f
             }
@@ -217,12 +221,14 @@ class UnifiedAuditEngine(
             TargetGender.WOMEN -> {
                 val maleVisual = maleVisualScore >= 0.62f && femaleVisualScore < 0.70f
                 val facialHair = beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK && femaleVisualScore < 0.78f
-                val beardAndVoice = beardMustacheScore >= 0.30f && voiceMaleScore >= 0.62f && femaleVisualScore < 0.78f
+                // Secondary audio only assists borderline visual scores; never drops a clear visual woman (>= 0.64f).
+                val beardAndVoice = beardMustacheScore >= 0.30f && voiceMaleScore >= 0.62f && femaleVisualScore < 0.64f
                 maleVisual || facialHair || beardAndVoice
             }
             TargetGender.MEN -> {
                 val femaleVisual = femaleVisualScore >= 0.65f && maleVisualScore < 0.70f
-                val femaleVisualAndVoice = femaleVisualScore >= 0.56f && voiceFemaleScore >= 0.65f && maleVisualScore < 0.70f
+                // Secondary audio only assists borderline visual scores; never drops a clear visual man (>= 0.60f).
+                val femaleVisualAndVoice = femaleVisualScore >= 0.56f && voiceFemaleScore >= 0.65f && maleVisualScore < 0.60f
                 femaleVisual || femaleVisualAndVoice
             }
         }

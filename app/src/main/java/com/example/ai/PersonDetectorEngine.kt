@@ -903,14 +903,17 @@ class PersonDetectorEngine(
                                     }
                                     val freshVoiceFemale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else 0f
                                     val freshVoiceMale = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else 0f
-                                    val clearMaleCueBlock = personFilter == PersonFilter.WOMEN_ONLY && (
-                                        (rawPrediction.lowerFaceMaleCueScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK && calibratedConf < 0.78f) ||
-                                            (rawPrediction.lowerFaceMaleCueScore >= 0.30f && freshVoiceMale >= 0.62f && calibratedConf < 0.78f)
-                                        )
-                                    val clearFemaleCueBlock = personFilter == PersonFilter.MEN_ONLY &&
-                                        calibratedConf >= 0.56f &&
-                                        freshVoiceFemale >= 0.65f &&
-                                        (1f - calibratedConf) < 0.70f
+                                    val clearMaleCueBlock = isVisionFirstMaleCueBlock(
+                                        personFilter = personFilter,
+                                        beardMustacheScore = rawPrediction.lowerFaceMaleCueScore,
+                                        freshVoiceMale = freshVoiceMale,
+                                        calibratedConf = calibratedConf
+                                    )
+                                    val clearFemaleCueBlock = isVisionFirstFemaleCueBlock(
+                                        personFilter = personFilter,
+                                        freshVoiceFemale = freshVoiceFemale,
+                                        calibratedConf = calibratedConf
+                                    )
 
                                     regionBeardScore = rawPrediction.lowerFaceMaleCueScore
                                     regionChildScore = childExclusionScore
@@ -1379,7 +1382,7 @@ class PersonDetectorEngine(
                     !streamMode ||
                     needSegmentation ||
                     occludedNormalizedRegions.isNotEmpty() ||
-                    (personFilter == PersonFilter.WOMEN_ONLY && silhouetteFallbackWhenNoFaces)) &&
+                    personFilter == PersonFilter.WOMEN_ONLY) &&
                 (silhouetteFallbackWhenNoFaces || occludedNormalizedRegions.isNotEmpty() ||
                     personFilter == PersonFilter.WOMEN_ONLY ||
                     target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
@@ -1571,13 +1574,17 @@ class PersonDetectorEngine(
                                 val occludedWomanFallback = overlapsOccludedTrack &&
                                     latched != DetectedGender.MALE &&
                                     combinedBodyBias > -0.10f
-                                val tightHeadBounds = when {
-                                    !wantsHeadOnlyTarget -> pixelBlob
-                                    seededHeadBounds != null -> seededHeadBounds
-                                    poseHeadRect != null -> poseHeadRect
-                                    else -> upperHeadRect
-                                }
-                                val isFullBodyRegion = !wantsHeadOnlyTarget && tightHeadBounds === pixelBlob && spatialSeed == null
+                                val tightHeadBounds = resolveDualAuditWomanBounds(
+                                    wantsHeadOnlyTarget = wantsHeadOnlyTarget,
+                                    target = target,
+                                    pixelBlob = pixelBlob,
+                                    seededHeadBounds = seededHeadBounds,
+                                    poseHeadRect = poseHeadRect,
+                                    upperHeadRect = upperHeadRect,
+                                    overlapsOccludedTrack = overlapsOccludedTrack,
+                                    explicitFemaleBodyOrHijabCue = explicitFemaleBodyOrHijabCue
+                                )
+                                val isFullBodyRegion = tightHeadBounds === pixelBlob && spatialSeed == null
                                 val allowEyeBlobEmit = target != BlurTarget.EYES_ONLY ||
                                     seededHeadBounds != null ||
                                     poseHeadRect != null ||
@@ -3147,6 +3154,56 @@ class PersonDetectorEngine(
             return (!rawPrediction.detailQualityOk || rawPrediction.lightingSkewed) &&
                 calibratedConf in 0.36f..0.60f &&
                 !strongDirectionalScore
+        }
+
+        internal fun isVisionFirstMaleCueBlock(
+            personFilter: PersonFilter,
+            beardMustacheScore: Float,
+            freshVoiceMale: Float,
+            calibratedConf: Float
+        ): Boolean {
+            if (personFilter != PersonFilter.WOMEN_ONLY) return false
+            val visualBeardBlock = beardMustacheScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK && calibratedConf < 0.78f
+            // Secondary audio assists only on borderline visual scores; NEVER drops a clear visual woman.
+            val borderlineAudioAssist = beardMustacheScore >= 0.30f && freshVoiceMale >= 0.62f && calibratedConf in 0.35f..0.63f
+            return visualBeardBlock || borderlineAudioAssist
+        }
+
+        internal fun isVisionFirstFemaleCueBlock(
+            personFilter: PersonFilter,
+            freshVoiceFemale: Float,
+            calibratedConf: Float
+        ): Boolean {
+            if (personFilter != PersonFilter.MEN_ONLY) return false
+            val maleScore = 1f - calibratedConf
+            val visualFemaleBlock = calibratedConf >= 0.65f && maleScore < 0.70f
+            // Secondary audio assists only on borderline visual scores; NEVER drops a clear visual man.
+            val borderlineAudioAssist = calibratedConf in 0.52f..0.64f && freshVoiceFemale >= 0.65f && maleScore < 0.70f
+            return visualFemaleBlock || borderlineAudioAssist
+        }
+
+        private fun resolveDualAuditWomanBounds(
+            wantsHeadOnlyTarget: Boolean,
+            target: BlurTarget,
+            pixelBlob: RectF,
+            seededHeadBounds: RectF?,
+            poseHeadRect: RectF?,
+            upperHeadRect: RectF,
+            overlapsOccludedTrack: Boolean,
+            explicitFemaleBodyOrHijabCue: Boolean
+        ): RectF {
+            val useAutoBodyFallback = wantsHeadOnlyTarget &&
+                target != BlurTarget.EYES_ONLY &&
+                seededHeadBounds == null &&
+                poseHeadRect == null &&
+                !overlapsOccludedTrack &&
+                explicitFemaleBodyOrHijabCue
+            return when {
+                !wantsHeadOnlyTarget || useAutoBodyFallback -> pixelBlob
+                seededHeadBounds != null -> seededHeadBounds
+                poseHeadRect != null -> poseHeadRect
+                else -> upperHeadRect
+            }
         }
 
         /**
