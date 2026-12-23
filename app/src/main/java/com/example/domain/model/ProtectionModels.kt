@@ -194,7 +194,7 @@ object StrictPersonFilterEngine {
 
         for (region in regions) {
             if (region.isRevealingBodyOverride) {
-                accepted.add(region.copy(gender = DetectedGender.FEMALE, isFullBodyFallback = true))
+                accepted.add(region.copy(isFullBodyFallback = true))
                 continue
             }
 

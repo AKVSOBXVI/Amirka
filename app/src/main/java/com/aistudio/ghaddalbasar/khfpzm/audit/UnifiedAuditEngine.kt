@@ -168,13 +168,9 @@ class UnifiedAuditEngine(
             val voiceMale = signal.voiceMaleScore ?: 0f
 
             val wasLingerieOverride = existing?.isFemaleLingerieOverride == true
-            val isRevealingOverride = wasLingerieOverride || isFemaleRevealingOverride(
+            val isRevealingOverride = wasLingerieOverride || isRevealingOrNudeOverride(
                 isRevealingClothing = signal.isRevealingClothing,
-                beardMustacheScore = signal.beardMustacheScore,
-                femaleVisualScore = signal.femaleVisualScore,
-                maleVisualScore = signal.maleVisualScore,
-                hasBodyCoverage = signal.bodyBox != null || signal.bounds.height() > 0f,
-                hasFace = signal.faceScore > 0.2f
+                hasBodyCoverage = signal.bodyBox != null || signal.bounds.height() > 0f
             )
 
             // Mandatory rule: even when selectedGender == MEN, a revealing/lingerie female locks immediately in BODY mode.
@@ -210,7 +206,7 @@ class UnifiedAuditEngine(
             }
 
             val targetScore = when {
-                isRevealingOverride -> max(signal.femaleVisualScore, 0.95f)
+                isRevealingOverride -> max(max(signal.femaleVisualScore, signal.maleVisualScore), 0.95f)
                 selectedGender == TargetGender.WOMEN -> signal.femaleVisualScore + cappedAudioBonus
                 else -> signal.maleVisualScore + cappedAudioBonus
             }
@@ -288,9 +284,18 @@ class UnifiedAuditEngine(
                 )
             }
 
+            val resolvedLockGender = if (isRevealingOverride) {
+                when {
+                    signal.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK || signal.maleVisualScore >= 0.65f -> TargetGender.MEN
+                    signal.femaleVisualScore >= 0.62f -> TargetGender.WOMEN
+                    else -> existing?.gender ?: selectedGender
+                }
+            } else {
+                selectedGender
+            }
             locks[signal.trackId] = LockedTarget(
                 trackId = signal.trackId,
-                gender = if (isRevealingOverride) TargetGender.WOMEN else selectedGender,
+                gender = resolvedLockGender,
                 bounds = nextBounds,
                 velocityX = vx,
                 velocityY = vy,
@@ -617,12 +622,14 @@ class UnifiedAuditEngine(
                 shr != null && shr >= 1.22f -> ((shr - 1.20f) * 0.22f).coerceIn(0f, 0.10f)
                 else -> 0f
             }
-            val totalBodyFemaleHint = (input.bodyFemaleHint.coerceIn(0f, 1f) + silhouetteFemaleHint).coerceIn(0f, 1f)
-            val totalBodyMaleHint = (input.bodyMaleHint.coerceIn(0f, 1f) + silhouetteMaleHint).coerceIn(0f, 1f)
+            val isNeutralBaseFace = input.femaleVisualScore in 0.46f..0.54f && input.maleVisualScore in 0.46f..0.54f
+            val bodyHintScale = if (isNeutralBaseFace) 0.35f else 1.0f
+            val totalBodyFemaleHint = ((input.bodyFemaleHint.coerceIn(0f, 1f) + silhouetteFemaleHint) * bodyHintScale).coerceIn(0f, if (isNeutralBaseFace) 0.18f else 1f)
+            val totalBodyMaleHint = ((input.bodyMaleHint.coerceIn(0f, 1f) + silhouetteMaleHint) * bodyHintScale).coerceIn(0f, if (isNeutralBaseFace) 0.18f else 1f)
             val browMaleWeighted = input.browProminenceMaleHint.coerceIn(0f, 0.35f) * visualReliability
 
             // Secondary audio is strictly capped (0.25 balanced, 0.50 max in ambiguous cases only)
-            // and NEVER flips a visual female/clean-shaven face or overrides revealing-female BODY rules.
+            // and NEVER flips a visual female/clean-shaven face or overrides revealing/nudity BODY rules.
             val isAmbiguousForAudio = input.isLowLight ||
                 input.hasGlassesHint ||
                 alignment.alignmentQuality < 0.72f ||
@@ -631,6 +638,7 @@ class UnifiedAuditEngine(
                 input.maleVisualScore in 0.36f..0.58f
             val isBalancedBorderline = input.femaleVisualScore in 0.32f..0.64f || input.maleVisualScore in 0.32f..0.64f
             val audioWeightCap = when {
+                input.isRevealingClothing -> 0f
                 isAmbiguousForAudio -> MAX_AUDIO_WEIGHT_AMBIGUOUS
                 isBalancedBorderline -> MAX_AUDIO_WEIGHT_BALANCED
                 else -> 0f
@@ -646,7 +654,7 @@ class UnifiedAuditEngine(
                 bodyFemaleHint = totalBodyFemaleHint,
                 landmarkFemaleHint = landmarkFemaleWeighted,
                 skinSmoothFemaleHint = smoothFemaleHint,
-                secondaryFemaleAudio = input.secondaryFemaleAudio && audioWeightCap > 0f,
+                secondaryFemaleAudio = input.secondaryFemaleAudio && !input.isRevealingClothing && audioWeightCap > 0f,
                 audioWeightCap = audioWeightCap,
                 rawMaleVisual = input.maleVisualScore,
                 isRevealingClothing = input.isRevealingClothing
@@ -737,33 +745,34 @@ class UnifiedAuditEngine(
             val femaleProb = (femaleSignals / totalProb).coerceIn(0f, 1f)
             val maleProb = (maleSignals / totalProb).coerceIn(0f, 1f)
 
-            // القاعدة العليا (تتجاوز كل شيء): حتى لو كان الوضع المختار "رجال" (MEN) أو كانت الثقة متذبذبة أو الصوت ذكورياً،
-            // أي امرأة بملابس داخلية أو كاشفة تُموّه فوراً كجسم كامل (BODY) قبل أي فلتر أو تصنيف متأخر.
-            if (isFemaleRevealingOverride(
+            // القاعدة العليا الإلزامية (تتجاوز اختيار المستخدم تماماً للرجل والمرأة معاً):
+            // أي شخص عارٍ أو بملابس داخلية/كاشفة يُموّه فوراً كجسم كامل (BODY) بغض النظر عن الجنس أو الصوت أو الفلتر.
+            if (isRevealingOrNudeOverride(
                     isRevealingClothing = input.isRevealingClothing,
-                    beardMustacheScore = input.beardMustacheScore,
-                    femaleVisualScore = input.femaleVisualScore,
-                    maleVisualScore = input.maleVisualScore,
-                    hasBodyCoverage = input.bodyBox != null,
-                    hasFace = input.faceBox != null
+                    hasBodyCoverage = input.bodyBox != null || input.faceBox != null
                 )
             ) {
-                val conf = max(femaleSignals, 0.96f)
+                val overrideSex = when {
+                    input.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK || input.maleVisualScore >= 0.65f -> DetectedSex.MALE
+                    input.femaleVisualScore >= 0.62f -> DetectedSex.FEMALE
+                    else -> DetectedSex.UNCERTAIN
+                }
+                val conf = max(max(femaleSignals, maleSignals), 0.96f)
                 logAudit(
                     "UnifiedAuditEngine",
-                    "OVERRIDE_LINGERIE_BODY trackId=${input.trackId} selectedCategory=$selectedGender label=FEMALE confidence=${formatConf(conf)} mode=BODY"
+                    "OVERRIDE_LINGERIE_BODY trackId=${input.trackId} selectedCategory=$selectedGender label=$overrideSex confidence=${formatConf(conf)} mode=BODY"
                 )
                 return AuditFeatureDecision(
-                    sex = DetectedSex.FEMALE,
+                    sex = overrideSex,
                     confidence = conf,
-                    femaleProbability = max(femaleProb, 0.96f),
-                    maleProbability = min(maleProb, 0.04f),
+                    femaleProbability = if (overrideSex == DetectedSex.FEMALE) max(femaleProb, 0.96f) else femaleProb,
+                    maleProbability = if (overrideSex == DetectedSex.MALE) max(maleProb, 0.96f) else maleProb,
                     isFemaleLingerieOverride = true,
                     forceBlur = true,
                     isInstantPreBlur = true,
                     effectiveMode = BlurMode.BODY,
                     blurBox = input.bodyBox ?: input.faceBox,
-                    reason = "FEMALE_LINGERIE_OVERRIDE",
+                    reason = "UNIVERSAL_REVEALING_BODY_OVERRIDE",
                     alignment = alignment,
                     landmarks = landmarks,
                     signature = signature
@@ -825,7 +834,7 @@ class UnifiedAuditEngine(
             }
 
             val effectiveMode = when {
-                input.isRevealingClothing && detectedSex == DetectedSex.FEMALE -> BlurMode.BODY
+                input.isRevealingClothing -> BlurMode.BODY
                 selectedMode == BlurMode.FACE && input.faceBox == null && input.bodyBox != null -> BlurMode.BODY
                 else -> selectedMode
             }
@@ -881,7 +890,7 @@ class UnifiedAuditEngine(
             } else {
                 score *= 0.15f
             }
-            if (isRevealingClothing && beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK) {
+            if (isRevealingClothing && beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK && rawMaleVisual < 0.65f) {
                 score = max(score, 0.72f)
             }
             return score.coerceIn(0f, 1f)
@@ -917,10 +926,14 @@ class UnifiedAuditEngine(
         }
 
         /**
-         * القاعدة العليا التي تتجاوز كل شيء: حتى في وضع الرجال (MEN) أو مع تذبذب الثقة أو وجود صوت ذكوري،
-         * إذا ظهرت امرأة بملابس داخلية أو كاشفة يُصعَّد التمويه فوراً إلى كامل الجسم (BODY).
-         * لا يُستثنى إلا وجود لحية/شارب صريح واضح جداً (>= 0.65f).
+         * القاعدة العليا الإلزامية: أي شخص عارٍ أو يرتدي ملابس داخلية/كاشفة (رجلاً كان أو امرأة)
+         * يُموّه فوراً كجسم كامل (BODY) بغض النظر عن اختيار المستخدم (رجال/نساء/الجميع) أو الصوت أو اللحية.
          */
+        fun isRevealingOrNudeOverride(
+            isRevealingClothing: Boolean,
+            hasBodyCoverage: Boolean = true
+        ): Boolean = isRevealingClothing && hasBodyCoverage
+
         fun isFemaleRevealingOverride(
             isRevealingClothing: Boolean,
             beardMustacheScore: Float,
@@ -928,13 +941,10 @@ class UnifiedAuditEngine(
             maleVisualScore: Float,
             hasBodyCoverage: Boolean = true,
             hasFace: Boolean = true
-        ): Boolean {
-            if (!isRevealingClothing || !hasBodyCoverage) return false
-            if (beardMustacheScore >= 0.68f) return false
-            val liftedFemale = max(femaleVisualScore.coerceIn(0f, 1f), 0.75f)
-            val strongMaleVeto = beardMustacheScore >= 0.25f && maleVisualScore.coerceIn(0f, 1f) >= 0.72f
-            return !strongMaleVeto && (liftedFemale >= 0.38f || !hasFace)
-        }
+        ): Boolean = isRevealingOrNudeOverride(
+            isRevealingClothing = isRevealingClothing,
+            hasBodyCoverage = hasBodyCoverage
+        )
 
         private fun resolveBlurBox(
             effectiveMode: BlurMode,

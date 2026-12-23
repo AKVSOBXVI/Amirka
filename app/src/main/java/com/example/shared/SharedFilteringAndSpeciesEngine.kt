@@ -483,7 +483,9 @@ object SharedSpeciesFilterRules {
         "swimsuit", "swimwear", "bikini", "camisole", "brassiere", "bra",
         "lingerie", "underwear", "undergarment", "sleepwear", "nightgown",
         "miniskirt", "halter", "strapless", "bodysuit", "corset",
-        "negligee", "thong", "monokini"
+        "negligee", "thong", "monokini",
+        "briefs", "boxers", "underpants", "trunks", "speedo",
+        "topless", "nude", "nudity", "shirtless", "panties"
     )
 
     fun isRevealingAttireLabels(labels: List<SharedSubjectLabel>): Boolean {
