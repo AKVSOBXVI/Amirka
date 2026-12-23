@@ -124,9 +124,26 @@ data class AuditFeatureDecision(
 class UnifiedAuditEngine(
     private val gracePeriodMs: Long = 2600L,
     private val motionAlpha: Float = 0.88f,
-    private val lookaheadSec: Float = 0.032f
+    private val lookaheadSec: Float = 0.032f,
+    private val maxLockDurationMs: Long = DEFAULT_LOCK_DURATION_MS
 ) {
     private val locks = LinkedHashMap<String, LockedTarget>()
+
+    @Volatile
+    private var configuredLockDurationMs: Long = maxLockDurationMs.coerceIn(5_000L, 24L * 60L * 60L * 1000L)
+
+    @Synchronized
+    fun setLockDurationMinutes(minutes: Long) {
+        configuredLockDurationMs = (minutes.coerceIn(1L, 24L * 60L)) * 60L * 1000L
+    }
+
+    @Synchronized
+    fun setLockDurationMs(durationMs: Long) {
+        configuredLockDurationMs = durationMs.coerceIn(5_000L, 24L * 60L * 60L * 1000L)
+    }
+
+    @Synchronized
+    fun getLockDurationMs(): Long = configuredLockDurationMs
 
     @Synchronized
     fun evaluate(
@@ -323,19 +340,37 @@ class UnifiedAuditEngine(
             )
         }
 
+        pruneExpiredLocks(seenIds = seenIds, selectedGender = selectedGender, nowMs = nowMs)
+        return locks.values.toList()
+    }
+
+    @Synchronized
+    private fun pruneExpiredLocks(
+        seenIds: Set<String>,
+        selectedGender: TargetGender,
+        nowMs: Long
+    ) {
         val iterator = locks.entries.iterator()
         while (iterator.hasNext()) {
             val target = iterator.next().value
-            if (!seenIds.contains(target.trackId) && (nowMs - target.lastSeenMs) > gracePeriodMs) {
+            val absentForMs = nowMs - target.lastSeenMs
+            val lockedForMs = nowMs - target.lockedSinceMs
+
+            val disappeared = !seenIds.contains(target.trackId) && absentForMs > gracePeriodMs
+            val exceededDuration = !target.isFemaleLingerieOverride &&
+                configuredLockDurationMs > 0L &&
+                lockedForMs > configuredLockDurationMs
+
+            if (disappeared || exceededDuration) {
+                val reason = if (disappeared) "PERSON_DISAPPEARED" else "LOCK_DURATION_EXCEEDED"
                 logAudit(
                     "UnifiedAuditEngine",
-                    "HOLD_EXPIRED trackId=${target.trackId} selectedCategory=$selectedGender ageMs=${nowMs - target.lastSeenMs}"
+                    "HOLD_EXPIRED trackId=${target.trackId} selectedCategory=$selectedGender " +
+                        "reason=$reason absentMs=$absentForMs lockedMs=$lockedForMs limitMs=$configuredLockDurationMs"
                 )
                 iterator.remove()
             }
         }
-
-        return locks.values.toList()
     }
 
     @Synchronized
@@ -376,6 +411,7 @@ class UnifiedAuditEngine(
     }
 
     companion object {
+        const val DEFAULT_LOCK_DURATION_MS: Long = 60L * 60L * 1000L
         const val CHILD_HARD_REJECT_SCORE = 0.88f
         const val CHILD_BYPASS_MARGIN = 0.24f
         const val WOMEN_ACCEPT_THRESHOLD = 0.36f
@@ -939,161 +975,5 @@ class UnifiedAuditEngine(
             return childExclusionScore >= CHILD_HARD_REJECT_SCORE &&
                 targetAcceptanceScore < (acceptThreshold + CHILD_BYPASS_MARGIN)
         }
-    }
-}
-
-object FourStageAuditPipeline {
-
-    data class PipelineConfig(
-        val selectedGender: TargetGender,
-        val selectedMode: BlurMode,
-        val hasExistingLock: Boolean = false,
-        val audioWeightCap: Float = UnifiedAuditEngine.MAX_AUDIO_WEIGHT_BALANCED,
-        val femaleEmbeddingThreshold: Float = 0.56f,
-        val maleEmbeddingThreshold: Float = 0.62f
-    )
-
-    data class PipelineResult(
-        val decision: AuditFeatureDecision,
-        val femaleSimilarity: Float,
-        val maleSimilarity: Float,
-        val robustnessScore: Float
-    )
-
-    fun cosineSimilarity(a: FloatArray, b: FloatArray): Float {
-        val n = minOf(a.size, b.size)
-        if (n == 0) return 0f
-        var dot = 0.0
-        var normA = 0.0
-        var normB = 0.0
-        for (i in 0 until n) {
-            val av = a[i].toDouble()
-            val bv = b[i].toDouble()
-            dot += av * bv
-            normA += av * av
-            normB += bv * bv
-        }
-        val denom = sqrt(normA) * sqrt(normB)
-        return if (denom > 1e-6) (dot / denom).toFloat().coerceIn(-1f, 1f) else 0f
-    }
-
-    private val femalePrototype = floatArrayOf(
-        0.85f, 0.15f, 0.05f, 0.70f, 0.45f, 0.42f, 0.42f, 0.12f, 0.34f, 1.15f,
-        0.75f, 0.15f, 0.10f, 0.32f, 0.78f, 0.08f, 0.52f, 0.90f, 0.88f, 0.92f
-    )
-
-    private val malePrototype = floatArrayOf(
-        0.18f, 0.86f, 0.65f, 0.88f, 0.78f, 0.36f, 0.30f, 0.05f, 0.46f, 1.22f,
-        0.15f, 0.78f, 0.35f, 0.08f, 0.36f, 0.28f, 0.62f, 0.90f, 0.88f, 0.92f
-    )
-
-    fun run(
-        input: AuditFeatureInput,
-        config: PipelineConfig,
-        browDensityHint: Float = 0.5f,
-        externalEmbedding: FloatArray? = null
-    ): PipelineResult {
-        val baseDecision = UnifiedAuditEngine.evaluateFeatureAudit(
-            input = input,
-            selectedGender = config.selectedGender,
-            selectedMode = config.selectedMode,
-            hasExistingLock = config.hasExistingLock
-        )
-
-        val vectorToCompare = externalEmbedding ?: baseDecision.signature.normalizedVector
-        val femaleSim = ((cosineSimilarity(vectorToCompare, femalePrototype) + 1f) * 0.5f).coerceIn(0f, 1f)
-        val maleSim = ((cosineSimilarity(vectorToCompare, malePrototype) + 1f) * 0.5f).coerceIn(0f, 1f)
-
-        val conditionPenalty =
-            (if (input.isLowLight) 0.08f else 0f) +
-                (if (input.hasGlassesHint) 0.06f else 0f) +
-                (if (input.isExpressionShifted) 0.05f else 0f) +
-                (abs(input.ageMaturityHint - 0.5f) * 0.10f)
-        val robustness = (baseDecision.signature.robustnessFactor - conditionPenalty).coerceIn(0.35f, 1f)
-
-        if (baseDecision.isFemaleLingerieOverride) {
-            val forcedBodyBox = input.bodyBox ?: input.faceBox?.let(UnifiedAuditEngine::expandToBodyBounds)
-            return PipelineResult(
-                decision = baseDecision.copy(
-                    forceBlur = true,
-                    isInstantPreBlur = true,
-                    effectiveMode = BlurMode.BODY,
-                    blurBox = forcedBodyBox
-                ),
-                femaleSimilarity = max(femaleSim, 0.95f),
-                maleSimilarity = minOf(maleSim, 0.10f),
-                robustnessScore = robustness
-            )
-        }
-
-        val cappedAudio = config.audioWeightCap.coerceIn(0f, UnifiedAuditEngine.MAX_AUDIO_WEIGHT_AMBIGUOUS)
-        val browFemaleAdjustment = ((0.5f - browDensityHint.coerceIn(0f, 1f)) * 0.08f)
-        val adjustedFemaleProb = (
-            baseDecision.femaleProbability * 0.65f +
-                femaleSim * 0.35f +
-                browFemaleAdjustment +
-                if (input.secondaryFemaleAudio) cappedAudio * 0.05f else 0f
-            ).coerceIn(0f, 1f)
-
-        val adjustedMaleProb = (
-            baseDecision.maleProbability * 0.65f +
-                maleSim * 0.35f -
-                browFemaleAdjustment +
-                if (input.secondaryMaleAudio && input.beardMustacheScore >= 0.25f) cappedAudio * 0.04f else 0f
-            ).coerceIn(0f, 1f)
-
-        val refinedSex = when {
-            input.beardMustacheScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK &&
-                adjustedMaleProb >= config.maleEmbeddingThreshold -> DetectedSex.MALE
-            adjustedFemaleProb - adjustedMaleProb >= 0.08f &&
-                adjustedFemaleProb >= config.femaleEmbeddingThreshold -> DetectedSex.FEMALE
-            adjustedMaleProb - adjustedFemaleProb >= 0.12f &&
-                adjustedMaleProb >= config.maleEmbeddingThreshold -> DetectedSex.MALE
-            else -> DetectedSex.UNCERTAIN
-        }
-
-        val refinedDecision = if (refinedSex == DetectedSex.UNCERTAIN) {
-            val box = resolveBox(config.selectedMode, input.faceBox, input.bodyBox)
-            baseDecision.copy(
-                sex = DetectedSex.UNCERTAIN,
-                forceBlur = true,
-                isInstantPreBlur = true,
-                blurBox = box,
-                reason = "PIPELINE_PRE_BLUR_UNCERTAIN"
-            )
-        } else {
-            val matches = when (config.selectedGender) {
-                TargetGender.WOMEN -> refinedSex == DetectedSex.FEMALE
-                TargetGender.MEN -> refinedSex == DetectedSex.MALE
-            }
-            val mode = if (input.isRevealingClothing && refinedSex == DetectedSex.FEMALE) {
-                BlurMode.BODY
-            } else {
-                config.selectedMode
-            }
-            baseDecision.copy(
-                sex = refinedSex,
-                confidence = if (refinedSex == DetectedSex.FEMALE) adjustedFemaleProb else adjustedMaleProb,
-                femaleProbability = adjustedFemaleProb,
-                maleProbability = adjustedMaleProb,
-                forceBlur = matches,
-                isInstantPreBlur = false,
-                effectiveMode = mode,
-                blurBox = if (matches) resolveBox(mode, input.faceBox, input.bodyBox) else null,
-                reason = if (matches) "PIPELINE_MATCH" else "PIPELINE_EXCLUDED"
-            )
-        }
-
-        return PipelineResult(
-            decision = refinedDecision,
-            femaleSimilarity = femaleSim,
-            maleSimilarity = maleSim,
-            robustnessScore = robustness
-        )
-    }
-
-    private fun resolveBox(mode: BlurMode, faceBox: RectF?, bodyBox: RectF?): RectF? = when (mode) {
-        BlurMode.BODY -> bodyBox ?: faceBox?.let(UnifiedAuditEngine::expandToBodyBounds)
-        BlurMode.FACE, BlurMode.EYES -> faceBox ?: bodyBox
     }
 }
