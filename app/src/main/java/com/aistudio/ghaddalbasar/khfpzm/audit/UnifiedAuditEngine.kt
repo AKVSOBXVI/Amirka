@@ -2,6 +2,7 @@ package com.aistudio.ghaddalbasar.khfpzm.audit
 
 import android.graphics.PointF
 import android.graphics.RectF
+import android.util.Log
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.hypot
@@ -305,6 +306,10 @@ class UnifiedAuditEngine(
         while (iterator.hasNext()) {
             val target = iterator.next().value
             if (!seenIds.contains(target.trackId) && (nowMs - target.lastSeenMs) > gracePeriodMs) {
+                logAudit(
+                    "UnifiedAuditEngine",
+                    "HOLD_EXPIRED trackId=${target.trackId} selectedCategory=$selectedGender ageMs=${nowMs - target.lastSeenMs}"
+                )
                 iterator.remove()
             }
         }
@@ -363,6 +368,12 @@ class UnifiedAuditEngine(
 
         private const val STRONG_MALE_THRESHOLD = 0.68f
         private const val STRONG_FEMALE_THRESHOLD = 0.60f
+
+        internal fun logAudit(tag: String, message: String) {
+            runCatching { Log.d(tag, message) }
+        }
+
+        private fun formatConf(value: Float): String = ((value * 100f).toInt() / 100f).toString()
 
         fun acceptThresholdFor(selectedGender: TargetGender): Float = when (selectedGender) {
             TargetGender.WOMEN -> WOMEN_ACCEPT_THRESHOLD
@@ -723,9 +734,14 @@ class UnifiedAuditEngine(
                     hasFace = input.faceBox != null
                 )
             ) {
+                val conf = max(femaleSignals, 0.96f)
+                logAudit(
+                    "UnifiedAuditEngine",
+                    "OVERRIDE_LINGERIE_BODY trackId=${input.trackId} selectedCategory=$selectedGender label=FEMALE confidence=${formatConf(conf)} mode=BODY"
+                )
                 return AuditFeatureDecision(
                     sex = DetectedSex.FEMALE,
-                    confidence = max(femaleSignals, 0.96f),
+                    confidence = conf,
                     femaleProbability = max(femaleProb, 0.96f),
                     maleProbability = min(maleProb, 0.04f),
                     isFemaleLingerieOverride = true,
@@ -741,8 +757,14 @@ class UnifiedAuditEngine(
             }
 
             val hasExplicitBeard = input.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK
+            val clearCleanFemaleMatch = selectedGender == TargetGender.WOMEN &&
+                !hasExplicitBeard &&
+                input.beardMustacheScore < 0.30f &&
+                femaleSignals >= 0.50f &&
+                femaleSignals > maleSignals + 0.04f
             val detectedSex = when {
                 hasExplicitBeard && maleSignals >= 0.58f && input.femaleVisualScore < 0.78f -> DetectedSex.MALE
+                clearCleanFemaleMatch -> DetectedSex.FEMALE
                 maleSignals - femaleSignals >= 0.15f && maleSignals >= STRONG_MALE_THRESHOLD -> DetectedSex.MALE
                 femaleSignals - maleSignals >= 0.11f && femaleSignals >= STRONG_FEMALE_THRESHOLD -> DetectedSex.FEMALE
                 else -> DetectedSex.UNCERTAIN
@@ -756,9 +778,14 @@ class UnifiedAuditEngine(
                 } else {
                     selectedMode
                 }
+                val conf = max(femaleSignals, maleSignals)
+                logAudit(
+                    "UnifiedAuditEngine",
+                    "PROVISIONAL_PRE_BLUR trackId=${input.trackId} selectedCategory=$selectedGender label=UNCERTAIN confidence=${formatConf(conf)} mode=$effectiveMode"
+                )
                 return AuditFeatureDecision(
                     sex = DetectedSex.UNCERTAIN,
-                    confidence = max(femaleSignals, maleSignals),
+                    confidence = conf,
                     femaleProbability = femaleProb,
                     maleProbability = maleProb,
                     isFemaleLingerieOverride = false,
@@ -783,10 +810,15 @@ class UnifiedAuditEngine(
                 selectedMode == BlurMode.FACE && input.faceBox == null && input.bodyBox != null -> BlurMode.BODY
                 else -> selectedMode
             }
+            val conf = if (detectedSex == DetectedSex.FEMALE) femaleSignals else maleSignals
+            logAudit(
+                "UnifiedAuditEngine",
+                "DECISION trackId=${input.trackId} selectedCategory=$selectedGender label=$detectedSex confidence=${formatConf(conf)} forceBlur=$matchesSelection mode=$effectiveMode"
+            )
 
             return AuditFeatureDecision(
                 sex = detectedSex,
-                confidence = if (detectedSex == DetectedSex.FEMALE) femaleSignals else maleSignals,
+                confidence = conf,
                 femaleProbability = femaleProb,
                 maleProbability = maleProb,
                 isFemaleLingerieOverride = false,

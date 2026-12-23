@@ -1017,8 +1017,8 @@ class PersonDetectorEngine(
                                         )
                                         abs(totalBias) > 0.001f || abs(avFusion.appliedBoostDelta) > 0.001f -> {
                                             val calibratedGender = when {
-                                                !rawPrediction.viewsConsistent && calibratedConf in 0.28f..0.72f -> DetectedGender.UNKNOWN
-                                                calibratedConf >= 0.64f -> DetectedGender.FEMALE
+                                                !rawPrediction.viewsConsistent && calibratedConf in 0.28f..0.61f -> DetectedGender.UNKNOWN
+                                                calibratedConf >= 0.62f -> DetectedGender.FEMALE
                                                 calibratedConf <= 0.36f -> DetectedGender.MALE
                                                 else -> DetectedGender.UNKNOWN
                                             }
@@ -1216,8 +1216,15 @@ class PersonDetectorEngine(
                         )
                     )
                 } else {
+                    val isCloseUpFace = normRect.width() >= 0.30f ||
+                        normRect.height() >= 0.32f ||
+                        (normRect.width() * normRect.height()) >= 0.11f
+                    val isCloseUpWomenImmediateMatch = personFilter == PersonFilter.WOMEN_ONLY &&
+                        isCloseUpFace &&
+                        regionBeardScore < 0.30f &&
+                        resolvedRegion.femaleConfidence >= 0.50f
                     val accepted = if (streamMode) {
-                        shouldAcceptStreamTarget(
+                        isCloseUpWomenImmediateMatch || shouldAcceptStreamTarget(
                             region = resolvedRegion,
                             genderState = nextGenderState,
                             personFilter = personFilter,
@@ -1225,7 +1232,11 @@ class PersonDetectorEngine(
                             confidenceThreshold = confidenceThreshold
                         )
                     } else {
-                        val singleFemMin = (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
+                        val singleFemMin = if (isCloseUpFace && regionBeardScore < 0.30f) {
+                            0.50f
+                        } else {
+                            (minFemConf - 0.14f).coerceIn(0.56f, 0.68f)
+                        }
                         val singleMaleMax = (maxFemForMale + 0.08f).coerceIn(0.30f, 0.36f)
                         val isSingleImageConfident = when (personFilter) {
                             PersonFilter.WOMEN_ONLY -> resolvedRegion.femaleConfidence >= singleFemMin
@@ -1239,6 +1250,10 @@ class PersonDetectorEngine(
                                 maxFemaleConfidenceForMale = singleMaleMax
                             ) != DetectedGender.UNKNOWN
                     }
+                    UnifiedAuditEngine.logAudit(
+                        "PersonDetectorEngine",
+                        "personFilter=$personFilter selectedCategory=$personFilter trackId=${trackingId ?: -1} label=${resolvedRegion.gender} confidence=${((resolvedRegion.femaleConfidence * 100f).toInt() / 100f)} beard=${((regionBeardScore * 100f).toInt() / 100f)} closeUp=$isCloseUpFace accepted=$accepted"
+                    )
                     if (accepted) {
                         val effectiveAcceptedConf = when (personFilter) {
                             PersonFilter.WOMEN_ONLY -> maxOf(resolvedRegion.femaleConfidence, minFemConf)
@@ -1347,13 +1362,23 @@ class PersonDetectorEngine(
                             DetectedGender.UNKNOWN -> false
                         }
 
+                        val isCloseUpFaceFallback = normRect.width() >= 0.30f ||
+                            normRect.height() >= 0.32f ||
+                            (normRect.width() * normRect.height()) >= 0.11f
+                        val isCloseUpWomenPreBlur = personFilter == PersonFilter.WOMEN_ONLY &&
+                            isCloseUpFaceFallback &&
+                            !confirmedOppositeGender &&
+                            regionBeardScore < 0.38f &&
+                            resolvedRegion.femaleConfidence >= 0.34f
                         if ((lockedIdentityIntact && !oppositeMajorityConfirmed) ||
                             (matchesTrackMomentum && (resolvedRegion.gender == expectedTargetGender || preserveTransientBlurLock)) ||
-                            provisionalNewTargetMatch
+                            provisionalNewTargetMatch ||
+                            isCloseUpWomenPreBlur
                         ) {
                             val isStrictlyLocked = (lockedIdentityIntact && !oppositeMajorityConfirmed) ||
                                 matchesTrackMomentum ||
-                                isHardLockedCandidate
+                                isHardLockedCandidate ||
+                                isCloseUpWomenPreBlur
                             val acceptedProvisionalOrLocked = resolvedRegion.copy(
                                 gender = expectedTargetGender,
                                 femaleConfidence = when (expectedTargetGender) {
@@ -1388,7 +1413,8 @@ class PersonDetectorEngine(
                                 } else {
                                     acceptedRegions.add(acceptedProvisionalOrLocked)
                                 }
-                            } else if (isStrictlyLocked) {
+                            } else {
+                                // Emit provisional/Pre-Blur match immediately so close-up faces never flash unblurred.
                                 acceptedRegions.add(acceptedProvisionalOrLocked)
                             }
                             if (isUnclearVerifiedFemale && personFilter == PersonFilter.WOMEN_ONLY) {
@@ -2159,6 +2185,10 @@ class PersonDetectorEngine(
                 browProminenceMaleHint = cropStats.browProminenceMaleHint
             )
             if (auditDecision.isFemaleLingerieOverride) {
+                UnifiedAuditEngine.logAudit(
+                    "PersonDetectorEngine",
+                    "OVERRIDE_LINGERIE_BODY personFilter=$personFilter selectedCategory=$personFilter trackId=${tid ?: -1} label=FEMALE confidence=${((maxOf(quickConf, auditDecision.confidence) * 100f).toInt() / 100f)}"
+                )
                 provisionalAccepted.add(
                     baseRegion.copy(
                         bounds = estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH),
@@ -2171,6 +2201,10 @@ class PersonDetectorEngine(
                     )
                 )
             } else if (auditDecision.forceBlur) {
+                UnifiedAuditEngine.logAudit(
+                    "PersonDetectorEngine",
+                    "PROVISIONAL_PRE_BLUR personFilter=$personFilter selectedCategory=$personFilter trackId=${tid ?: -1} label=${auditDecision.sex} confidence=${((auditDecision.confidence * 100f).toInt() / 100f)}"
+                )
                 provisionalAccepted.add(
                     baseRegion.copy(
                         gender = expectedGender,
@@ -2927,7 +2961,10 @@ class PersonDetectorEngine(
         val faceSize = max(region.bounds.width(), region.bounds.height())
         if (faceSize < MIN_FACE_CROP_SIZE_PX) return null
 
-        val cropSize = (faceSize * contextScale).roundToInt().coerceIn(24, max(bw, bh))
+        val minFrameSide = min(bw, bh).coerceAtLeast(24)
+        val isCloseUpFace = faceSize >= minFrameSide * 0.55f
+        val effectiveContextScale = if (isCloseUpFace) contextScale.coerceAtMost(1.06f) else contextScale
+        val cropSize = (faceSize * effectiveContextScale).roundToInt().coerceIn(24, if (isCloseUpFace) minFrameSide else max(bw, bh))
         val outSize = cropSize.coerceIn(64, 256)
         val out = Bitmap.createBitmap(outSize, outSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)

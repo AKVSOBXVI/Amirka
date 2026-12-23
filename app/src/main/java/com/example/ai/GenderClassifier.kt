@@ -297,14 +297,16 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
                 // Young children/boys frequently produce borderline/inconsistent adult gender scores
                 // when facial texture is uniformly smooth and free of adult jawline/stubble contrast.
+                // Never flag a clear adult female (>= 0.63f) as juvenile solely due to smooth close-up skin.
                 val likelyJuvenileFace = detailReport.isLikelyJuvenileTexture &&
-                    (hasScaleDisagreement || femaleProb in 0.18f..0.82f)
+                    femaleProb in 0.18f..0.62f &&
+                    (hasScaleDisagreement || femaleProb in 0.22f..0.58f)
                 val gender = when {
-                    likelyJuvenileFace && femaleProb in 0.16f..0.84f -> DetectedGender.UNKNOWN
-                    hasScaleDisagreement && femaleProb in 0.26f..0.76f -> DetectedGender.UNKNOWN
-                    highScrutiny && (!detailReport.detailQualityOk || detailReport.lightingSkewed) && femaleProb in 0.28f..0.78f ->
+                    likelyJuvenileFace && femaleProb in 0.18f..0.62f -> DetectedGender.UNKNOWN
+                    hasScaleDisagreement && femaleProb in 0.28f..0.62f -> DetectedGender.UNKNOWN
+                    highScrutiny && (!detailReport.detailQualityOk || detailReport.lightingSkewed) && femaleProb in 0.28f..0.62f ->
                         DetectedGender.UNKNOWN
-                    femaleProb >= 0.64f -> DetectedGender.FEMALE
+                    femaleProb >= 0.62f -> DetectedGender.FEMALE
                     femaleProb <= 0.36f -> DetectedGender.MALE
                     else -> DetectedGender.UNKNOWN
                 }
