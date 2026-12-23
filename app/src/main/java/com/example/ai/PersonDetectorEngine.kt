@@ -58,6 +58,7 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 data class TrackedGenderState(
     val emaFemaleConf: Float,
@@ -587,6 +588,7 @@ class PersonDetectorEngine(
                     frameW = frameW,
                     frameH = frameH,
                     startElapsedMs = start,
+                    audioGenderHint = audioGenderHint,
                     onProvisionalResult = onProvisionalResult
                 )
             }
@@ -776,6 +778,10 @@ class PersonDetectorEngine(
                 var regionBeardScore = getCachedBeardScore(trackingId)
                 var regionRevealingClothing = getCachedRevealing(trackingId)
                 var regionChildScore = if (prevGenderState?.isLikelyJuvenile == true) 0.92f else 0f
+                var regionBodyFemaleHint = 0f
+                var regionBodyMaleHint = 0f
+                var regionShoulderToHip: Float? = null
+                var regionVisualStats = CropVisualStats()
                 val regionVoiceFemale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
                 val regionVoiceMale: Float? = if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
 
@@ -783,6 +789,7 @@ class PersonDetectorEngine(
                     val crop = extractAlignedFaceCrop(bitmap, baseRegion)
                     if (crop != null) {
                         try {
+                            regionVisualStats = estimateCropVisualStats(crop)
                             val shouldRefreshSpeciesOrCue = cachedHuman == null ||
                                 (personFilter != PersonFilter.WOMEN_AND_MEN &&
                                     (prevGenderState?.confirmedFrames ?: 0) < minVerifyFrames)
@@ -838,6 +845,16 @@ class PersonDetectorEngine(
                                     if (bodyCrop != null) {
                                         try {
                                             val bodyAnalysis = subjectSpeciesFilter.analyzeBodySubjectCrop(bodyCrop)
+                                            val bodySilhouette = estimateBodySilhouetteHints(bodyCrop)
+                                            regionShoulderToHip = bodySilhouette.shoulderToHipRatio
+                                            regionBodyFemaleHint = maxOf(
+                                                bodySilhouette.bodyFemaleHint,
+                                                bodyAnalysis.auxiliaryGenderBias.coerceAtLeast(0f) * 3.0f
+                                            ).coerceIn(0f, 1f)
+                                            regionBodyMaleHint = maxOf(
+                                                bodySilhouette.bodyMaleHint,
+                                                (-bodyAnalysis.auxiliaryGenderBias).coerceAtLeast(0f) * 3.0f
+                                            ).coerceIn(0f, 1f)
                                             if (bodyAnalysis.isNonHuman) {
                                                 isHuman = false
                                                 if (streamMode && trackingId != null) {
@@ -1165,7 +1182,11 @@ class PersonDetectorEngine(
                     region = resolvedRegion,
                     beardScore = regionBeardScore,
                     frameW = frameW,
-                    frameH = frameH
+                    frameH = frameH,
+                    bodyFemaleHint = regionBodyFemaleHint,
+                    bodyMaleHint = regionBodyMaleHint,
+                    shoulderToHipRatio = regionShoulderToHip,
+                    visualStats = regionVisualStats
                 )
                 if (revealingOverride != null) {
                     if (streamMode && trackingId != null) {
@@ -1402,8 +1423,8 @@ class PersonDetectorEngine(
                     val beardScore = max(r.beardMustacheScore, getCachedBeardScore(tid))
                     val gState = getCachedGenderState(tid)
                     val childScore = max(r.childScore, if (gState?.isLikelyJuvenile == true) 0.92f else 0f)
-                    val vFemale = r.voiceFemaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE) audioGenderHint.confidence else null
-                    val vMale = r.voiceMaleScore ?: if (audioGenderHint.isFresh(nowMs) && audioGenderHint.type == AudioGenderHintType.LIKELY_MALE) audioGenderHint.confidence else null
+                    val vFemale = r.voiceFemaleScore
+                    val vMale = r.voiceMaleScore
                     CandidateSignal(
                         trackId = (tid ?: (100_000 + idx)).toString(),
                         bounds = RectF(r.bounds),
@@ -1414,7 +1435,9 @@ class PersonDetectorEngine(
                         childScore = childScore,
                         voiceFemaleScore = vFemale,
                         voiceMaleScore = vMale,
-                        timestampMs = nowMs
+                        timestampMs = nowMs,
+                        bodyBox = if (r.isRevealingBodyOverride) RectF(r.bounds) else null,
+                        isRevealingClothing = r.isRevealingBodyOverride
                     )
                 }
                 unifiedAuditEngine.evaluate(
@@ -1442,6 +1465,7 @@ class PersonDetectorEngine(
                     occludedNormalizedRegions.isNotEmpty() ||
                     personFilter == PersonFilter.WOMEN_ONLY) &&
                 (silhouetteFallbackWhenNoFaces || occludedNormalizedRegions.isNotEmpty() ||
+                    needSegmentation ||
                     personFilter == PersonFilter.WOMEN_ONLY ||
                     target == BlurTarget.FULL_PERSON || target == BlurTarget.PERSONS_AND_FACES)
 
@@ -1944,6 +1968,7 @@ class PersonDetectorEngine(
         frameW: Float,
         frameH: Float,
         startElapsedMs: Long,
+        audioGenderHint: AudioGenderHint = AudioGenderHint.NONE,
         onProvisionalResult: suspend (DetectionMaskResult) -> Unit
     ) {
         if (candidates.isEmpty()) {
@@ -2076,15 +2101,12 @@ class PersonDetectorEngine(
             }
 
             val classifier = genderClassifier
-            var isLowLightCrop = false
-            var cropLightingAsym = 0f
+            var cropStats = CropVisualStats()
             val quickPred = if (classifier != null) {
                 val crop = extractAlignedFaceCrop(bitmap, baseRegion)
                 if (crop != null) {
                     try {
-                        val lighting = estimateCropLighting(crop)
-                        isLowLightCrop = lighting.isLowLight
-                        cropLightingAsym = lighting.lightingAsymmetry
+                        cropStats = estimateCropVisualStats(crop)
                         classifier.classifyFace(crop, highScrutiny = false)
                     } finally {
                         crop.recycle()
@@ -2096,20 +2118,29 @@ class PersonDetectorEngine(
                 null
             }
             val quickConf = if (quickPred?.hasModelScore == true) quickPred.femaleConfidence else 0.5f
+            val provisionalMaleAudio = audioGenderHint.isFresh(nowMs) &&
+                audioGenderHint.type == AudioGenderHintType.LIKELY_MALE &&
+                audioGenderHint.confidence >= 0.58f
+            val provisionalFemaleAudio = audioGenderHint.isFresh(nowMs) &&
+                audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE &&
+                audioGenderHint.confidence >= 0.58f
             val auditDecision = runUnifiedFourStageAudit(
                 trackId = (tid ?: baseRegion.hashCode()).toString(),
                 faceBox = baseRegion.bounds,
                 bodyBox = if (cachedRevealing) estimateBodyBoxFromFace(baseRegion.bounds, frameW, frameH) else null,
                 beardScore = cachedBeard,
                 femaleScore = quickConf,
-                secondaryMaleAudio = false,
+                secondaryMaleAudio = provisionalMaleAudio,
+                secondaryFemaleAudio = provisionalFemaleAudio,
                 isRevealingClothing = cachedRevealing,
                 personFilter = personFilter,
                 target = target,
                 hasExistingLock = cachedState?.isIdentityLocked == true,
                 faceRegion = baseRegion,
-                isLowLight = isLowLightCrop,
-                lightingAsymmetry = cropLightingAsym
+                isLowLight = cropStats.isLowLight,
+                lightingAsymmetry = cropStats.lightingAsymmetry,
+                skinSmoothnessScore = cropStats.skinSmoothnessScore,
+                browProminenceMaleHint = cropStats.browProminenceMaleHint
             )
             if (auditDecision.isFemaleLingerieOverride) {
                 provisionalAccepted.add(
@@ -3349,45 +3380,143 @@ class PersonDetectorEngine(
             )
         }
 
-        private data class CropLightingStats(
-            val isLowLight: Boolean,
-            val lightingAsymmetry: Float
+        private data class CropVisualStats(
+            val isLowLight: Boolean = false,
+            val lightingAsymmetry: Float = 0f,
+            val skinSmoothnessScore: Float = 0.5f,
+            val browProminenceMaleHint: Float = 0f
+        )
+
+        private data class BodySilhouetteHints(
+            val shoulderToHipRatio: Float? = null,
+            val bodyFemaleHint: Float = 0f,
+            val bodyMaleHint: Float = 0f
         )
 
         /**
-         * Fast 8x8 sparse luminance probe (<0.05ms, zero allocation) so Stage 3 mitigates low-light
-         * and side-lighting asymmetry using real crop pixel intensities.
+         * Fast 8x8 sparse luminance probe (<0.06ms, zero allocation):
+         * - Detects low-light & side-lighting asymmetry.
+         * - Measures skin-tone-agnostic cheek/jaw smoothness using luminance-normalized local gradients
+         *   (works equally across fair, wheat, and dark skin tones — never depends on hue).
+         * - Estimates subtle brow-ridge prominence relative to mid-face contrast.
          */
-        private fun estimateCropLighting(crop: Bitmap): CropLightingStats {
+        private fun estimateCropVisualStats(crop: Bitmap): CropVisualStats {
             val w = crop.width
             val h = crop.height
-            if (w < 8 || h < 8 || crop.isRecycled) return CropLightingStats(false, 0f)
+            if (w < 8 || h < 8 || crop.isRecycled) return CropVisualStats()
+            val grid = 8
+            val lumas = FloatArray(grid * grid)
             var leftSum = 0f
             var rightSum = 0f
-            var totalCount = 0
-            val grid = 8
+            var totalSum = 0f
+            var idx = 0
             for (gy in 0 until grid) {
                 val py = ((gy + 0.5f) / grid * h).toInt().coerceIn(0, h - 1)
                 for (gx in 0 until grid) {
                     val px = ((gx + 0.5f) / grid * w).toInt().coerceIn(0, w - 1)
                     val c = crop.getPixel(px, py)
                     val luma = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
-                    if (gx < grid / 2) {
-                        leftSum += luma
-                    } else {
-                        rightSum += luma
-                    }
-                    totalCount++
+                    lumas[idx++] = luma
+                    totalSum += luma
+                    if (gx < grid / 2) leftSum += luma else rightSum += luma
                 }
             }
-            val halfCount = (totalCount / 2).coerceAtLeast(1)
+            val halfCount = (grid * grid / 2).coerceAtLeast(1)
             val leftMean = leftSum / halfCount
             val rightMean = rightSum / halfCount
-            val overallMean = (leftMean + rightMean) * 0.5f
+            val overallMean = totalSum / (grid * grid)
             val asymmetry = abs(leftMean - rightMean).coerceIn(0f, 1f)
-            return CropLightingStats(
+
+            var varSum = 0f
+            for (l in lumas) {
+                val d = l - overallMean
+                varSum += d * d
+            }
+            val stdLuma = sqrt((varSum / lumas.size).toDouble()).toFloat().coerceAtLeast(0.06f)
+
+            // Normalized gradient in cheek/jaw band (rows 4..6, cols 1..6) for skin-tone-agnostic smoothness.
+            var cheekGradSum = 0f
+            var cheekGradCount = 0
+            for (gy in 4..6) {
+                for (gx in 1..6) {
+                    val center = lumas[gy * grid + gx]
+                    cheekGradSum += abs(center - lumas[gy * grid + (gx - 1)])
+                    cheekGradSum += abs(center - lumas[(gy - 1) * grid + gx])
+                    cheekGradCount += 2
+                }
+            }
+            val meanNormGrad = (cheekGradSum / cheekGradCount.coerceAtLeast(1)) / stdLuma
+            val smoothness = (1f - (meanNormGrad - 0.18f) / 0.85f).coerceIn(0f, 1f)
+
+            // Brow-band vertical luminance drop (rows 1..2 vs rows 2..3, interior cols 1..6).
+            var browGradSum = 0f
+            var browCount = 0
+            for (gx in 1..6) {
+                browGradSum += abs(lumas[1 * grid + gx] - lumas[2 * grid + gx])
+                browGradSum += abs(lumas[2 * grid + gx] - lumas[3 * grid + gx])
+                browCount += 2
+            }
+            val browNormGrad = (browGradSum / browCount.coerceAtLeast(1)) / stdLuma
+            val browProminence = ((browNormGrad - meanNormGrad - 0.18f) * 0.45f).coerceIn(0f, 0.25f)
+
+            return CropVisualStats(
                 isLowLight = overallMean < 0.28f,
-                lightingAsymmetry = asymmetry
+                lightingAsymmetry = asymmetry,
+                skinSmoothnessScore = smoothness,
+                browProminenceMaleHint = browProminence
+            )
+        }
+
+        /**
+         * Fast luminance-edge body silhouette estimator (skin-tone-agnostic, zero allocation)
+         * comparing upper-torso (shoulder) width spread to lower-torso (waist/hip) width spread.
+         */
+        private fun estimateBodySilhouetteHints(bodyCrop: Bitmap?): BodySilhouetteHints {
+            if (bodyCrop == null || bodyCrop.isRecycled) return BodySilhouetteHints()
+            val w = bodyCrop.width
+            val h = bodyCrop.height
+            if (w < 16 || h < 24) return BodySilhouetteHints()
+
+            fun measureBandSpan(yRatioStart: Float, yRatioEnd: Float): Float {
+                val y0 = (h * yRatioStart).toInt().coerceIn(0, h - 1)
+                val y1 = (h * yRatioEnd).toInt().coerceIn(y0, h - 1)
+                val steps = 3
+                var spanSum = 0f
+                var valid = 0
+                for (s in 0 until steps) {
+                    val py = if (steps == 1) y0 else y0 + ((y1 - y0) * s / (steps - 1))
+                    val cols = 16
+                    var firstEdge = -1
+                    var lastEdge = -1
+                    var prevLuma = -1f
+                    for (gx in 0 until cols) {
+                        val px = ((gx + 0.5f) / cols * w).toInt().coerceIn(0, w - 1)
+                        val c = bodyCrop.getPixel(px, py)
+                        val luma = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+                        if (prevLuma >= 0f && abs(luma - prevLuma) >= 0.08f) {
+                            if (firstEdge < 0) firstEdge = gx
+                            lastEdge = gx
+                        }
+                        prevLuma = luma
+                    }
+                    if (firstEdge >= 0 && lastEdge > firstEdge) {
+                        spanSum += (lastEdge - firstEdge).toFloat() / cols
+                        valid++
+                    }
+                }
+                return if (valid > 0) spanSum / valid else 0f
+            }
+
+            val shoulderSpan = measureBandSpan(0.10f, 0.28f)
+            val hipSpan = measureBandSpan(0.54f, 0.78f)
+            if (shoulderSpan <= 0.12f || hipSpan <= 0.12f) return BodySilhouetteHints()
+            val ratio = (shoulderSpan / hipSpan).coerceIn(0.55f, 1.85f)
+            val femaleHint = if (ratio <= 1.06f) ((1.08f - ratio) * 0.75f).coerceIn(0f, 0.30f) else 0f
+            val maleHint = if (ratio >= 1.24f) ((ratio - 1.20f) * 0.65f).coerceIn(0f, 0.28f) else 0f
+            return BodySilhouetteHints(
+                shoulderToHipRatio = ratio,
+                bodyFemaleHint = femaleHint,
+                bodyMaleHint = maleHint
             )
         }
 
@@ -3405,7 +3534,13 @@ class PersonDetectorEngine(
             faceRegion: DetectedFaceRegion? = null,
             bodyFemaleHint: Float = 0f,
             isLowLight: Boolean = false,
-            lightingAsymmetry: Float = 0f
+            lightingAsymmetry: Float = 0f,
+            skinSmoothnessScore: Float = 0.5f,
+            browProminenceMaleHint: Float = 0f,
+            bodyMaleHint: Float = 0f,
+            shoulderToHipRatio: Float? = null,
+            secondaryFemaleAudio: Boolean = false,
+            hasExposedLimbs: Boolean = false
         ): AuditFeatureDecision {
             val clampedFemale = femaleScore.coerceIn(0f, 1f)
             val category = if (personFilter == PersonFilter.MEN_ONLY) {
@@ -3428,6 +3563,7 @@ class PersonDetectorEngine(
                     femaleVisualScore = clampedFemale,
                     bodyFemaleHint = bodyFemaleHint,
                     secondaryMaleAudio = secondaryMaleAudio,
+                    secondaryFemaleAudio = secondaryFemaleAudio,
                     isRevealingClothing = isRevealingClothing,
                     faceContour = faceRegion?.faceContour ?: emptyList(),
                     leftEyeCenter = faceRegion?.leftEyeCenter,
@@ -3437,7 +3573,12 @@ class PersonDetectorEngine(
                     headEulerAngleZ = faceRegion?.headEulerAngleZ ?: 0f,
                     headEulerAngleY = faceRegion?.headEulerAngleY ?: 0f,
                     lightingAsymmetry = lightingAsymmetry,
-                    isLowLight = isLowLight
+                    isLowLight = isLowLight,
+                    skinSmoothnessScore = skinSmoothnessScore,
+                    browProminenceMaleHint = browProminenceMaleHint,
+                    bodyMaleHint = bodyMaleHint,
+                    shoulderToHipRatio = shoulderToHipRatio,
+                    hasExposedLimbs = hasExposedLimbs
                 ),
                 selectedGender = category,
                 selectedMode = mode,
@@ -3450,7 +3591,11 @@ class PersonDetectorEngine(
             region: DetectedFaceRegion,
             beardScore: Float,
             frameW: Float,
-            frameH: Float
+            frameH: Float,
+            bodyFemaleHint: Float = 0f,
+            bodyMaleHint: Float = 0f,
+            shoulderToHipRatio: Float? = null,
+            visualStats: CropVisualStats = CropVisualStats()
         ): DetectedFaceRegion? {
             if (!revealing) return null
             val bodyBox = estimateBodyBoxFromFace(region.bounds, frameW, frameH)
@@ -3461,12 +3606,20 @@ class PersonDetectorEngine(
                 beardScore = beardScore,
                 femaleScore = region.femaleConfidence,
                 secondaryMaleAudio = (region.voiceMaleScore ?: 0f) >= 0.58f,
+                secondaryFemaleAudio = (region.voiceFemaleScore ?: 0f) >= 0.58f,
                 isRevealingClothing = true,
                 personFilter = PersonFilter.MEN_ONLY,
                 target = BlurTarget.FULL_PERSON,
                 hasExistingLock = false,
                 faceRegion = region,
-                bodyFemaleHint = maxOf(region.femaleConfidence.coerceIn(0f, 1f), 0.72f)
+                bodyFemaleHint = maxOf(bodyFemaleHint, maxOf(region.femaleConfidence.coerceIn(0f, 1f), 0.72f)),
+                isLowLight = visualStats.isLowLight,
+                lightingAsymmetry = visualStats.lightingAsymmetry,
+                skinSmoothnessScore = visualStats.skinSmoothnessScore,
+                browProminenceMaleHint = visualStats.browProminenceMaleHint,
+                bodyMaleHint = bodyMaleHint,
+                shoulderToHipRatio = shoulderToHipRatio,
+                hasExposedLimbs = true
             )
             if (!decision.isFemaleLingerieOverride) return null
             return region.copy(

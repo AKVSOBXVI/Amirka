@@ -110,7 +110,12 @@ data class AuditFeatureInput(
     val isLowLight: Boolean = false,
     val hasGlassesHint: Boolean = false,
     val isExpressionShifted: Boolean = false,
-    val ageMaturityHint: Float = 0.5f
+    val ageMaturityHint: Float = 0.5f,
+    val skinSmoothnessScore: Float = 0.5f,
+    val browProminenceMaleHint: Float = 0f,
+    val bodyMaleHint: Float = 0f,
+    val shoulderToHipRatio: Float? = null,
+    val hasExposedLimbs: Boolean = false
 )
 
 data class AuditFeatureDecision(
@@ -522,21 +527,62 @@ class UnifiedAuditEngine(
             val landmarkFemaleWeighted = landmarks.landmarkFemaleHint * visualReliability * eyeNoiseDamp
             val combinedJawMale = max(input.jawlineMaleHint.coerceIn(0f, 1f), landmarks.jawlineMaleHint)
 
+            // Skin-tone-agnostic smoothness: normalized luminance gradient only (fair, wheat, and dark skin equal).
+            val clampedSmoothness = input.skinSmoothnessScore.coerceIn(0f, 1f)
+            val smoothFemaleHint = if (input.beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK && clampedSmoothness >= 0.62f) {
+                ((clampedSmoothness - 0.60f) * 0.22f).coerceIn(0f, 0.09f) * visualReliability
+            } else {
+                0f
+            }
+            val roughMaleHint = if (clampedSmoothness <= 0.38f) {
+                ((0.40f - clampedSmoothness) * 0.16f).coerceIn(0f, 0.07f) * visualReliability
+            } else {
+                0f
+            }
+
+            // Body silhouette proportions (shoulder-to-hip ratio when body/pose crop is available).
+            val shr = input.shoulderToHipRatio
+            val silhouetteFemaleHint = when {
+                shr != null && shr in 0.55f..1.08f -> ((1.10f - shr) * 0.24f).coerceIn(0f, 0.10f)
+                else -> 0f
+            }
+            val silhouetteMaleHint = when {
+                shr != null && shr >= 1.22f -> ((shr - 1.20f) * 0.22f).coerceIn(0f, 0.10f)
+                else -> 0f
+            }
+            val totalBodyFemaleHint = (input.bodyFemaleHint.coerceIn(0f, 1f) + silhouetteFemaleHint).coerceIn(0f, 1f)
+            val totalBodyMaleHint = (input.bodyMaleHint.coerceIn(0f, 1f) + silhouetteMaleHint).coerceIn(0f, 1f)
+            val browMaleWeighted = input.browProminenceMaleHint.coerceIn(0f, 0.35f) * visualReliability
+
+            // Secondary audio is strictly limited to ambiguous, occluded, low-light, or angled cases.
+            val isAmbiguousForAudio = input.isLowLight ||
+                input.hasGlassesHint ||
+                alignment.alignmentQuality < 0.72f ||
+                abs(input.headEulerAngleY) >= 20f ||
+                input.femaleVisualScore in 0.32f..0.64f ||
+                input.maleVisualScore in 0.32f..0.64f
+
             val femaleScore = computeFemaleFeatureScore(
                 baseFemaleScore = input.femaleVisualScore,
                 beardMustacheScore = input.beardMustacheScore,
-                bodyFemaleHint = input.bodyFemaleHint,
+                bodyFemaleHint = totalBodyFemaleHint,
                 landmarkFemaleHint = landmarkFemaleWeighted,
+                skinSmoothFemaleHint = smoothFemaleHint,
+                secondaryFemaleAudio = input.secondaryFemaleAudio && isAmbiguousForAudio,
+                rawMaleVisual = input.maleVisualScore,
                 isRevealingClothing = input.isRevealingClothing
             )
             val maleScore = computeMaleFeatureScore(
                 baseMaleScore = input.maleVisualScore,
                 beardMustacheScore = input.beardMustacheScore,
                 jawlineMaleHint = combinedJawMale * visualReliability,
-                secondaryMaleAudio = input.secondaryMaleAudio,
+                browMaleHint = browMaleWeighted + roughMaleHint,
+                bodyMaleHint = totalBodyMaleHint,
+                secondaryMaleAudio = input.secondaryMaleAudio && isAmbiguousForAudio,
                 rawFemaleVisual = input.femaleVisualScore
             )
 
+            val normalizedShr = ((shr ?: 1.12f) / 2f).coerceIn(0f, 1f)
             val rawVec = floatArrayOf(
                 input.femaleVisualScore.coerceIn(0f, 1f),
                 input.maleVisualScore.coerceIn(0f, 1f),
@@ -548,9 +594,13 @@ class UnifiedAuditEngine(
                 landmarks.browClearanceRatio,
                 landmarks.noseToChinRatio,
                 landmarks.faceAspectRatio,
-                input.bodyFemaleHint.coerceIn(0f, 1f),
+                totalBodyFemaleHint,
+                totalBodyMaleHint,
                 combinedJawMale,
                 landmarkFemaleWeighted,
+                clampedSmoothness,
+                input.browProminenceMaleHint.coerceIn(0f, 1f),
+                normalizedShr,
                 alignment.alignmentQuality,
                 visualReliability,
                 robustnessFactor
@@ -701,6 +751,9 @@ class UnifiedAuditEngine(
             beardMustacheScore: Float,
             bodyFemaleHint: Float,
             landmarkFemaleHint: Float,
+            skinSmoothFemaleHint: Float = 0f,
+            secondaryFemaleAudio: Boolean = false,
+            rawMaleVisual: Float = 0f,
             isRevealingClothing: Boolean
         ): Float {
             var score = baseFemaleScore.coerceIn(0f, 1f)
@@ -710,6 +763,13 @@ class UnifiedAuditEngine(
                 }
                 if (landmarkFemaleHint > 0f) {
                     score = (score + landmarkFemaleHint * 0.18f).coerceIn(0f, 1f)
+                }
+                if (skinSmoothFemaleHint > 0f) {
+                    score = (score + skinSmoothFemaleHint).coerceIn(0f, 1f)
+                }
+                // الصوت إشارة ثانوية مساندة فقط للحالات غير الحاسمة ولا يُسقط رجلاً واضحاً بصرياً أو ذا لحية.
+                if (secondaryFemaleAudio && rawMaleVisual < 0.55f) {
+                    score = (score + 0.08f).coerceIn(0f, 1f)
                 }
             } else {
                 score *= 0.15f
@@ -724,12 +784,20 @@ class UnifiedAuditEngine(
             baseMaleScore: Float,
             beardMustacheScore: Float,
             jawlineMaleHint: Float,
+            browMaleHint: Float = 0f,
+            bodyMaleHint: Float = 0f,
             secondaryMaleAudio: Boolean,
             rawFemaleVisual: Float
         ): Float {
             var score = baseMaleScore.coerceIn(0f, 1f)
             if (jawlineMaleHint > 0f) {
                 score = (score + jawlineMaleHint * 0.16f).coerceIn(0f, 1f)
+            }
+            if (browMaleHint > 0f) {
+                score = (score + browMaleHint).coerceIn(0f, 1f)
+            }
+            if (bodyMaleHint > 0f) {
+                score = (score + bodyMaleHint * 0.10f).coerceIn(0f, 1f)
             }
             if (beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK) {
                 score = max(score, 0.92f)
