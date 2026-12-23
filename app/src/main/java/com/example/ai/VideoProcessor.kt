@@ -11,6 +11,9 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
+import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
+import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
+import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectionMaskResult
@@ -99,6 +102,11 @@ object VideoProcessor {
         val haloTracker = HaloMotionTracker(maxBlindFollowMs = PersonMotionTracker.VIDEO_OCCLUSION_GRACE_MS)
         val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
         val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
+        val unifiedAuditEngine = UnifiedAuditEngine(
+            gracePeriodMs = 450L,
+            motionAlpha = 0.88f,
+            lookaheadSec = 0.032f
+        )
         val audioHintExtractor = VideoAudioHintExtractor(context)
         if (settings.personFilter != PersonFilter.WOMEN_AND_MEN) {
             runCatching { audioHintExtractor.extractBlocking(sourceUri) }
@@ -235,6 +243,7 @@ object VideoProcessor {
                         trackFaceCache.reset()
                         haloTracker.reset()
                         genderStabilizer.clear()
+                        unifiedAuditEngine.clear()
                         detector.resetTrackingState()
                         lastDetection?.maskBitmap?.recycle()
                         lastDetection = null
@@ -303,6 +312,11 @@ object VideoProcessor {
                         lastDetection?.maskBitmap?.recycle()
                         lastDetectorRunMs = frameTimeMs
                         val inferStartMs = System.nanoTime() / 1_000_000L
+                        val videoScanCap = if (detector.isReacquisitionSweepActive(frameTimeMs)) {
+                            PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                        } else {
+                            PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                        }
                         val rawDetection = detector.detect(
                             bitmap = scaledFrame,
                             target = settings.blurTarget,
@@ -316,7 +330,7 @@ object VideoProcessor {
                             confidenceThreshold = settings.confidenceThreshold,
                             immediateClearOnAbsence = settings.immediateClearOnAbsence,
                             facialFeaturesOnly = false,
-                            maxScanDimensionPx = PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX,
+                            maxScanDimensionPx = videoScanCap,
                             audioGenderHint = audioHintExtractor.hintAt(frameTimeMs)
                         )
                         lastInferLatencyMs = ((System.nanoTime() / 1_000_000L) - inferStartMs).coerceAtLeast(1L)
@@ -328,7 +342,8 @@ object VideoProcessor {
                         )
 
                         val stabilizedFaces = rawDetection.faceRegions.mapIndexed { idx, region ->
-                            val stabilized = genderStabilizer.stabilize(region, idx)
+                            val stableTrackKey = region.trackingId ?: (1000 + idx)
+                            val stabilized = genderStabilizer.stabilize(region, stableTrackKey)
                             if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
                                 when (stabilized.gender) {
                                     com.example.domain.model.DetectedGender.FEMALE ->
@@ -460,10 +475,43 @@ object VideoProcessor {
                             },
                             maxHoldMissedFrames = PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES
                         )
+                        val trackedAuditSignals = strictFaces.mapIndexed { idx, r ->
+                            val normBox = RectF(
+                                (r.bounds.left / encWidth.toFloat()).coerceIn(0f, 1f),
+                                (r.bounds.top / encHeight.toFloat()).coerceIn(0f, 1f),
+                                (r.bounds.right / encWidth.toFloat()).coerceIn(0f, 1f),
+                                (r.bounds.bottom / encHeight.toFloat()).coerceIn(0f, 1f)
+                            )
+                            CandidateSignal(
+                                trackId = (r.trackingId ?: (100_000 + idx)).toString(),
+                                bounds = normBox,
+                                faceScore = 1f,
+                                femaleVisualScore = r.femaleConfidence,
+                                maleVisualScore = (1f - r.femaleConfidence).coerceIn(0f, 1f),
+                                beardMustacheScore = r.beardMustacheScore,
+                                childScore = r.childScore,
+                                voiceFemaleScore = r.voiceFemaleScore,
+                                voiceMaleScore = r.voiceMaleScore,
+                                timestampMs = frameTimeMs,
+                                bodyBox = if (r.isRevealingBodyOverride) RectF(normBox) else null,
+                                isRevealingClothing = r.isRevealingBodyOverride
+                            )
+                        }
+                        val selectedAuditGender = if (settings.personFilter == PersonFilter.MEN_ONLY) {
+                            TargetGender.MEN
+                        } else {
+                            TargetGender.WOMEN
+                        }
+                        unifiedAuditEngine.evaluate(
+                            candidates = trackedAuditSignals,
+                            selectedGender = selectedAuditGender,
+                            nowMs = frameTimeMs
+                        )
                         val trackedRegions = persistence.tracks
                         if (persistence.clearedBySceneCutOrDeparture || trackedRegions.isEmpty()) {
                             haloTracker.reset()
                             trackFaceCache.reset()
+                            unifiedAuditEngine.clear()
                             if (trackedRegions.isEmpty()) lastDetectorConfirmedMs = 0L
                         }
                         if (trackedRegions.isNotEmpty() && normalizedDetections.isNotEmpty()) {

@@ -881,11 +881,21 @@ class PersonDetectorEngine(
                                 }
 
                                 if (isHuman) {
-                                    val rawCalibratedConf = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
+                                    val biasedConf = if (abs(totalBias) > 0.001f && rawPrediction.hasModelScore) {
                                         (rawPrediction.femaleConfidence + totalBias).coerceIn(0f, 1f)
                                     } else {
                                         rawPrediction.femaleConfidence
                                     }
+                                    // Clean-face (no beard/mustache + smooth lower-face features) acts as a primary female signal
+                                    // for every face in the frame; beard/rough features support male classification except under
+                                    // the supreme revealing-female BODY override.
+                                    val rawCalibratedConf = applyCleanFaceAndBeardSignal(
+                                        rawConf = biasedConf,
+                                        hasModelScore = rawPrediction.hasModelScore,
+                                        beardScore = regionBeardScore,
+                                        visualStats = regionVisualStats,
+                                        isRevealingClothing = regionRevealingClothing
+                                    )
 
                                     // Vision-First, Audio-Non-Veto with Scoped Audio Confirmation:
                                     // - Visual gender/shape/landmarks are the decisive primary source.
@@ -2118,12 +2128,18 @@ class PersonDetectorEngine(
                 null
             }
             val quickConf = if (quickPred?.hasModelScore == true) quickPred.femaleConfidence else 0.5f
-            val provisionalMaleAudio = audioGenderHint.isFresh(nowMs) &&
+            val hasLockedTrack = cachedState?.isIdentityLocked == true
+            val isCleanShavenOrFemaleVisual = cachedBeard <= 0.16f && quickConf >= 0.44f
+            val provisionalMaleAudio = !cachedRevealing &&
+                !hasLockedTrack &&
+                !isCleanShavenOrFemaleVisual &&
+                audioGenderHint.isFresh(nowMs) &&
                 audioGenderHint.type == AudioGenderHintType.LIKELY_MALE &&
-                audioGenderHint.confidence >= 0.58f
-            val provisionalFemaleAudio = audioGenderHint.isFresh(nowMs) &&
+                audioGenderHint.confidence >= 0.68f
+            val provisionalFemaleAudio = !hasLockedTrack &&
+                audioGenderHint.isFresh(nowMs) &&
                 audioGenderHint.type == AudioGenderHintType.LIKELY_FEMALE &&
-                audioGenderHint.confidence >= 0.58f
+                audioGenderHint.confidence >= 0.68f
             val auditDecision = runUnifiedFourStageAudit(
                 trackId = (tid ?: baseRegion.hashCode()).toString(),
                 faceBox = baseRegion.bounds,
@@ -2135,7 +2151,7 @@ class PersonDetectorEngine(
                 isRevealingClothing = cachedRevealing,
                 personFilter = personFilter,
                 target = target,
-                hasExistingLock = cachedState?.isIdentityLocked == true,
+                hasExistingLock = hasLockedTrack,
                 faceRegion = baseRegion,
                 isLowLight = cropStats.isLowLight,
                 lightingAsymmetry = cropStats.lightingAsymmetry,
@@ -3347,8 +3363,9 @@ class PersonDetectorEngine(
         ): Boolean {
             if (personFilter != PersonFilter.WOMEN_ONLY) return false
             val visualBeardBlock = beardMustacheScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK && calibratedConf < 0.78f
-            // Secondary audio assists only on borderline visual scores; NEVER drops a clear visual woman.
-            val borderlineAudioAssist = beardMustacheScore >= 0.30f && freshVoiceMale >= 0.62f && calibratedConf in 0.35f..0.63f
+            // Vision-First: male voice NEVER blocks a clean-shaven/smooth face or female-leaning visual;
+            // only assists alongside genuine facial hair on low visual female scores.
+            val borderlineAudioAssist = beardMustacheScore >= 0.38f && freshVoiceMale >= 0.68f && calibratedConf < 0.50f
             return visualBeardBlock || borderlineAudioAssist
         }
 
@@ -3361,8 +3378,34 @@ class PersonDetectorEngine(
             val maleScore = 1f - calibratedConf
             val visualFemaleBlock = calibratedConf >= 0.65f && maleScore < 0.70f
             // Secondary audio assists only on borderline visual scores; NEVER drops a clear visual man.
-            val borderlineAudioAssist = calibratedConf in 0.52f..0.64f && freshVoiceFemale >= 0.65f && maleScore < 0.70f
+            val borderlineAudioAssist = calibratedConf in 0.56f..0.64f && freshVoiceFemale >= 0.68f && maleScore < 0.58f
             return visualFemaleBlock || borderlineAudioAssist
+        }
+
+        private fun applyCleanFaceAndBeardSignal(
+            rawConf: Float,
+            hasModelScore: Boolean,
+            beardScore: Float,
+            visualStats: CropVisualStats,
+            isRevealingClothing: Boolean
+        ): Float {
+            if (!hasModelScore) return rawConf.coerceIn(0f, 1f)
+            if (isRevealingClothing) return max(rawConf.coerceIn(0f, 1f), 0.72f)
+            val clamped = rawConf.coerceIn(0f, 1f)
+            val isCleanShavenSmooth = beardScore <= 0.16f &&
+                visualStats.skinSmoothnessScore >= 0.56f &&
+                visualStats.browProminenceMaleHint < 0.14f
+            if (isCleanShavenSmooth && clamped >= 0.34f) {
+                val lift = (0.06f + ((visualStats.skinSmoothnessScore - 0.56f).coerceAtLeast(0f) * 0.14f))
+                    .coerceIn(0.06f, 0.12f)
+                return (clamped + lift).coerceIn(0f, 1f)
+            }
+            val isBeardedOrRoughMale = beardScore >= 0.32f ||
+                (visualStats.skinSmoothnessScore <= 0.34f && visualStats.browProminenceMaleHint >= 0.10f)
+            if (isBeardedOrRoughMale && clamped < 0.76f) {
+                return (clamped - 0.08f).coerceIn(0f, 1f)
+            }
+            return clamped
         }
 
         internal fun estimateBodyBoxFromFace(
@@ -3553,6 +3596,9 @@ class PersonDetectorEngine(
                 BlurTarget.FULL_FACE -> BlurMode.FACE
                 BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> BlurMode.BODY
             }
+            val suppressMaleAudio = isRevealingClothing ||
+                hasExistingLock ||
+                (beardScore <= 0.16f && clampedFemale >= 0.44f)
             return UnifiedAuditEngine.evaluateFeatureAudit(
                 input = AuditFeatureInput(
                     trackId = trackId,
@@ -3562,8 +3608,8 @@ class PersonDetectorEngine(
                     maleVisualScore = (1f - clampedFemale).coerceIn(0f, 1f),
                     femaleVisualScore = clampedFemale,
                     bodyFemaleHint = bodyFemaleHint,
-                    secondaryMaleAudio = secondaryMaleAudio,
-                    secondaryFemaleAudio = secondaryFemaleAudio,
+                    secondaryMaleAudio = secondaryMaleAudio && !suppressMaleAudio,
+                    secondaryFemaleAudio = secondaryFemaleAudio && !hasExistingLock,
                     isRevealingClothing = isRevealingClothing,
                     faceContour = faceRegion?.faceContour ?: emptyList(),
                     leftEyeCenter = faceRegion?.leftEyeCenter,
