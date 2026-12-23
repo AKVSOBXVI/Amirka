@@ -121,6 +121,14 @@ data class AuditFeatureDecision(
     val signature: DeepFeatureSignature
 )
 
+private data class TrackStabilityState(
+    var smoothedFemale: Float,
+    var smoothedMale: Float,
+    var smoothedBeard: Float,
+    var hits: Int = 1,
+    var lingerieHits: Int = 0
+)
+
 class UnifiedAuditEngine(
     private val gracePeriodMs: Long = 2600L,
     private val motionAlpha: Float = 0.88f,
@@ -128,6 +136,7 @@ class UnifiedAuditEngine(
     private val maxLockDurationMs: Long = DEFAULT_LOCK_DURATION_MS
 ) {
     private val locks = LinkedHashMap<String, LockedTarget>()
+    private val stabilityMap = HashMap<String, TrackStabilityState>()
 
     @Volatile
     private var configuredLockDurationMs: Long = maxLockDurationMs.coerceIn(5_000L, 24L * 60L * 60L * 1000L)
@@ -159,12 +168,39 @@ class UnifiedAuditEngine(
             val voiceFemale = signal.voiceFemaleScore ?: 0f
             val voiceMale = signal.voiceMaleScore ?: 0f
 
+            val st = stabilityMap[signal.trackId]
+            val scoreAlpha = if (st == null) 1f else SCORE_EMA_ALPHA
+            val stableFemale = if (st == null) {
+                signal.femaleVisualScore.coerceIn(0f, 1f)
+            } else {
+                lerp(st.smoothedFemale, signal.femaleVisualScore.coerceIn(0f, 1f), scoreAlpha)
+            }
+            val stableMale = if (st == null) {
+                signal.maleVisualScore.coerceIn(0f, 1f)
+            } else {
+                lerp(st.smoothedMale, signal.maleVisualScore.coerceIn(0f, 1f), scoreAlpha)
+            }
+            val stableBeard = if (st == null) {
+                signal.beardMustacheScore.coerceIn(0f, 1f)
+            } else {
+                lerp(st.smoothedBeard, signal.beardMustacheScore.coerceIn(0f, 1f), scoreAlpha)
+            }
+            val nextHits = (st?.hits ?: 0) + 1
+            val nextLingerieHits = if (signal.isRevealingClothing) (st?.lingerieHits ?: 0) + 1 else (st?.lingerieHits ?: 0)
+            stabilityMap[signal.trackId] = TrackStabilityState(
+                smoothedFemale = stableFemale,
+                smoothedMale = stableMale,
+                smoothedBeard = stableBeard,
+                hits = nextHits,
+                lingerieHits = nextLingerieHits
+            )
+
             val wasLingerieOverride = existing?.isFemaleLingerieOverride == true
             val isRevealingOverride = wasLingerieOverride || isFemaleRevealingOverride(
                 isRevealingClothing = signal.isRevealingClothing,
-                beardMustacheScore = signal.beardMustacheScore,
-                femaleVisualScore = signal.femaleVisualScore,
-                maleVisualScore = signal.maleVisualScore,
+                beardMustacheScore = stableBeard,
+                femaleVisualScore = stableFemale,
+                maleVisualScore = stableMale,
                 hasBodyCoverage = signal.bodyBox != null || signal.bounds.height() > 0f || signal.isRevealingClothing,
                 hasFace = signal.faceScore > 0.2f
             )
@@ -172,9 +208,9 @@ class UnifiedAuditEngine(
             if (!isRevealingOverride && existing == null) {
                 val blockedAsOpposite = isOppositeEntryBlocked(
                     selectedGender = selectedGender,
-                    femaleVisualScore = signal.femaleVisualScore,
-                    maleVisualScore = signal.maleVisualScore,
-                    beardMustacheScore = signal.beardMustacheScore,
+                    femaleVisualScore = stableFemale,
+                    maleVisualScore = stableMale,
+                    beardMustacheScore = stableBeard,
                     voiceFemaleScore = voiceFemale,
                     voiceMaleScore = voiceMale
                 )
@@ -183,10 +219,23 @@ class UnifiedAuditEngine(
                         logAudit(
                             "UnifiedAuditEngine",
                             "DROP_CLOSE_WOMEN trackId=${signal.trackId} area=${signal.bounds.width() * signal.bounds.height()} " +
-                                "female=${formatConf(signal.femaleVisualScore)} male=${formatConf(signal.maleVisualScore)} " +
-                                "beard=${formatConf(signal.beardMustacheScore)} reason=OPPOSITE_ENTRY_BLOCKED"
+                                "female=${formatConf(stableFemale)} male=${formatConf(stableMale)} " +
+                                "beard=${formatConf(stableBeard)} reason=OPPOSITE_ENTRY_BLOCKED"
                         )
                     }
+                    continue
+                }
+            }
+
+            // منع قلب القفل العكسي بسهولة عندما يكون الشخص مثبتاً مسبقاً
+            if (existing != null && !isRevealingOverride) {
+                val antiFlipBlocked = when (selectedGender) {
+                    TargetGender.WOMEN -> existing.gender == TargetGender.WOMEN &&
+                        stableMale >= 0.84f && stableFemale < 0.36f && stableBeard >= 0.55f && nextHits >= 4
+                    TargetGender.MEN -> existing.gender == TargetGender.MEN &&
+                        stableFemale >= 0.82f && stableMale < 0.38f && nextHits >= 4
+                }
+                if (antiFlipBlocked) {
                     continue
                 }
             }
@@ -194,32 +243,32 @@ class UnifiedAuditEngine(
             val isCloseTarget = max(signal.bounds.width(), signal.bounds.height()) >= 0.28f
             val cleanNoBeardBoost = if (
                 selectedGender == TargetGender.WOMEN &&
-                signal.beardMustacheScore < 0.20f &&
-                signal.maleVisualScore < 0.72f
+                stableBeard < 0.20f &&
+                stableMale < 0.72f
             ) {
                 if (isCloseTarget) 0.14f else 0.08f
             } else {
                 0f
             }
 
-            val effectiveFemaleScore = if (signal.beardMustacheScore >= BEARD_MUSTACHE_ENTRY_BLOCK && signal.femaleVisualScore < 0.78f) {
-                signal.femaleVisualScore * 0.25f
+            val effectiveFemaleScore = if (stableBeard >= BEARD_MUSTACHE_ENTRY_BLOCK && stableFemale < 0.78f) {
+                stableFemale * 0.25f
             } else {
-                (signal.femaleVisualScore + cleanNoBeardBoost).coerceIn(0f, 1f)
+                (stableFemale + cleanNoBeardBoost).coerceIn(0f, 1f)
             }
 
             val isBorderlineVisual = when (selectedGender) {
                 TargetGender.WOMEN -> effectiveFemaleScore in 0.30f..0.68f
-                TargetGender.MEN -> signal.maleVisualScore in 0.44f..0.63f
+                TargetGender.MEN -> stableMale in 0.44f..0.63f
             }
             val isStronglyAmbiguous = when (selectedGender) {
-                TargetGender.WOMEN -> effectiveFemaleScore in 0.34f..0.56f && signal.beardMustacheScore < 0.20f
-                TargetGender.MEN -> signal.maleVisualScore in 0.44f..0.55f && signal.femaleVisualScore < 0.52f
+                TargetGender.WOMEN -> effectiveFemaleScore in 0.34f..0.56f && stableBeard < 0.20f
+                TargetGender.MEN -> stableMale in 0.44f..0.55f && stableFemale < 0.52f
             }
             val audioWeight = if (isStronglyAmbiguous) MAX_AUDIO_WEIGHT_AMBIGUOUS else MAX_AUDIO_WEIGHT_BALANCED
             val audioCue = !isRevealingOverride && existing == null && isBorderlineVisual && when (selectedGender) {
                 TargetGender.WOMEN -> voiceFemale >= 0.58f && voiceMale < 0.55f
-                TargetGender.MEN -> voiceMale >= 0.58f && voiceFemale < 0.50f && signal.femaleVisualScore < 0.44f
+                TargetGender.MEN -> voiceMale >= 0.58f && voiceFemale < 0.50f && stableFemale < 0.44f
             }
             val cappedAudioBonus = if (audioCue) {
                 (MAX_AUDIO_SCORE_DELTA * (audioWeight / MAX_AUDIO_WEIGHT_AMBIGUOUS)).coerceIn(0f, MAX_AUDIO_SCORE_DELTA)
@@ -230,7 +279,7 @@ class UnifiedAuditEngine(
             val targetScore = when {
                 isRevealingOverride -> max(effectiveFemaleScore, 0.95f)
                 selectedGender == TargetGender.WOMEN -> effectiveFemaleScore + cappedAudioBonus
-                else -> signal.maleVisualScore + cappedAudioBonus
+                else -> stableMale + cappedAudioBonus
             }
 
             val acceptThreshold = acceptThresholdFor(selectedGender)
@@ -243,8 +292,8 @@ class UnifiedAuditEngine(
 
             val closeWomenPreBlur = selectedGender == TargetGender.WOMEN &&
                 isCloseTarget &&
-                signal.beardMustacheScore < BEARD_MUSTACHE_ENTRY_BLOCK &&
-                signal.maleVisualScore < 0.78f
+                stableBeard < BEARD_MUSTACHE_ENTRY_BLOCK &&
+                stableMale < 0.78f
 
             val passesGate = isRevealingOverride ||
                 closeWomenPreBlur ||
@@ -290,17 +339,17 @@ class UnifiedAuditEngine(
                 val rawVy = ((effectiveBounds.centerY() - prevBounds.centerY()) / dtSec).coerceIn(-2.5f, 2.5f)
                 val prevVx = existing?.velocityX ?: 0f
                 val prevVy = existing?.velocityY ?: 0f
-                vx = (if (prevVx * rawVx < 0f) rawVx else rawVx * 0.78f + prevVx * 0.22f).coerceIn(-2.5f, 2.5f)
-                vy = (if (prevVy * rawVy < 0f) rawVy else rawVy * 0.78f + prevVy * 0.22f).coerceIn(-2.5f, 2.5f)
+                vx = (if (prevVx * rawVx < 0f) rawVx else rawVx * 0.72f + prevVx * 0.28f).coerceIn(-2.5f, 2.5f)
+                vy = (if (prevVy * rawVy < 0f) rawVy else rawVy * 0.72f + prevVy * 0.28f).coerceIn(-2.5f, 2.5f)
 
                 val maxCenterDelta = max(centerDx, centerDy)
                 val maxSizeDelta = max(widthDelta, heightDelta)
                 val adaptiveAlpha = when {
                     maxCenterDelta >= 0.035f || maxSizeDelta >= 0.050f -> max(motionAlpha, 0.94f)
-                    maxCenterDelta < 0.012f && maxSizeDelta < 0.018f -> (motionAlpha * 0.74f).coerceIn(0.48f, 0.74f)
+                    maxCenterDelta < 0.012f && maxSizeDelta < 0.018f -> (motionAlpha * 0.68f).coerceIn(0.45f, 0.68f)
                     else -> motionAlpha
                 }
-                val adaptiveLookahead = if (maxCenterDelta < 0.010f) lookaheadSec * 0.5f else lookaheadSec
+                val adaptiveLookahead = if (maxCenterDelta < 0.010f) lookaheadSec * 0.45f else lookaheadSec
 
                 val predictedLeft = effectiveBounds.left + vx * adaptiveLookahead
                 val predictedTop = effectiveBounds.top + vy * adaptiveLookahead
@@ -368,6 +417,7 @@ class UnifiedAuditEngine(
                     "HOLD_EXPIRED trackId=${target.trackId} selectedCategory=$selectedGender " +
                         "reason=$reason absentMs=$absentForMs lockedMs=$lockedForMs limitMs=$configuredLockDurationMs"
                 )
+                stabilityMap.remove(target.trackId)
                 iterator.remove()
             }
         }
@@ -400,10 +450,14 @@ class UnifiedAuditEngine(
     @Synchronized
     fun evictTrack(trackId: String) {
         locks.remove(trackId)
+        stabilityMap.remove(trackId)
     }
 
     @Synchronized
-    fun clear() = locks.clear()
+    fun clear() {
+        locks.clear()
+        stabilityMap.clear()
+    }
 
     private fun lerp(start: Float, end: Float, alpha: Float): Float {
         val a = max(0f, min(1f, alpha))
@@ -412,6 +466,7 @@ class UnifiedAuditEngine(
 
     companion object {
         const val DEFAULT_LOCK_DURATION_MS: Long = 60L * 60L * 1000L
+        const val SCORE_EMA_ALPHA: Float = 0.35f
         const val CHILD_HARD_REJECT_SCORE = 0.88f
         const val CHILD_BYPASS_MARGIN = 0.24f
         const val WOMEN_ACCEPT_THRESHOLD = 0.36f
@@ -420,8 +475,8 @@ class UnifiedAuditEngine(
         const val MAX_AUDIO_WEIGHT_BALANCED = 0.25f
         const val MAX_AUDIO_WEIGHT_AMBIGUOUS = 0.50f
         const val MAX_AUDIO_SCORE_DELTA = 0.06f
-        const val STATIONARY_CENTER_DELTA = 0.004f
-        const val STATIONARY_SIZE_DELTA = 0.006f
+        const val STATIONARY_CENTER_DELTA = 0.005f
+        const val STATIONARY_SIZE_DELTA = 0.008f
 
         private const val STRONG_MALE_THRESHOLD = 0.68f
         private const val STRONG_FEMALE_THRESHOLD = 0.56f
