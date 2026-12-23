@@ -9,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
+import android.util.Log
+import com.example.BuildConfig
 import com.aistudio.ghaddalbasar.khfpzm.audit.AuditFeatureDecision
 import com.aistudio.ghaddalbasar.khfpzm.audit.AuditFeatureInput
 import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
@@ -845,14 +847,21 @@ class PersonDetectorEngine(
                                     if (bodyCrop != null) {
                                         try {
                                             val bodyAnalysis = subjectSpeciesFilter.analyzeBodySubjectCrop(bodyCrop)
-                                            val bodySilhouette = estimateBodySilhouetteHints(bodyCrop)
+                                            val isCloseUpFaceCrop = normRect.width() >= 0.30f ||
+                                                normRect.height() >= 0.32f ||
+                                                (normRect.width() * normRect.height()) >= 0.11f
+                                            val bodySilhouette = if (isCloseUpFaceCrop) {
+                                                BodySilhouetteHints()
+                                            } else {
+                                                estimateBodySilhouetteHints(bodyCrop)
+                                            }
                                             regionShoulderToHip = bodySilhouette.shoulderToHipRatio
                                             regionBodyFemaleHint = maxOf(
                                                 bodySilhouette.bodyFemaleHint,
                                                 bodyAnalysis.auxiliaryGenderBias.coerceAtLeast(0f) * 3.0f
                                             ).coerceIn(0f, 1f)
                                             regionBodyMaleHint = maxOf(
-                                                bodySilhouette.bodyMaleHint,
+                                                if (isCloseUpFaceCrop) 0f else bodySilhouette.bodyMaleHint,
                                                 (-bodyAnalysis.auxiliaryGenderBias).coerceAtLeast(0f) * 3.0f
                                             ).coerceIn(0f, 1f)
                                             if (bodyAnalysis.isNonHuman) {
@@ -889,12 +898,16 @@ class PersonDetectorEngine(
                                     // Clean-face (no beard/mustache + smooth lower-face features) acts as a primary female signal
                                     // for every face in the frame; beard/rough features support male classification except under
                                     // the supreme revealing-female BODY override.
+                                    val isCloseUpForSignal = normRect.width() >= 0.30f ||
+                                        normRect.height() >= 0.32f ||
+                                        (normRect.width() * normRect.height()) >= 0.11f
                                     val rawCalibratedConf = applyCleanFaceAndBeardSignal(
                                         rawConf = biasedConf,
                                         hasModelScore = rawPrediction.hasModelScore,
                                         beardScore = regionBeardScore,
                                         visualStats = regionVisualStats,
-                                        isRevealingClothing = regionRevealingClothing
+                                        isRevealingClothing = regionRevealingClothing,
+                                        isCloseUpFace = isCloseUpForSignal
                                     )
 
                                     // Vision-First, Audio-Non-Veto with Scoped Audio Confirmation:
@@ -1015,7 +1028,9 @@ class PersonDetectorEngine(
                                             viewsConsistent = false,
                                             isLikelyJuvenile = isJuvenileBlocked || rawPrediction.isLikelyJuvenile
                                         )
-                                        abs(totalBias) > 0.001f || abs(avFusion.appliedBoostDelta) > 0.001f -> {
+                                        abs(totalBias) > 0.001f ||
+                                            abs(avFusion.appliedBoostDelta) > 0.001f ||
+                                            abs(calibratedConf - rawPrediction.femaleConfidence) > 0.001f -> {
                                             val calibratedGender = when {
                                                 !rawPrediction.viewsConsistent && calibratedConf in 0.28f..0.61f -> DetectedGender.UNKNOWN
                                                 calibratedConf >= 0.62f -> DetectedGender.FEMALE
@@ -1047,7 +1062,9 @@ class PersonDetectorEngine(
                                             prevState = prevGenderState,
                                             prediction = calibratedPrediction,
                                             nowMs = nowMs,
-                                            headYawDeg = baseRegion.headEulerAngleY
+                                            headYawDeg = baseRegion.headEulerAngleY,
+                                            beardMustacheScore = regionBeardScore,
+                                            isRevealingLocked = regionRevealingClothing || (streamMode && getCachedRevealing(trackingId))
                                         )
                                     }
 
@@ -1102,7 +1119,9 @@ class PersonDetectorEngine(
                                                     prevState = nextGenderState,
                                                     prediction = adjustedVerifyPred,
                                                     nowMs = nowMs + scaleIdx + 1L,
-                                                    headYawDeg = baseRegion.headEulerAngleY
+                                                    headYawDeg = baseRegion.headEulerAngleY,
+                                                    beardMustacheScore = regionBeardScore,
+                                                    isRevealingLocked = regionRevealingClothing || (streamMode && getCachedRevealing(trackingId))
                                                 )
                                             } finally {
                                                 verifyCrop.recycle()
@@ -1126,7 +1145,7 @@ class PersonDetectorEngine(
                                                 )
                                             )
                                         val finalizedState = nextGenderState.copy(
-                                            isIdentityLocked = if (isJuvenileBlocked) false else (nextGenderState.isIdentityLocked || lockedNow),
+                                            isIdentityLocked = if (isJuvenileBlocked && !nextGenderState.isIdentityLocked) false else (nextGenderState.isIdentityLocked || lockedNow),
                                             unifiedTrackId = nextGenderState.unifiedTrackId ?: trackingId,
                                             isLikelyJuvenile = isJuvenileBlocked || rawPrediction.isLikelyJuvenile,
                                             audioConfirmedMatch = nextGenderState.audioConfirmedMatch || avConfirmedMatch
@@ -1350,16 +1369,22 @@ class PersonDetectorEngine(
                                 PersonFilter.WOMEN_AND_MEN -> com.example.shared.SharedPersonFilter.WOMEN_AND_MEN
                             }
                         )
-                        val oppositeMajorityConfirmed = when (expectedTargetGender) {
-                            DetectedGender.FEMALE ->
-                                (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) >= asymmetricProfile.oppositeVotesToUnlock &&
-                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) <= 1 &&
-                                    (nextGenderState?.emaFemaleConf ?: 1f) <= asymmetricProfile.unlockEmaLimit
-                            DetectedGender.MALE ->
-                                (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) >= asymmetricProfile.oppositeVotesToUnlock &&
-                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) <= 1 &&
-                                    (nextGenderState?.emaFemaleConf ?: 0f) >= asymmetricProfile.unlockEmaLimit
-                            DetectedGender.UNKNOWN -> false
+                        val isRevealingTrackLocked = regionRevealingClothing || (streamMode && getCachedRevealing(trackingId))
+                        val oppositeMajorityConfirmed = if (isRevealingTrackLocked) {
+                            false
+                        } else {
+                            when (expectedTargetGender) {
+                                DetectedGender.FEMALE ->
+                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) >= asymmetricProfile.oppositeVotesToUnlock &&
+                                        (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) <= 1 &&
+                                        (nextGenderState?.emaFemaleConf ?: 1f) <= asymmetricProfile.unlockEmaLimit &&
+                                        (prevGenderState?.isIdentityLocked != true || regionBeardScore >= UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK)
+                                DetectedGender.MALE ->
+                                    (nextGenderState?.recentVotes?.count { it == DetectedGender.FEMALE } ?: 0) >= asymmetricProfile.oppositeVotesToUnlock &&
+                                        (nextGenderState?.recentVotes?.count { it == DetectedGender.MALE } ?: 0) <= 1 &&
+                                        (nextGenderState?.emaFemaleConf ?: 0f) >= asymmetricProfile.unlockEmaLimit
+                                DetectedGender.UNKNOWN -> false
+                            }
                         }
 
                         val isCloseUpFaceFallback = normRect.width() >= 0.30f ||
@@ -1421,7 +1446,17 @@ class PersonDetectorEngine(
                                 hasAmbiguousFemaleFallback = true
                             }
                         } else if (!matchesTrackMomentum || oppositeMajorityConfirmed) {
-                            if (matchesHardLockById && confirmedOppositeGender && oppositeMajorityConfirmed) {
+                            if (BuildConfig.DEBUG && personFilter == PersonFilter.WOMEN_ONLY && isCloseUpFace) {
+                                runCatching {
+                                    Log.w(
+                                        "UnifiedAuditEngine",
+                                        "DROP_CLOSE_WOMEN trackId=$trackingId area=${resolvedRegion.bounds.width() * resolvedRegion.bounds.height()} " +
+                                            "label=${resolvedRegion.gender} conf=${resolvedRegion.femaleConfidence} threshold=$minFemConf " +
+                                            "audioHint=${audioGenderHint.type} preBlur=$isCloseUpWomenPreBlur override=${resolvedRegion.isRevealingBodyOverride}"
+                                    )
+                                }
+                            }
+                            if (!isRevealingTrackLocked && matchesHardLockById && confirmedOppositeGender && oppositeMajorityConfirmed) {
                                 evictLockedFilterTrack(trackingId ?: prevLockedTrackId)
                             }
                             val overlapsAccepted = acceptedRegions.any { acc ->
@@ -1448,7 +1483,7 @@ class PersonDetectorEngine(
                 }
             }
 
-            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN && acceptedRegions.isNotEmpty()) {
+            if (streamMode && personFilter != PersonFilter.WOMEN_AND_MEN) {
                 val selectedAuditGender = if (personFilter == PersonFilter.WOMEN_ONLY) {
                     TargetGender.WOMEN
                 } else {
@@ -1461,9 +1496,16 @@ class PersonDetectorEngine(
                     val childScore = max(r.childScore, if (gState?.isLikelyJuvenile == true) 0.92f else 0f)
                     val vFemale = r.voiceFemaleScore
                     val vMale = r.voiceMaleScore
+                    val normAuditBounds = RectF(
+                        (r.bounds.left / frameW).coerceIn(0f, 1f),
+                        (r.bounds.top / frameH).coerceIn(0f, 1f),
+                        (r.bounds.right / frameW).coerceIn(0f, 1f),
+                        (r.bounds.bottom / frameH).coerceIn(0f, 1f)
+                    )
+                    val isOverride = r.isRevealingBodyOverride || getCachedRevealing(tid)
                     CandidateSignal(
                         trackId = (tid ?: (100_000 + idx)).toString(),
-                        bounds = RectF(r.bounds),
+                        bounds = normAuditBounds,
                         faceScore = 1f,
                         femaleVisualScore = r.femaleConfidence,
                         maleVisualScore = 1f - r.femaleConfidence,
@@ -1472,8 +1514,8 @@ class PersonDetectorEngine(
                         voiceFemaleScore = vFemale,
                         voiceMaleScore = vMale,
                         timestampMs = nowMs,
-                        bodyBox = if (r.isRevealingBodyOverride) RectF(r.bounds) else null,
-                        isRevealingClothing = r.isRevealingBodyOverride
+                        bodyBox = if (isOverride) RectF(normAuditBounds) else null,
+                        isRevealingClothing = isOverride
                     )
                 }
                 unifiedAuditEngine.evaluate(
@@ -2155,7 +2197,7 @@ class PersonDetectorEngine(
             }
             val quickConf = if (quickPred?.hasModelScore == true) quickPred.femaleConfidence else 0.5f
             val hasLockedTrack = cachedState?.isIdentityLocked == true
-            val isCleanShavenOrFemaleVisual = cachedBeard <= 0.16f && quickConf >= 0.44f
+            val isCleanShavenOrFemaleVisual = cachedBeard <= 0.16f
             val provisionalMaleAudio = !cachedRevealing &&
                 !hasLockedTrack &&
                 !isCleanShavenOrFemaleVisual &&
@@ -3262,8 +3304,8 @@ class PersonDetectorEngine(
         const val FAST_SCAN_MAX_SIDE_PX = 320
         const val REACQUISITION_WINDOW_MS = 1000L
         const val REACQUISITION_MAX_SIDE_PX = 288
-        const val SESSION_LOCK_MAX_IDLE_MS = Long.MAX_VALUE / 4L
-        private const val SPATIAL_SNAPSHOT_TTL_MS = Long.MAX_VALUE / 4L
+        const val SESSION_LOCK_MAX_IDLE_MS = UnifiedAuditEngine.LOCK_RETENTION_MS
+        private const val SPATIAL_SNAPSHOT_TTL_MS = UnifiedAuditEngine.LOCK_RETENTION_MS
 
         private const val ACCEL_DIR_NAME = "com.google.mlkit.acceleration"
         private const val ACCEL_ANALYTICS_FILE_NAME = "com.google.perception.acceleration_analytics_storage_v2"
@@ -3424,7 +3466,8 @@ class PersonDetectorEngine(
             hasModelScore: Boolean,
             beardScore: Float,
             visualStats: CropVisualStats,
-            isRevealingClothing: Boolean
+            isRevealingClothing: Boolean,
+            isCloseUpFace: Boolean = false
         ): Float {
             if (!hasModelScore) return rawConf.coerceIn(0f, 1f)
             if (isRevealingClothing) return max(rawConf.coerceIn(0f, 1f), 0.72f)
@@ -3432,13 +3475,14 @@ class PersonDetectorEngine(
             val isCleanShavenSmooth = beardScore <= 0.16f &&
                 visualStats.skinSmoothnessScore >= 0.56f &&
                 visualStats.browProminenceMaleHint < 0.14f
-            if (isCleanShavenSmooth && clamped >= 0.34f) {
+            val minCleanLiftConf = if (isCloseUpFace) 0.34f else 0.42f
+            if (isCleanShavenSmooth && clamped >= minCleanLiftConf) {
                 val lift = (0.06f + ((visualStats.skinSmoothnessScore - 0.56f).coerceAtLeast(0f) * 0.14f))
                     .coerceIn(0.06f, 0.12f)
                 return (clamped + lift).coerceIn(0f, 1f)
             }
             val isBeardedOrRoughMale = beardScore >= 0.32f ||
-                (visualStats.skinSmoothnessScore <= 0.34f && visualStats.browProminenceMaleHint >= 0.10f)
+                (beardScore > 0.16f && visualStats.skinSmoothnessScore <= 0.34f && visualStats.browProminenceMaleHint >= 0.14f)
             if (isBeardedOrRoughMale && clamped < 0.76f) {
                 return (clamped - 0.08f).coerceIn(0f, 1f)
             }
@@ -3635,7 +3679,7 @@ class PersonDetectorEngine(
             }
             val suppressMaleAudio = isRevealingClothing ||
                 hasExistingLock ||
-                (beardScore <= 0.16f && clampedFemale >= 0.44f)
+                beardScore <= 0.16f
             return UnifiedAuditEngine.evaluateFeatureAudit(
                 input = AuditFeatureInput(
                     trackId = trackId,
@@ -4040,7 +4084,9 @@ class PersonDetectorEngine(
             prevState: TrackedGenderState?,
             prediction: GenderPrediction,
             nowMs: Long = safeElapsedRealtime(),
-            headYawDeg: Float = 0f
+            headYawDeg: Float = 0f,
+            beardMustacheScore: Float? = null,
+            isRevealingLocked: Boolean = false
         ): TrackedGenderState {
             val sharedPrev = prevState?.let {
                 SharedGenderTrackState(
@@ -4062,9 +4108,17 @@ class PersonDetectorEngine(
             )
             val preservedFirstSeen = prevState?.firstSeenAtMs?.takeIf { it > 0L } ?: nowMs
             val nextLatched = sharedNext.latchedGender.toAndroid()
-            val flippedByConsensus = prevState != null &&
+            val rawFlippedByConsensus = prevState != null &&
                 prevState.latchedGender != DetectedGender.UNKNOWN &&
                 nextLatched != prevState.latchedGender
+            val blockFemaleReverseFlip = rawFlippedByConsensus &&
+                prevState?.isIdentityLocked == true &&
+                prevState.latchedGender == DetectedGender.FEMALE &&
+                (isRevealingLocked ||
+                    (beardMustacheScore != null && beardMustacheScore < UnifiedAuditEngine.BEARD_MUSTACHE_ENTRY_BLOCK))
+            val effectiveLatched = if (blockFemaleReverseFlip) prevState!!.latchedGender else nextLatched
+            val effectiveEma = if (blockFemaleReverseFlip) prevState!!.emaFemaleConf else sharedNext.emaFemaleConf
+            val flippedByConsensus = rawFlippedByConsensus && !blockFemaleReverseFlip
             val matchingVotes = sharedNext.recentVotes.count { it == sharedNext.latchedGender }
             val oppositeVotes = sharedNext.recentVotes.count {
                 it != com.example.shared.SharedGender.UNKNOWN && it != sharedNext.latchedGender
@@ -4073,9 +4127,9 @@ class PersonDetectorEngine(
                 false
             } else {
                 (prevState?.isIdentityLocked == true) ||
-                    (sharedNext.confirmedFrames >= 2 && nextLatched != DetectedGender.UNKNOWN &&
-                        (sharedNext.emaFemaleConf >= 0.72f || sharedNext.emaFemaleConf <= 0.28f)) ||
-                    (sharedNext.confirmedFrames >= 3 && nextLatched != DetectedGender.UNKNOWN &&
+                    (sharedNext.confirmedFrames >= 2 && effectiveLatched != DetectedGender.UNKNOWN &&
+                        (effectiveEma >= 0.72f || effectiveEma <= 0.28f)) ||
+                    (sharedNext.confirmedFrames >= 3 && effectiveLatched != DetectedGender.UNKNOWN &&
                         matchingVotes >= 3 && oppositeVotes == 0)
             }
             val preserveLockOnSilentOrMissingScore = prevState != null &&
@@ -4083,21 +4137,22 @@ class PersonDetectorEngine(
                 !flippedByConsensus &&
                 !prediction.hasModelScore
             return TrackedGenderState(
-                emaFemaleConf = sharedNext.emaFemaleConf,
-                latchedGender = nextLatched,
+                emaFemaleConf = effectiveEma,
+                latchedGender = effectiveLatched,
                 hasReliableScore = sharedNext.hasReliableScore,
                 confirmedFrames = sharedNext.confirmedFrames,
                 lastClassifiedAtMs = sharedNext.lastClassifiedAtMs,
-                recentVotes = sharedNext.recentVotes.map { it.toAndroid() },
+                recentVotes = if (blockFemaleReverseFlip) prevState!!.recentVotes else sharedNext.recentVotes.map { it.toAndroid() },
                 firstSeenAtMs = preservedFirstSeen,
                 isIdentityLocked = when {
+                    blockFemaleReverseFlip -> true
                     preserveLockOnSilentOrMissingScore -> prevState.isIdentityLocked
                     prevState?.isIdentityLocked == true && !flippedByConsensus -> true
                     prediction.isLikelyJuvenile && prediction.femaleConfidence in 0.25f..0.55f -> false
                     else -> becameLocked
                 },
                 unifiedTrackId = prevState?.unifiedTrackId,
-                isLikelyJuvenile = if (preserveLockOnSilentOrMissingScore || (prevState?.isIdentityLocked == true && !flippedByConsensus)) false else prediction.isLikelyJuvenile,
+                isLikelyJuvenile = if (blockFemaleReverseFlip || preserveLockOnSilentOrMissingScore || (prevState?.isIdentityLocked == true && !flippedByConsensus)) false else prediction.isLikelyJuvenile,
                 audioConfirmedMatch = prevState?.audioConfirmedMatch == true
             )
         }
