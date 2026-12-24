@@ -671,7 +671,8 @@ class ScreenShieldService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -1076,11 +1077,35 @@ class ScreenShieldService : Service() {
                         lastRenderedGrayscale = activeSettings.grayscaleBlur
                         lastRenderedAutoStrength = activeSettings.aiAutoBlurStrength
 
+                        // Off-UI-Thread Per-Face Ping-Pong Prep: slice each face's cropped bitmap
+                        // right here on the background worker so the UI thread only performs an atomic swap!
+                        val preSlicedByTrackId = HashMap<Int, Pair<Bitmap, NormRect>>(predictedNorm.size)
+                        if (styledLayer != null && !styledLayer.isRecycled && predictedNorm.isNotEmpty()) {
+                            for (i in predictedNorm.indices) {
+                                val tid = trackIds.getOrElse(i) { -(i + 1) }
+                                val r = predictedNorm[i]
+                                val (cropBmp, cropNorm) = ShieldOverlayView.sliceFaceBitmap(
+                                    styledLayer,
+                                    NormRect(r.left, r.top, r.right, r.bottom)
+                                )
+                                if (cropBmp != null) {
+                                    preSlicedByTrackId[tid] = cropBmp to cropNorm
+                                }
+                            }
+                            if (preSlicedByTrackId.isNotEmpty() && !styledLayer.isRecycled) {
+                                styledLayer.recycle()
+                            }
+                        }
+                        val handoffFullBitmap = if (preSlicedByTrackId.isEmpty()) styledLayer else null
+
                         mainHandler.post {
                             val view = overlayView
                             if (view == null) {
-                                if (styledLayer != null && !styledLayer.isRecycled) {
-                                    styledLayer.recycle()
+                                for ((bmp, _) in preSlicedByTrackId.values) {
+                                    if (!bmp.isRecycled) bmp.recycle()
+                                }
+                                if (handoffFullBitmap != null && !handoffFullBitmap.isRecycled) {
+                                    handoffFullBitmap.recycle()
                                 }
                             } else {
                                 view.updateTargets(
@@ -1090,8 +1115,8 @@ class ScreenShieldService : Service() {
                                     blurStyle = lastRenderedStyle,
                                     blurIntensity = lastRenderedIntensity,
                                     grayscaleBlur = lastRenderedGrayscale,
-                                    styledBitmap = styledLayer,
-                                    keepExistingBitmapIfNull = !isSolidStyle && styledLayer == null && predictedNorm.isNotEmpty(),
+                                    styledBitmap = handoffFullBitmap,
+                                    keepExistingBitmapIfNull = !isSolidStyle && handoffFullBitmap == null && preSlicedByTrackId.isEmpty() && predictedNorm.isNotEmpty(),
                                     normalizedVelocities = velocities,
                                     normalizedVelocitiesPerSec = velocitiesPerSec,
                                     normalizedAccelPerSec = accelPerSec,
@@ -1100,7 +1125,8 @@ class ScreenShieldService : Service() {
                                     normalizedContours = emptyList(),
                                     keepExistingContours = !isBand,
                                     keepExistingAngles = isBand && extracted.eyeAnglesDeg.size != predictedNorm.size,
-                                    showTrackingIndicator = activeSettings.showTrackingIndicator
+                                    showTrackingIndicator = activeSettings.showTrackingIndicator,
+                                    preSlicedFaceBitmaps = preSlicedByTrackId
                                 )
                             }
                         }
@@ -2444,7 +2470,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
     }
 
     private fun scheduleNextAnimFrame() {
-        if (vsyncScheduled || activeRectCount <= 0) return
+        if (vsyncScheduled || (activeRectCount <= 0 && !perFaceBuffers.hasAnyPendingReady())) return
         vsyncScheduled = true
         val ch = choreographer
         if (ch != null) {
@@ -2483,7 +2509,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
         normalizedContours: List<List<PointF>> = emptyList(),
         keepExistingContours: Boolean = false,
         keepExistingAngles: Boolean = false,
-        showTrackingIndicator: Boolean = false
+        showTrackingIndicator: Boolean = false,
+        preSlicedFaceBitmaps: Map<Int, Pair<Bitmap, NormRect>> = emptyMap()
     ) {
         // Build deduplicated per-face regions so two masks never stack on the same face.
         val rawStagedRegions = List(normalizedRects.size) { i ->
@@ -2505,14 +2532,24 @@ private class ShieldOverlayView(context: Context) : View(context) {
         }
         val stagedRegions = PerFaceDoubleBufferManager.deduplicateRegions(rawStagedRegions)
 
-        // Slice each face's OWN independent cropped Bitmap into its standby layer (A or B)
-        // so 6 faces = 12 small independent Bitmaps (zero shared-screen swap, low RAM footprint).
+        // Prefer off-UI-thread pre-sliced per-face bitmaps from mlWorkerJob (zero UI-thread cropping!);
+        // fall back to local slicing only if a caller passed a raw full-screen styledBitmap directly.
         val perFacePayloads = HashMap<Int, Bitmap?>(stagedRegions.size)
         val perFacePayloadBounds = HashMap<Int, NormRect?>(stagedRegions.size)
-        val canSliceBitmap = styledBitmap != null && !styledBitmap.isRecycled && stagedRegions.isNotEmpty()
-        if (canSliceBitmap && styledBitmap != null) {
+        if (preSlicedFaceBitmaps.isNotEmpty()) {
+            val activeIds = stagedRegions.map { it.trackId }.toHashSet()
+            for ((tid, pair) in preSlicedFaceBitmaps) {
+                val (bmp, norm) = pair
+                if (tid in activeIds && !bmp.isRecycled) {
+                    perFacePayloads[tid] = bmp
+                    perFacePayloadBounds[tid] = norm
+                } else if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+        } else if (styledBitmap != null && !styledBitmap.isRecycled && stagedRegions.isNotEmpty()) {
             for (region in stagedRegions) {
-                val (cropBmp, cropNorm) = cropFaceLayerBitmap(styledBitmap, region.bounds)
+                val (cropBmp, cropNorm) = sliceFaceBitmap(styledBitmap, region.bounds)
                 if (cropBmp != null) {
                     perFacePayloads[region.trackId] = cropBmp
                     perFacePayloadBounds[region.trackId] = cropNorm
@@ -2755,32 +2792,6 @@ private class ShieldOverlayView(context: Context) : View(context) {
         invalidate()
     }
 
-    private fun cropFaceLayerBitmap(source: Bitmap, normBounds: NormRect): Pair<Bitmap?, NormRect> {
-        val sw = source.width
-        val sh = source.height
-        if (sw <= 1 || sh <= 1 || source.isRecycled) return null to normBounds
-        val padX = (normBounds.width * 0.14f).coerceAtLeast(0.015f)
-        val padY = (normBounds.height * 0.14f).coerceAtLeast(0.015f)
-        val cL = (normBounds.left - padX).coerceIn(0f, 1f)
-        val cT = (normBounds.top - padY).coerceIn(0f, 1f)
-        val cR = (normBounds.right + padX).coerceIn(cL + 0.005f, 1f).coerceAtMost(1f)
-        val cB = (normBounds.bottom + padY).coerceIn(cT + 0.005f, 1f).coerceAtMost(1f)
-        val pxL = (cL * sw).toInt().coerceIn(0, sw - 1)
-        val pxT = (cT * sh).toInt().coerceIn(0, sh - 1)
-        val pxR = (cR * sw).roundToInt().coerceIn(pxL + 1, sw)
-        val pxB = (cB * sh).roundToInt().coerceIn(pxT + 1, sh)
-        val actualNorm = NormRect(
-            pxL.toFloat() / sw,
-            pxT.toFloat() / sh,
-            pxR.toFloat() / sw,
-            pxB.toFloat() / sh
-        )
-        val cropped = runCatching {
-            Bitmap.createBitmap(source, pxL, pxT, pxR - pxL, pxB - pxT)
-        }.getOrNull()
-        return cropped to actualNorm
-    }
-
     override fun onDetachedFromWindow() {
         clearOverlay()
         super.onDetachedFromWindow()
@@ -2789,14 +2800,52 @@ private class ShieldOverlayView(context: Context) : View(context) {
     companion object {
         private const val DEFAULT_OVERLAY_WATCHDOG_TTL_MS = 1950L
         private const val OVERLAY_WATCHDOG_CHECK_MS = 50L
+
+        /**
+         * Slices a padded independent face-crop Bitmap for a single face's Layer A or Layer B.
+         * Safe to call off the UI thread (used inside mlWorkerJob to keep Ping-Pong swaps instant).
+         */
+        fun sliceFaceBitmap(source: Bitmap, normBounds: NormRect): Pair<Bitmap?, NormRect> {
+            val sw = source.width
+            val sh = source.height
+            if (sw <= 1 || sh <= 1 || source.isRecycled) return null to normBounds
+            val padX = (normBounds.width * 0.14f).coerceAtLeast(0.015f)
+            val padY = (normBounds.height * 0.14f).coerceAtLeast(0.015f)
+            val cL = (normBounds.left - padX).coerceIn(0f, 1f)
+            val cT = (normBounds.top - padY).coerceIn(0f, 1f)
+            val cR = (normBounds.right + padX).coerceIn(cL + 0.005f, 1f).coerceAtMost(1f)
+            val cB = (normBounds.bottom + padY).coerceIn(cT + 0.005f, 1f).coerceAtMost(1f)
+            val pxL = (cL * sw).toInt().coerceIn(0, sw - 1)
+            val pxT = (cT * sh).toInt().coerceIn(0, sh - 1)
+            val pxR = (cR * sw).roundToInt().coerceIn(pxL + 1, sw)
+            val pxB = (cB * sh).roundToInt().coerceIn(pxT + 1, sh)
+            val actualNorm = NormRect(
+                pxL.toFloat() / sw,
+                pxT.toFloat() / sh,
+                pxR.toFloat() / sw,
+                pxB.toFloat() / sh
+            )
+            val cropped = runCatching {
+                Bitmap.createBitmap(source, pxL, pxT, pxR - pxL, pxB - pxT)
+            }.getOrNull()
+            return cropped to actualNorm
+        }
     }
 
     private fun stepLerpAndInvalidate(frameTimeNanos: Long) {
-        if (activeRectCount == 0) return
         val now = SystemClock.uptimeMillis()
+        // VSync-aligned lock-free Ping-Pong handoff: flip ANY face whose standby layer finished preparing.
+        val readySwaps = perFaceBuffers.swapAllReady(now)
+        for (res in readySwaps) {
+            val evicted = res.evictedPayload
+            if (evicted != null && !evicted.isRecycled && evicted !== res.activeLayer.payload) {
+                evicted.recycle()
+            }
+        }
+        if (activeRectCount == 0 && readySwaps.isEmpty()) return
         val keepAnimating = stepLerpTowardTargets(now, frameTimeNanos)
         invalidate()
-        if (keepAnimating) {
+        if (keepAnimating || perFaceBuffers.hasAnyPendingReady()) {
             scheduleNextAnimFrame()
         }
     }

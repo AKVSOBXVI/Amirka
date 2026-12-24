@@ -447,4 +447,105 @@ class PerFaceDoubleBufferTest {
         assertEquals(listOf(1), selection.acceptedRegions.map { it.trackingId })
         assertEquals(1, selection.rejectedBounds.size)
     }
+
+    @Test
+    fun `ping pong relay alternates A and B continuously with zero unblurred frames across 60 swaps`() {
+        val manager = PerFaceDoubleBufferManager<Bitmap>()
+        val firstBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val first = manager.updateFace(
+            trackId = 7,
+            region = faceRegion(7, left = 0.20f, top = 0.20f),
+            payload = firstBmp,
+            updatedAtMs = 1_000L
+        )
+        assertTrue(first.swapped)
+        val pair = manager.pairFor(7)!!
+        var prevSlot = first.activeSlot
+        var prevPayload = firstBmp
+
+        for (step in 1..60) {
+            val nextBmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+            // Background preparation keeps old active layer visible & intact until swap.
+            manager.prepareFaceStandby(
+                trackId = 7,
+                region = faceRegion(7, left = 0.20f + (step % 20) * 0.01f, top = 0.20f, vxPerSec = 0.25f),
+                payload = nextBmp,
+                updatedAtMs = 1_000L + step * 8L,
+                markReady = true
+            )
+            assertTrue("Old layer must stay visible while standby prepares", pair.activeLayer().isDisplayable)
+            assertTrue(pair.activeLayer().payload === prevPayload)
+            assertTrue(pair.hasReadyStandby())
+
+            // Atomic Ping-Pong VSync swap.
+            val swapped = manager.swapFaceIfReady(trackId = 7, nowMs = 1_000L + step * 8L)!!
+            assertTrue(swapped.swapped)
+            assertEquals("Slots must strictly alternate A <-> B", prevSlot.other(), swapped.activeSlot)
+            assertTrue("New layer must be active immediately", swapped.activeLayer.isDisplayable)
+            assertTrue("New payload must own active slot", swapped.activeLayer.payload === nextBmp)
+            assertTrue("Old payload must be handed back only after swap", swapped.evictedPayload === prevPayload)
+            assertEquals("Released slot must be EMPTY/ready for next prep", FaceLayerPhase.EMPTY, pair.standbyLayer().phase)
+            assertFalse(pair.hasReadyStandby())
+
+            prevSlot = swapped.activeSlot
+            prevPayload = nextBmp
+        }
+        assertEquals(61L, pair.swapCount())
+        assertEquals(1, manager.activeLayersSnapshot().size)
+        assertEquals(2, manager.totalAllocatedLayers())
+    }
+
+    @Test
+    fun `six faces run independent concurrent ping pong relays without slow-face blocking or unblurred gaps`() {
+        val manager = PerFaceDoubleBufferManager<Bitmap>()
+        for (id in 1..6) {
+            manager.updateFace(
+                trackId = id,
+                region = faceRegion(id, left = 0.03f + (id - 1) * 0.15f, top = 0.20f),
+                payload = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888),
+                updatedAtMs = 1_000L
+            )
+        }
+        assertEquals(6, manager.pairCount())
+        assertEquals(12, manager.totalAllocatedLayers())
+
+        val unblurredSeen = java.util.concurrent.atomic.AtomicInteger(0)
+        val threads = (1..6).map { id ->
+            val iterations = if (id == 6) 4 else 24 // Face 6 simulates slow processing!
+            val delayMs = if (id == 6) 12L else 1L
+            Thread {
+                for (step in 1..iterations) {
+                    val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+                    manager.prepareFaceStandby(
+                        trackId = id,
+                        region = faceRegion(id, left = 0.03f + (id - 1) * 0.15f + (step % 4) * 0.005f, top = 0.20f),
+                        payload = bmp,
+                        updatedAtMs = 1_000L + step * delayMs,
+                        markReady = true
+                    )
+                    if (!manager.pairFor(id)!!.activeLayer().isDisplayable) {
+                        unblurredSeen.incrementAndGet()
+                    }
+                    manager.swapFaceIfReady(trackId = id, nowMs = 1_000L + step * delayMs)
+                    if (!manager.pairFor(id)!!.activeLayer().isDisplayable) {
+                        unblurredSeen.incrementAndGet()
+                    }
+                    Thread.sleep(delayMs)
+                }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000L) }
+
+        assertEquals("Zero unblurred gaps permitted during concurrent swaps", 0, unblurredSeen.get())
+        assertEquals(6, manager.pairCount())
+        assertEquals(12, manager.totalAllocatedLayers())
+        assertEquals(6, manager.activeLayersSnapshot().size)
+        assertTrue(
+            "Fast face #1 must not wait on slow face #6",
+            manager.pairFor(1)!!.swapCount() > manager.pairFor(6)!!.swapCount()
+        )
+        assertEquals(25L, manager.pairFor(1)!!.swapCount())
+        assertEquals(5L, manager.pairFor(6)!!.swapCount())
+    }
 }

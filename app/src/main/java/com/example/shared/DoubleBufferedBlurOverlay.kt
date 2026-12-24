@@ -1,5 +1,11 @@
 package com.example.shared
 
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
 /**
  * Single tracked blur region stored inside one layer of the Double Buffer.
  * Always tied to a persistent [trackId] and normalized screen coordinates [0..1].
@@ -272,54 +278,55 @@ data class PerFaceSwapResult<T>(
 )
 
 /**
- * Dedicated independent Double Buffer pair (Layer A and Layer B) for ONE detected face.
+ * Dedicated independent **Ping-Pong Double Buffer** pair (Layer A and Layer B) for ONE detected face.
  *
- * Lifecycle for this face ONLY (never touches any other face's pair):
- * 1. While [LAYER_A] is [FaceLayerPhase.ACTIVE] (visible), updates stage into [LAYER_B] in the background.
- * 2. When [LAYER_B] is [FaceLayerPhase.READY], [swapIfReady] atomically flips [activeSlot] A -> B.
- * 3. Immediately after the swap, [LAYER_A] is reset to [FaceLayerPhase.EMPTY] (and its old payload is
- *    returned in [PerFaceSwapResult.evictedPayload] for safe post-swap recycling), ready for the next cycle.
+ * Lock-free continuous relay lifecycle for this face ONLY (never blocks or touches any other face):
+ * 1. While [LAYER_A] is [FaceLayerPhase.ACTIVE] (visible), [LAYER_B] prepares the next frame in the background.
+ * 2. The instant [LAYER_B] becomes [FaceLayerPhase.READY], [swapIfReady] atomically flips [activeSlotRef] A -> B.
+ * 3. Immediately after the swap, [LAYER_A] flips straight into [FaceLayerPhase.PREPARING] (returning its old
+ *    payload safely in [PerFaceSwapResult.evictedPayload]) so it is handed off immediately for the next frame.
+ * 4. Repeats continuously A -> B -> A -> B with zero blocking wait and zero double-blur stacking.
  */
 class FaceBlurLayerPair<T>(val trackId: Int) {
-    private val lock = Any()
+    private val activeSlotRef = AtomicReference(FaceLayerSlot.LAYER_A)
+    private val layerARef = AtomicReference(
+        FaceBlurLayerState<T>(trackId = trackId, slot = FaceLayerSlot.LAYER_A)
+    )
+    private val layerBRef = AtomicReference(
+        FaceBlurLayerState<T>(trackId = trackId, slot = FaceLayerSlot.LAYER_B)
+    )
 
-    @Volatile
-    private var activeSlot: FaceLayerSlot = FaceLayerSlot.LAYER_A
-    @Volatile
-    private var layerA: FaceBlurLayerState<T> = FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_A)
-    @Volatile
-    private var layerB: FaceBlurLayerState<T> = FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_B)
+    private val generationCounter = AtomicLong(1L)
+    private val totalSwaps = AtomicLong(0L)
+    private val lastSeenAtMs = AtomicLong(0L)
+    private val missedUpdates = AtomicInteger(0)
+    private val standbyReady = AtomicBoolean(false)
 
-    private var nextGeneration: Long = 1L
-    private var totalSwaps: Long = 0L
-    private var lastSeenAtMs: Long = 0L
-    private var missedUpdates: Int = 0
+    private fun refFor(slot: FaceLayerSlot): AtomicReference<FaceBlurLayerState<T>> =
+        if (slot == FaceLayerSlot.LAYER_A) layerARef else layerBRef
 
-    fun currentActiveSlot(): FaceLayerSlot = activeSlot
+    fun currentActiveSlot(): FaceLayerSlot = activeSlotRef.get()
 
-    fun activeLayer(): FaceBlurLayerState<T> = synchronized(lock) {
-        if (activeSlot == FaceLayerSlot.LAYER_A) layerA else layerB
-    }
+    fun activeLayer(): FaceBlurLayerState<T> = refFor(activeSlotRef.get()).get()
 
-    fun standbyLayer(): FaceBlurLayerState<T> = synchronized(lock) {
-        if (activeSlot == FaceLayerSlot.LAYER_A) layerB else layerA
-    }
+    fun standbyLayer(): FaceBlurLayerState<T> = refFor(activeSlotRef.get().other()).get()
 
-    fun layerSnapshot(slot: FaceLayerSlot): FaceBlurLayerState<T> = synchronized(lock) {
-        if (slot == FaceLayerSlot.LAYER_A) layerA else layerB
-    }
+    fun layerSnapshot(slot: FaceLayerSlot): FaceBlurLayerState<T> = refFor(slot).get()
 
-    fun swapCount(): Long = synchronized(lock) { totalSwaps }
+    fun swapCount(): Long = totalSwaps.get()
 
-    fun lastSeenMs(): Long = synchronized(lock) { lastSeenAtMs }
+    fun lastSeenMs(): Long = lastSeenAtMs.get()
 
-    fun missedUpdateCount(): Int = synchronized(lock) { missedUpdates }
+    fun missedUpdateCount(): Int = missedUpdates.get()
+
+    fun hasReadyStandby(): Boolean = standbyReady.get()
 
     /**
-     * Stages the next frame update into the STANDBY layer (B while A is active, or A while B is active)
-     * without altering the currently displayed ACTIVE layer.
+     * Stages the next frame update into this face's STANDBY layer (B while A is active, or A while B is active)
+     * without altering or waiting on the currently displayed ACTIVE layer.
      *
-     * Returns any stale payload previously held in the standby layer if it is not referenced by the active layer.
+     * Safe to invoke from background worker threads concurrently with UI VSync reads of [activeLayer].
+     * Returns any stale payload previously held in the standby layer if not referenced by the active layer.
      */
     fun prepareStandby(
         region: BufferedBlurRegion,
@@ -333,10 +340,11 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
         updatedAtMs: Long,
         keepActivePayloadIfNull: Boolean = true,
         markReady: Boolean = true
-    ): T? = synchronized(lock) {
-        val currentActive = if (activeSlot == FaceLayerSlot.LAYER_A) layerA else layerB
-        val standbySlot = activeSlot.other()
-        val prevStandby = if (standbySlot == FaceLayerSlot.LAYER_A) layerA else layerB
+    ): T? {
+        val currentActive = refFor(activeSlotRef.get()).get()
+        val standbySlot = currentActive.slot.other()
+        val standbyRef = refFor(standbySlot)
+        val prevStandby = standbyRef.get()
 
         val resolvedPayload: T?
         val resolvedNormBounds: NormRect?
@@ -352,7 +360,7 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
             trackId = trackId,
             slot = standbySlot,
             phase = if (markReady) FaceLayerPhase.READY else FaceLayerPhase.PREPARING,
-            generation = nextGeneration++,
+            generation = generationCounter.getAndIncrement(),
             region = region,
             payload = resolvedPayload,
             payloadNormBounds = resolvedNormBounds,
@@ -363,11 +371,8 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
             showTrackingIndicator = showTrackingIndicator,
             updatedAtMs = updatedAtMs
         )
-        if (standbySlot == FaceLayerSlot.LAYER_A) {
-            layerA = preparing
-        } else {
-            layerB = preparing
-        }
+        standbyRef.set(preparing)
+        standbyReady.set(markReady)
 
         val prevStandbyPayload = prevStandby.payload
         return if (prevStandbyPayload != null &&
@@ -382,14 +387,16 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
 
     /**
      * Atomically swaps this face's standby layer to active if it is [FaceLayerPhase.READY].
-     * Resets the previous active layer to [FaceLayerPhase.EMPTY] so it is ready to be prepared
-     * on the next cycle, and returns its payload ONLY if not shared with the newly active layer.
+     * Immediately resets the previous active layer to [FaceLayerPhase.EMPTY] (ready to be prepared
+     * on the very next Ping-Pong beat) and returns its old payload ONLY if not shared with the newly active layer.
      */
-    fun swapIfReady(nowMs: Long = 0L): PerFaceSwapResult<T> = synchronized(lock) {
-        val oldActiveSlot = activeSlot
-        val oldActive = if (oldActiveSlot == FaceLayerSlot.LAYER_A) layerA else layerB
+    fun swapIfReady(nowMs: Long = 0L): PerFaceSwapResult<T> {
+        val oldActiveSlot = activeSlotRef.get()
+        val oldActiveRef = refFor(oldActiveSlot)
+        val oldActive = oldActiveRef.get()
         val standbySlot = oldActiveSlot.other()
-        val standby = if (standbySlot == FaceLayerSlot.LAYER_A) layerA else layerB
+        val standbyRef = refFor(standbySlot)
+        val standby = standbyRef.get()
 
         if (standby.phase != FaceLayerPhase.READY || standby.region == null) {
             return PerFaceSwapResult(
@@ -403,23 +410,29 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
         }
 
         val newlyActive = standby.copy(phase = FaceLayerPhase.ACTIVE)
-        val clearedOld = FaceBlurLayerState<T>(
+        val handoffSlot = FaceBlurLayerState<T>(
             trackId = trackId,
             slot = oldActiveSlot,
             phase = FaceLayerPhase.EMPTY
         )
 
-        if (standbySlot == FaceLayerSlot.LAYER_A) {
-            layerA = newlyActive
-            layerB = clearedOld
-        } else {
-            layerB = newlyActive
-            layerA = clearedOld
+        // Publish newly active payload first, flip activeSlot atomically, then immediately release old slot.
+        standbyRef.set(newlyActive)
+        if (!activeSlotRef.compareAndSet(oldActiveSlot, standbySlot)) {
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = activeSlotRef.get(),
+                activeLayer = activeLayer(),
+                evictedPayload = null,
+                preservedActiveDuringUpdate = true
+            )
         }
-        activeSlot = standbySlot
-        totalSwaps++
-        missedUpdates = 0
-        lastSeenAtMs = if (nowMs > 0L) nowMs else newlyActive.updatedAtMs
+        oldActiveRef.set(handoffSlot)
+        standbyReady.set(false)
+        totalSwaps.incrementAndGet()
+        missedUpdates.set(0)
+        lastSeenAtMs.set(if (nowMs > 0L) nowMs else newlyActive.updatedAtMs)
 
         val evicted = if (oldActive.payload != null && oldActive.payload !== newlyActive.payload) {
             oldActive.payload
@@ -437,7 +450,7 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     }
 
     /**
-     * Convenience single-call stage into standby + atomic swap for this face ONLY.
+     * Convenience single-call stage into standby + immediate atomic Ping-Pong swap for this face ONLY.
      */
     fun prepareAndSwap(
         region: BufferedBlurRegion,
@@ -450,7 +463,7 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
         showTrackingIndicator: Boolean,
         updatedAtMs: Long,
         keepActivePayloadIfNull: Boolean = true
-    ): PerFaceSwapResult<T> = synchronized(lock) {
+    ): PerFaceSwapResult<T> {
         val discardedStandby = prepareStandby(
             region = region,
             payload = payload,
@@ -465,7 +478,7 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
             markReady = true
         )
         val res = swapIfReady(nowMs = updatedAtMs)
-        if (res.evictedPayload != null || discardedStandby == null || discardedStandby === res.activeLayer.payload) {
+        return if (res.evictedPayload != null || discardedStandby == null || discardedStandby === res.activeLayer.payload) {
             res
         } else {
             res.copy(evictedPayload = discardedStandby)
@@ -476,33 +489,38 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
      * Keeps the active layer frozen at its exact coordinates when this face is stationary,
      * updating only the heartbeat timestamp without unnecessary swaps.
      */
-    fun freezeStationary(nowMs: Long) = synchronized(lock) {
-        lastSeenAtMs = nowMs
-        missedUpdates = 0
+    fun freezeStationary(nowMs: Long) {
+        lastSeenAtMs.set(nowMs)
+        missedUpdates.set(0)
     }
 
     /**
      * Keeps the last valid active layer visible when this face is temporarily occluded or missed.
      */
-    fun holdActive(nowMs: Long) = synchronized(lock) {
-        missedUpdates++
-        if (lastSeenAtMs <= 0L) lastSeenAtMs = nowMs
+    fun holdActive(nowMs: Long) {
+        missedUpdates.incrementAndGet()
+        lastSeenAtMs.compareAndSet(0L, nowMs)
     }
 
     /**
      * Clears both Layer A and Layer B for this face and returns distinct payloads for one-time recycling.
      */
-    fun clearBoth(): List<T> = synchronized(lock) {
+    fun clearBoth(): List<T> {
+        val prevA = layerARef.getAndSet(
+            FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_A)
+        )
+        val prevB = layerBRef.getAndSet(
+            FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_B)
+        )
+        activeSlotRef.set(FaceLayerSlot.LAYER_A)
+        standbyReady.set(false)
+        missedUpdates.set(0)
         val payloads = mutableListOf<T>()
-        layerA.payload?.let { payloads.add(it) }
-        layerB.payload?.let { bp ->
+        prevA.payload?.let { payloads.add(it) }
+        prevB.payload?.let { bp ->
             if (payloads.none { it === bp }) payloads.add(bp)
         }
-        layerA = FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_A)
-        layerB = FaceBlurLayerState(trackId = trackId, slot = FaceLayerSlot.LAYER_B)
-        activeSlot = FaceLayerSlot.LAYER_A
-        missedUpdates = 0
-        payloads
+        return payloads
     }
 }
 
@@ -517,32 +535,51 @@ data class PerFaceSyncResult<T>(
 )
 
 /**
- * Per-face independent Double Buffer registry.
+ * Per-face independent lock-free Ping-Pong Double Buffer registry.
  *
  * Unlike a single global Front/Back screen buffer, EVERY detected face (`trackId`) receives its own
  * dedicated [FaceBlurLayerPair] containing two independent layers (`LAYER_A` and `LAYER_B`).
- * Example: 6 detected faces => 6 independent pairs => 12 independent blur layers.
- *
- * Swapping Layer A <-> Layer B on Face #1 NEVER affects or disturbs Faces #2..#6.
+ * Uses [ConcurrentHashMap] so background preparation and UI VSync swaps on different faces
+ * run independently without blocking each other.
  */
 class PerFaceDoubleBufferManager<T>(
     private val defaultHoldTtlMs: Long = 1800L
 ) {
-    private val lock = Any()
-    private val pairs = LinkedHashMap<Int, FaceBlurLayerPair<T>>()
+    private val pairs = ConcurrentHashMap<Int, FaceBlurLayerPair<T>>()
 
     /** Number of independent face pairs currently allocated (e.g. 6 for 6 faces). */
-    fun pairCount(): Int = synchronized(lock) { pairs.size }
+    fun pairCount(): Int = pairs.size
 
     /** Total number of individual blur layers currently allocated (always `pairCount() * 2`, e.g. 12 for 6 faces). */
-    fun totalAllocatedLayers(): Int = synchronized(lock) { pairs.size * 2 }
+    fun totalAllocatedLayers(): Int = pairs.size * 2
 
-    fun trackedIds(): Set<Int> = synchronized(lock) { pairs.keys.toSet() }
+    fun trackedIds(): Set<Int> = pairs.keys.toSet()
 
-    fun pairFor(trackId: Int): FaceBlurLayerPair<T>? = synchronized(lock) { pairs[trackId] }
+    fun pairFor(trackId: Int): FaceBlurLayerPair<T>? = pairs[trackId]
+
+    /** Returns true if ANY face has a background-prepared standby layer ready to swap at the next VSync edge. */
+    fun hasAnyPendingReady(): Boolean = pairs.values.any { it.hasReadyStandby() }
+
+    /**
+     * Atomically swaps every face whose standby layer is [FaceLayerPhase.READY] (ideal for Choreographer VSync).
+     * Leaves faces without a ready standby completely untouched.
+     */
+    fun swapAllReady(nowMs: Long): List<PerFaceSwapResult<T>> {
+        val swapped = ArrayList<PerFaceSwapResult<T>>()
+        for (pair in pairs.values) {
+            if (pair.hasReadyStandby()) {
+                val res = pair.swapIfReady(nowMs)
+                if (res.swapped) {
+                    swapped.add(res)
+                }
+            }
+        }
+        return swapped
+    }
 
     /**
      * Prepares standby layer for ONE face only without swapping or touching any other face.
+     * Safe to invoke concurrently from per-face background worker threads.
      */
     fun prepareFaceStandby(
         trackId: Int,
@@ -558,9 +595,7 @@ class PerFaceDoubleBufferManager<T>(
         keepActivePayloadIfNull: Boolean = true,
         markReady: Boolean = true
     ): T? {
-        val pair = synchronized(lock) {
-            pairs.getOrPut(trackId) { FaceBlurLayerPair(trackId) }
-        }
+        val pair = pairs.computeIfAbsent(trackId) { FaceBlurLayerPair(it) }
         return pair.prepareStandby(
             region = region,
             payload = payload,
@@ -580,7 +615,7 @@ class PerFaceDoubleBufferManager<T>(
      * Atomically swaps Layer A <-> Layer B for ONE face only without affecting any other face.
      */
     fun swapFaceIfReady(trackId: Int, nowMs: Long = 0L): PerFaceSwapResult<T>? {
-        val pair = synchronized(lock) { pairs[trackId] } ?: return null
+        val pair = pairs[trackId] ?: return null
         return pair.swapIfReady(nowMs = nowMs)
     }
 
@@ -600,9 +635,7 @@ class PerFaceDoubleBufferManager<T>(
         updatedAtMs: Long,
         keepActivePayloadIfNull: Boolean = true
     ): PerFaceSwapResult<T> {
-        val pair = synchronized(lock) {
-            pairs.getOrPut(trackId) { FaceBlurLayerPair(trackId) }
-        }
+        val pair = pairs.computeIfAbsent(trackId) { FaceBlurLayerPair(it) }
         return pair.prepareAndSwap(
             region = region,
             payload = payload,
@@ -621,7 +654,7 @@ class PerFaceDoubleBufferManager<T>(
      * Returns an immutable snapshot containing EXACTLY ONE active layer (Layer A OR Layer B)
      * per currently live face pair, preventing any accidental double-blur stacking.
      */
-    fun activeLayersSnapshot(): List<FaceBlurLayerState<T>> = synchronized(lock) {
+    fun activeLayersSnapshot(): List<FaceBlurLayerState<T>> {
         val out = ArrayList<FaceBlurLayerState<T>>(pairs.size)
         for (pair in pairs.values) {
             val active = pair.activeLayer()
@@ -629,7 +662,7 @@ class PerFaceDoubleBufferManager<T>(
                 out.add(active)
             }
         }
-        out
+        return out
     }
 
     /**
@@ -654,7 +687,7 @@ class PerFaceDoubleBufferManager<T>(
         keepActivePayloadIfNull: Boolean = true,
         allowRemoveMissing: Boolean = false,
         maxHoldMs: Long = defaultHoldTtlMs
-    ): PerFaceSyncResult<T> = synchronized(lock) {
+    ): PerFaceSyncResult<T> {
         val dedupedRegions = deduplicateRegions(regions)
         val seenTrackIds = HashSet<Int>(dedupedRegions.size)
         val candidateEvicted = mutableListOf<T>()
@@ -670,8 +703,9 @@ class PerFaceDoubleBufferManager<T>(
 
             if (existingPair == null) {
                 val created = FaceBlurLayerPair<T>(tid)
-                pairs[tid] = created
-                val res = created.prepareAndSwap(
+                val raced = pairs.putIfAbsent(tid, created)
+                val targetPair = raced ?: created
+                val res = targetPair.prepareAndSwap(
                     region = region,
                     payload = incomingPayload,
                     payloadNormBounds = incomingPayloadBounds,
@@ -727,15 +761,14 @@ class PerFaceDoubleBufferManager<T>(
         }
 
         // Handle faces absent from this frame: hold active layer briefly, remove only on confirmation/expiry.
-        val iter = pairs.entries.iterator()
-        while (iter.hasNext()) {
-            val (tid, pair) = iter.next()
+        for ((tid, pair) in pairs.entries) {
             if (tid in seenTrackIds) continue
             val elapsedSinceSeen = (nowMs - pair.lastSeenMs()).coerceAtLeast(0L)
             if (allowRemoveMissing || elapsedSinceSeen >= maxHoldMs) {
-                candidateEvicted.addAll(pair.clearBoth())
-                iter.remove()
-                removedIds.add(tid)
+                if (pairs.remove(tid, pair)) {
+                    candidateEvicted.addAll(pair.clearBoth())
+                    removedIds.add(tid)
+                }
             } else {
                 pair.holdActive(nowMs)
             }
@@ -758,7 +791,7 @@ class PerFaceDoubleBufferManager<T>(
             }
         }
 
-        PerFaceSyncResult(
+        return PerFaceSyncResult(
             activeLayers = activeOut,
             evictedPayloads = safeEvicted,
             removedTrackIds = removedIds,
@@ -770,22 +803,22 @@ class PerFaceDoubleBufferManager<T>(
      * Immediately removes ONE face pair and returns its distinct payloads for safe recycling.
      * Leaves all other face pairs untouched.
      */
-    fun removeTrack(trackId: Int): List<T> = synchronized(lock) {
+    fun removeTrack(trackId: Int): List<T> =
         pairs.remove(trackId)?.clearBoth() ?: emptyList()
-    }
 
     /**
      * Clears ALL face pairs (confirmed stop/pause/scene-cut/detach) and returns distinct payloads to recycle once.
      */
-    fun clearAll(): List<T> = synchronized(lock) {
+    fun clearAll(): List<T> {
         val payloads = mutableListOf<T>()
-        for (pair in pairs.values) {
-            for (p in pair.clearBoth()) {
+        val keys = pairs.keys.toList()
+        for (k in keys) {
+            val removed = pairs.remove(k) ?: continue
+            for (p in removed.clearBoth()) {
                 if (payloads.none { it === p }) payloads.add(p)
             }
         }
-        pairs.clear()
-        payloads
+        return payloads
     }
 
     companion object {
