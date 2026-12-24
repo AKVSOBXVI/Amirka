@@ -461,14 +461,14 @@ class PersonDetectorEngine(
         val highScrutiny = aiObservationLevel != AiObservationLevel.FAST_RESPONSE ||
             personFilter != PersonFilter.WOMEN_AND_MEN
 
-        // Enforce compact 240-320px inference cap in streamMode for real-time responsiveness,
+        // Adaptive 224-384px inference cap in streamMode for responsive real-time detection,
         // while keeping returned face/eye/contour coordinates accurately rescaled back to caller bitmap size.
         val (iw, ih) = if (streamMode) {
             val streamCap = (maxScanDimensionPx ?: if (isReacquisitionSweepActive(safeElapsedRealtime())) {
                 REACQUISITION_MAX_SIDE_PX
             } else {
                 FAST_SCAN_MAX_SIDE_PX
-            }).coerceIn(240, 320)
+            }).coerceIn(224, 384)
             val srcMax = max(bitmap.width.coerceAtLeast(1), bitmap.height.coerceAtLeast(1))
             if (srcMax <= streamCap) {
                 bitmap.width.coerceAtLeast(1) to bitmap.height.coerceAtLeast(1)

@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -72,6 +73,10 @@ import com.example.domain.model.PowerProfile
 import com.example.domain.model.ScreenShieldStatus
 import com.example.domain.model.StrictPersonFilterEngine
 import com.example.domain.model.TemporalGenderStabilizer
+import com.example.shared.AdaptiveResolutionController
+import com.example.shared.DevicePerformanceTier
+import com.example.shared.ShieldPipelineMetrics
+import com.example.shared.ShieldPipelineTelemetry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -117,9 +122,14 @@ class ScreenShieldService : Service() {
         private const val CHANNEL_ID = "ghadd_screen_shield_channel"
         private const val NOTIFICATION_ID = 4019
         private const val LOCKED_NOTICE_COOLDOWN_MS = 1800L
+        private const val STATUS_PUBLISH_THROTTLE_MS = 250L
+        private const val TELEMETRY_PUBLISH_INTERVAL_MS = 400L
 
         private val _status = MutableStateFlow<ScreenShieldStatus>(ScreenShieldStatus.Inactive)
         val status: StateFlow<ScreenShieldStatus> = _status.asStateFlow()
+
+        private val _telemetry = MutableStateFlow<ShieldPipelineMetrics?>(null)
+        val telemetry: StateFlow<ShieldPipelineMetrics?> = _telemetry.asStateFlow()
 
         fun start(
             context: Context,
@@ -185,6 +195,30 @@ class ScreenShieldService : Service() {
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
+    private var deviceTier: DevicePerformanceTier = DevicePerformanceTier.BALANCED
+    private var adaptiveController = AdaptiveResolutionController(deviceTier, batterySaverActive = false)
+    private val pipelineTelemetry = ShieldPipelineTelemetry()
+    private val lastTelemetryPublishMsAtomic = AtomicLong(0L)
+    private val lastStatusPublishMsAtomic = AtomicLong(0L)
+    @Volatile
+    private var lastPublishedRegions: Int = -1
+    @Volatile
+    private var lastPublishedPaused: Boolean = false
+    @Volatile
+    private var lastPublishedLocked: Boolean = false
+
+    private fun resolveDeviceTier(): DevicePerformanceTier {
+        val am = getSystemService(ACTIVITY_SERVICE) as? ActivityManager
+        val isLowRam = am?.isLowRamDevice == true
+        val memClassMb = am?.memoryClass ?: 256
+        val cpuCores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        return AdaptiveResolutionController.resolveDeviceTier(
+            isLowRamDevice = isLowRam,
+            memoryClassMb = memClassMb,
+            cpuCores = cpuCores
+        )
+    }
+
     private fun reconfigureTrackersForSettings(s: AppSettings) {
         val absenceFrames = maxOf(s.effectiveAbsenceConfirmFrames, PersonMotionTracker.VIDEO_MAX_HOLD_MISSED_FRAMES)
         motionTracker = PersonMotionTracker(
@@ -194,6 +228,10 @@ class ScreenShieldService : Service() {
         )
         haloTracker = HaloMotionTracker(
             maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, s.effectiveStaleBoxTtlMs)
+        )
+        adaptiveController = AdaptiveResolutionController(
+            tier = deviceTier,
+            batterySaverActive = s.powerProfile == PowerProfile.BATTERY_SAVER
         )
     }
 
@@ -222,6 +260,7 @@ class ScreenShieldService : Service() {
         capacity = Channel.CONFLATED,
         onUndeliveredElement = { dropped ->
             mlQueueDroppedCount.incrementAndGet()
+            pipelineTelemetry.onStaleFrameDropped()
             if (!dropped.bitmap.isRecycled) dropped.bitmap.recycle()
         }
     )
@@ -303,6 +342,8 @@ class ScreenShieldService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        deviceTier = resolveDeviceTier()
+        adaptiveController = AdaptiveResolutionController(deviceTier, batterySaverActive = false)
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(applicationContext)
         detector = PersonDetectorEngine(applicationContext)
         settingsRepo = SettingsRepository(applicationContext)
@@ -445,8 +486,20 @@ class ScreenShieldService : Service() {
         updateNotification()
     }
 
-    private fun publishActiveStatus(detectedRegions: Int, lastScanMs: Long) {
+    private fun publishActiveStatus(detectedRegions: Int, lastScanMs: Long, force: Boolean = false) {
         if (mediaProjection == null) return
+        val nowMs = SystemClock.elapsedRealtime()
+        val stateChanged = force ||
+            detectedRegions != lastPublishedRegions ||
+            isPaused != lastPublishedPaused ||
+            isAutoLocked != lastPublishedLocked
+        if (!stateChanged && (nowMs - lastStatusPublishMsAtomic.get()) < STATUS_PUBLISH_THROTTLE_MS) {
+            return
+        }
+        lastStatusPublishMsAtomic.set(nowMs)
+        lastPublishedRegions = detectedRegions
+        lastPublishedPaused = isPaused
+        lastPublishedLocked = isAutoLocked
         _status.value = ScreenShieldStatus.Active(
             isPaused = isPaused,
             detectedRegions = detectedRegions,
@@ -592,7 +645,8 @@ class ScreenShieldService : Service() {
         screenDensity = metrics.densityDpi
 
         val maxSide = max(screenWidth, screenHeight).toFloat()
-        val scale = (960f / maxSide).coerceAtMost(1f)
+        val capSide = adaptiveController.currentPlan().captureMaxSidePx.toFloat()
+        val scale = (capSide / maxSide).coerceAtMost(1f)
         captureWidth = ((screenWidth * scale).roundToInt() / 2 * 2).coerceAtLeast(360)
         captureHeight = ((screenHeight * scale).roundToInt() / 2 * 2).coerceAtLeast(360)
     }
@@ -642,7 +696,8 @@ class ScreenShieldService : Service() {
         captureHandler = Handler(thread.looper)
 
         frameChannel = Channel(Channel.CONFLATED)
-        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 2)
+        // Triple-buffered ImageReader reduces compositor stalls while acquireLatestImage() still drains to the newest frame only.
+        val reader = ImageReader.newInstance(captureWidth, captureHeight, PixelFormat.RGBA_8888, 3)
         imageReader = reader
         reader.setOnImageAvailableListener({
             frameChannel.trySend(Unit)
@@ -673,16 +728,22 @@ class ScreenShieldService : Service() {
             capacity = Channel.CONFLATED,
             onUndeliveredElement = { dropped ->
                 mlQueueDroppedCount.incrementAndGet()
+                pipelineTelemetry.onStaleFrameDropped()
                 if (!dropped.bitmap.isRecycled) dropped.bitmap.recycle()
             }
         )
         mlQueueDroppedCount.set(0L)
+        pipelineTelemetry.reset()
+        lastTelemetryPublishMsAtomic.set(0L)
+        lastStatusPublishMsAtomic.set(0L)
+        lastPublishedRegions = -1
         isMlWorkerBusy.set(false)
         hasLockedOverlayBitmap = false
         lastDetectorRunMsAtomic.set(0L)
 
         val initSettings = currentSettings
         reconfigureTrackersForSettings(initSettings)
+        _telemetry.value = pipelineTelemetry.snapshot()
 
         mlWorkerJob = serviceScope.launch(Dispatchers.Default) {
             var lastRenderedStyle = initSettings.blurStyle
@@ -963,10 +1024,15 @@ class ScreenShieldService : Service() {
                         }
 
                         val isSolidStyle = isSolidOverlayStyle(activeSettings.blurStyle)
+                        val blurPlan = adaptiveController.currentPlan()
                         val styledLayer = if (shouldRenderBlurLayer && !isSolidStyle) {
                             val styleSource = downscaleForShieldBlurLayer(
                                 source = frameBitmap,
-                                maxSide = if (isProvisional) 224 else 320
+                                maxSide = if (isProvisional) {
+                                    blurPlan.provisionalBlurLayerMaxSidePx
+                                } else {
+                                    blurPlan.blurLayerMaxSidePx
+                                }
                             )
                             BlurRenderer.createStyledBackgroundLayer(
                                 source = styleSource,
@@ -1036,10 +1102,11 @@ class ScreenShieldService : Service() {
                     }
 
                     val detectStartMs = SystemClock.elapsedRealtime()
+                    val adaptivePlan = adaptiveController.currentPlan()
                     val scanCapPx = if (detector.isReacquisitionSweepActive(detectStartMs)) {
-                        PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
+                        adaptivePlan.reacquisitionMaxSidePx
                     } else {
-                        PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                        adaptivePlan.mlInputMaxSidePx
                     }
                     val rawDetection = detector.detect(
                         bitmap = frameBitmap,
@@ -1060,6 +1127,20 @@ class ScreenShieldService : Service() {
                         }
                     )
                     processShieldDetection(rawDetection, isProvisional = false)
+                    val detectDoneMs = SystemClock.elapsedRealtime()
+                    val detectLatencyMs = (detectDoneMs - detectStartMs).coerceAtLeast(1L)
+                    val updatedPlan = adaptiveController.recordInferenceLatency(detectLatencyMs, detectDoneMs)
+                    pipelineTelemetry.onFrameProcessed(
+                        latencyMs = detectLatencyMs,
+                        nowMs = detectDoneMs,
+                        hasActiveBlur = hasActiveDetections,
+                        mlMaxSidePx = updatedPlan.mlInputMaxSidePx,
+                        confirmedSceneCut = isFullSceneCut
+                    )
+                    if ((detectDoneMs - lastTelemetryPublishMsAtomic.get()) >= TELEMETRY_PUBLISH_INTERVAL_MS) {
+                        lastTelemetryPublishMsAtomic.set(detectDoneMs)
+                        _telemetry.value = pipelineTelemetry.snapshot()
+                    }
                 } finally {
                     if (!frameBitmap.isRecycled) frameBitmap.recycle()
                     isMlWorkerBusy.set(false)
@@ -1076,6 +1157,7 @@ class ScreenShieldService : Service() {
             var lastObsLevel = initSettings.aiObservationLevel
             var lastConfThreshold = initSettings.confidenceThreshold
             var lastImmediateClear = initSettings.immediateClearOnAbsence
+            var lastPowerProfile = initSettings.powerProfile
             var lastStyleSig = buildStyleSignature(initSettings)
             var lastUiPushMs = 0L
             var lastUiPushedNorm: List<RectF> = emptyList()
@@ -1090,6 +1172,15 @@ class ScreenShieldService : Service() {
                     val obsChanged = activeSettings.aiObservationLevel != lastObsLevel
                     val confChanged = abs(activeSettings.confidenceThreshold - lastConfThreshold) > 0.01f
                     val immediateClearChanged = activeSettings.immediateClearOnAbsence != lastImmediateClear
+                    val powerProfileChanged = activeSettings.powerProfile != lastPowerProfile
+
+                    if (powerProfileChanged && !(filterChanged || targetChanged || obsChanged || confChanged || immediateClearChanged)) {
+                        lastPowerProfile = activeSettings.powerProfile
+                        adaptiveController = AdaptiveResolutionController(
+                            tier = deviceTier,
+                            batterySaverActive = activeSettings.powerProfile == PowerProfile.BATTERY_SAVER
+                        )
+                    }
 
                     if (filterChanged || targetChanged || obsChanged || confChanged || immediateClearChanged) {
                         lastFilter = activeSettings.personFilter
@@ -1097,6 +1188,7 @@ class ScreenShieldService : Service() {
                         lastObsLevel = activeSettings.aiObservationLevel
                         lastConfThreshold = activeSettings.confidenceThreshold
                         lastImmediateClear = activeSettings.immediateClearOnAbsence
+                        lastPowerProfile = activeSettings.powerProfile
                         reconfigureTrackersForSettings(activeSettings)
                         motionTracker.reset()
                         haloTracker.reset()
@@ -1136,7 +1228,9 @@ class ScreenShieldService : Service() {
                     var dispatchedSceneChange = SceneChangeType.STATIC
                     var dispatchedScrollDelta = 0f
 
+                    val loopPlan = adaptiveController.currentPlan()
                     if (frameBitmap != null) {
+                        pipelineTelemetry.onFrameCaptured()
                         val maskedRegions = if (hasActiveDetections) activeNormalizedRegions else emptyList()
                         val diff = sceneAnalyzer.analyzeContextualDiff(
                             bitmap = frameBitmap,
@@ -1146,9 +1240,6 @@ class ScreenShieldService : Service() {
                         dispatchedSceneChange = diff.changeType
                         dispatchedScrollDelta = diff.backgroundScrollDelta
                         val isFullSceneCut = dispatchedSceneChange == SceneChangeType.SCENE_CUT
-                        val regionOrEntryChanged = diff.newEntryDetected ||
-                            diff.backgroundScrollDelta >= 12f ||
-                            diff.regionVisualChanges.any { it }
 
                         val confirmedFullSceneCut = if (isFullSceneCut) {
                             consecutiveSceneCutFrames++
@@ -1175,14 +1266,23 @@ class ScreenShieldService : Service() {
                             mainHandler.post { overlayView?.clearOverlay() }
                         }
 
-                        val inReacquireSweep = detector.isReacquisitionSweepActive(loopStart)
-                        lastMlDispatchMs = loopStart
-                        val mlMaxSide = if (inReacquireSweep) {
-                            PersonDetectorEngine.REACQUISITION_MAX_SIDE_PX
-                        } else {
-                            PersonDetectorEngine.FAST_SCAN_MAX_SIDE_PX
+                        val shouldEnqueueNow = !isMlWorkerBusy.get() ||
+                            dispatchedSceneChange != SceneChangeType.STATIC ||
+                            diff.newEntryDetected ||
+                            diff.backgroundScrollDelta >= 8f ||
+                            diff.regionVisualChanges.any { it } ||
+                            (loopStart - lastMlDispatchMs) >= loopPlan.minMlEnqueueIntervalMs
+
+                        if (shouldEnqueueNow) {
+                            val inReacquireSweep = detector.isReacquisitionSweepActive(loopStart)
+                            lastMlDispatchMs = loopStart
+                            val mlMaxSide = if (inReacquireSweep) {
+                                loopPlan.reacquisitionMaxSidePx
+                            } else {
+                                loopPlan.mlInputMaxSidePx
+                            }
+                            dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
                         }
-                        dispatchBitmap = cloneForMlWorker(frameBitmap, maxSide = mlMaxSide)
                     }
 
                     if (dispatchBitmap != null) {
@@ -1198,6 +1298,7 @@ class ScreenShieldService : Service() {
                         )
                         if (sent.isFailure) {
                             mlQueueDroppedCount.incrementAndGet()
+                            pipelineTelemetry.onStaleFrameDropped()
                             if (!dispatchBitmap.isRecycled) dispatchBitmap.recycle()
                         }
                     }
@@ -1280,7 +1381,12 @@ class ScreenShieldService : Service() {
                         lastScanMs = elapsed
                     )
 
-                    delay(SCAN_INTERVAL_MS)
+                    val loopDelayMs = if (hasActiveDetections || dispatchedSceneChange != SceneChangeType.STATIC) {
+                        loopPlan.motionLoopDelayMs
+                    } else {
+                        loopPlan.idleLoopDelayMs
+                    }
+                    delay(loopDelayMs)
                 }
             } finally {
                 releaseCaptureScratchBitmaps()
@@ -1489,6 +1595,7 @@ class ScreenShieldService : Service() {
             runCatching { windowManager?.removeViewImmediate(view) }
         }
 
+        _telemetry.value = pipelineTelemetry.snapshot()
         _status.value = ScreenShieldStatus.Inactive
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)

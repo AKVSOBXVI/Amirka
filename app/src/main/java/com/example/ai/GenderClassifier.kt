@@ -225,6 +225,9 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     private val outputs = mutableListOf<TensorBuffer>()
     private var initAttempted = false
     private var modelAvailable = false
+    @Volatile
+    var activeAcceleratorName: String = "UNINITIALIZED"
+        private set
 
     private val pixelBuffer = IntArray(INPUT_WIDTH * INPUT_HEIGHT)
     private val floatInput = FloatArray(INPUT_ELEMS)
@@ -355,25 +358,28 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
             val modelFile = stageModelAsset(appContext, MODEL_ASSET_NAME, MODEL_VERSION)
             val env = sharedEnvironment ?: Environment.create().also { sharedEnvironment = it }
 
+            var selectedAccel = "UNAVAILABLE"
             val loaded = try {
                 createAndWarmUp(
                     modelFile = modelFile,
                     accelerator = Accelerator.GPU,
                     env = env
-                )
+                )?.also { selectedAccel = "GPU" }
             } catch (_: LiteRtException) {
                 createAndWarmUp(
                     modelFile = modelFile,
                     accelerator = Accelerator.CPU,
                     env = env
-                )
+                )?.also { selectedAccel = "CPU-XNNPACK" }
             }
 
             compiledModel = loaded
             modelAvailable = loaded != null
+            activeAcceleratorName = if (loaded != null) selectedAccel else "UNAVAILABLE"
         } catch (_: Throwable) {
             closeBuffersAndModel()
             modelAvailable = false
+            activeAcceleratorName = "UNAVAILABLE"
         }
     }
 
