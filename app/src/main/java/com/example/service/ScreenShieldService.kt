@@ -63,6 +63,7 @@ import com.example.ai.FrameSceneAnalyzer
 import com.example.ai.HaloMotionTracker
 import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
+import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
 import com.example.ai.SceneChangeType
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
@@ -191,6 +192,7 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
+    private val focusedGenderBlurEngine = FocusedGenderBlurEngine(context = null, genderClassifier = null, ownsClassifier = false)
     private val unifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
         motionAlpha = 0.88f,
@@ -807,6 +809,7 @@ class ScreenShieldService : Service() {
                                 stabilized
                             }
                         }
+                        val focusedMasks = focusedGenderBlurEngine.refineAndFilterMasks(stabilizedRegions, activeSettings.personFilter, activeSettings.blurTarget)
                         val filterSelection = StrictPersonFilterEngine.filterRegions(
                             regions = stabilizedRegions,
                             personFilter = activeSettings.personFilter,
@@ -1604,6 +1607,7 @@ class ScreenShieldService : Service() {
         motionTracker.reset()
         haloTracker.reset()
         genderStabilizer.clear()
+        focusedGenderBlurEngine.reset()
         sceneAnalyzer.reset()
         passiveOutsideAnalyzer.reset()
 

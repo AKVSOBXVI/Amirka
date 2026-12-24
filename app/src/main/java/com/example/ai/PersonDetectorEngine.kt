@@ -16,6 +16,7 @@ import com.aistudio.ghaddalbasar.khfpzm.audit.AuditFeatureInput
 import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
 import com.aistudio.ghaddalbasar.khfpzm.audit.CandidateSignal
 import com.aistudio.ghaddalbasar.khfpzm.audit.TargetGender
+import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
 import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.domain.model.AiObservationLevel
 import com.example.domain.model.AppSettings
@@ -87,6 +88,13 @@ class PersonDetectorEngine(
 ) {
 
     private val appContext: Context? = context?.applicationContext
+    val focusedGenderBlurEngine: FocusedGenderBlurEngine = FocusedGenderBlurEngine(
+        context = null,
+        genderClassifier = genderClassifier,
+        ownsClassifier = false
+    )
+    @Volatile var lastFocusedBlurMasks: List<com.aistudio.ghaddalbasar.khfpzm.ai.FocusedBlurMask> = emptyList()
+        private set
 
     @Volatile private var singleSegInitialized = false
     @Volatile private var streamSegInitialized = false
@@ -2027,6 +2035,8 @@ class PersonDetectorEngine(
                     }
                 }
             }
+
+            lastFocusedBlurMasks = focusedGenderBlurEngine.refineAndFilterMasks(acceptedRegions, personFilter, target)
 
             DetectionMaskResult(
                 maskBitmap = finalMaskBitmap,
