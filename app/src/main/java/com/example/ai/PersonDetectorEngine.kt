@@ -604,9 +604,15 @@ class PersonDetectorEngine(
                     target == BlurTarget.PERSONS_AND_FACES ||
                     candidates.isEmpty()
             } else {
-                // Keep stream mode strictly single-pass fast; only retry tiles when empty inside a sweep
-                // (or rare every-4th empty frame) to eliminate multi-pass latency spikes.
-                candidates.isEmpty() && (inReacquisitionSweep || (scanSeq and 3) == 0)
+                when {
+                    // Empty frame: sweep more aggressively so distant women are caught quickly.
+                    candidates.isEmpty() -> inReacquisitionSweep || (scanSeq and 1) == 0
+                    // Non-empty frame: still run alternating left/right distant tile scans periodically
+                    // so small background women behind a close-up person are NOT skipped.
+                    powerProfile != PowerProfile.BATTERY_SAVER ->
+                        inReacquisitionSweep || (scanSeq % 2) == 0
+                    else -> inReacquisitionSweep || (scanSeq % 4) == 0
+                }
             }
 
             if (shouldRunStreamTilePass) {
@@ -621,7 +627,7 @@ class PersonDetectorEngine(
             if (streamMode &&
                 candidates.isEmpty() &&
                 occludedNormalizedRegions.isNotEmpty() &&
-                (inReacquisitionSweep || (scanSeq and 3) == 0)
+                (inReacquisitionSweep || (scanSeq and 1) == 0)
             ) {
                 augmentOccludedRegionsWithUpscaledFaces(
                     bitmap = bitmap,
@@ -636,10 +642,12 @@ class PersonDetectorEngine(
                     target == BlurTarget.PERSONS_AND_FACES ||
                     candidates.isEmpty()
             } else {
-                target == BlurTarget.EYES_ONLY &&
+                (target == BlurTarget.EYES_ONLY &&
                     candidates.any { c ->
                         c.region.leftEyeCenter == null || c.region.rightEyeCenter == null
-                    }
+                    }) ||
+                    (powerProfile != PowerProfile.BATTERY_SAVER &&
+                        candidates.any { c -> c.inferFaceWidthPx < 72f })
             }
             if (needsLandmarkRefinement) {
                 refineCandidatesWithUpscaledLandmarks(
@@ -1238,12 +1246,21 @@ class PersonDetectorEngine(
                     val isCloseUpFace = normRect.width() >= 0.30f ||
                         normRect.height() >= 0.32f ||
                         (normRect.width() * normRect.height()) >= 0.11f
+                    val isDistantSmallFace = normRect.width() < 0.16f && normRect.height() < 0.18f
                     val isCloseUpWomenImmediateMatch = personFilter == PersonFilter.WOMEN_ONLY &&
                         isCloseUpFace &&
                         regionBeardScore < 0.30f &&
                         resolvedRegion.femaleConfidence >= 0.50f
+                    // Distant/uncertain safe fallback: never leave a blurry, far-away, or sharply turned
+                    // non-male face exposed under WOMEN_ONLY when the classifier score is ambiguous.
+                    val isDistantUncertainWomenFallback = personFilter == PersonFilter.WOMEN_ONLY &&
+                        resolvedRegion.gender != DetectedGender.MALE &&
+                        regionBeardScore < 0.22f &&
+                        ((isDistantSmallFace && resolvedRegion.femaleConfidence >= 0.46f) ||
+                            ((cropIsOccluded || abs(baseRegion.headEulerAngleY) >= 24f) &&
+                                resolvedRegion.femaleConfidence >= 0.48f))
                     val accepted = if (streamMode) {
-                        isCloseUpWomenImmediateMatch || shouldAcceptStreamTarget(
+                        isCloseUpWomenImmediateMatch || isDistantUncertainWomenFallback || shouldAcceptStreamTarget(
                             region = resolvedRegion,
                             genderState = nextGenderState,
                             personFilter = personFilter,
@@ -2615,7 +2632,7 @@ class PersonDetectorEngine(
         val bw = bitmap.width.toFloat()
         val bh = bitmap.height.toFloat()
         val targetCropSide = if (!streamMode) 288 else 224
-        val maxRefinements = candidates.size
+        val maxRefinements = if (streamMode) min(candidates.size, 2) else candidates.size
         var refinedCount = 0
 
         for (i in candidates.indices) {
@@ -2625,7 +2642,7 @@ class PersonDetectorEngine(
                 c.region.facialFeaturesBounds == null ||
                 c.region.leftEyeCenter == null ||
                 c.region.rightEyeCenter == null
-            val smallFaceCutoff = if (streamMode) 96f else 145f
+            val smallFaceCutoff = if (streamMode) 72f else 145f
             val isSmallDistantFace = c.inferFaceWidthPx < smallFaceCutoff
             if (!missingFineLandmarks && !isSmallDistantFace) continue
             if (streamMode && powerProfile == PowerProfile.BATTERY_SAVER && !missingFineLandmarks) continue
@@ -2945,7 +2962,7 @@ class PersonDetectorEngine(
                     (snap.normCenterY - normRect.centerY()).toDouble()
                 ).toFloat()
                 val ratioW = min(snap.normWidth, normRect.width()) / max(1e-4f, max(snap.normWidth, normRect.width()))
-                val matchesFaceRect = dist < bestDist && ratioW > 0.35f
+                val matchesFaceRect = dist < bestDist && ratioW > 0.25f
                 val matchesUpperBodyBlob = normRect.height() >= snap.normHeight * 1.40f &&
                     snap.normCenterX in (normRect.left - normRect.width() * 0.22f)..(normRect.right + normRect.width() * 0.22f) &&
                     snap.normCenterY in (normRect.top - normRect.height() * 0.12f)..(normRect.top + normRect.height() * 0.65f)
@@ -2989,7 +3006,7 @@ class PersonDetectorEngine(
                 ).toFloat()
                 val ratioW = min(existing.normWidth, normRect.width()) /
                     max(1e-4f, max(existing.normWidth, normRect.width()))
-                dist < 0.12f && ratioW > 0.45f
+                dist < 0.15f && ratioW > 0.28f
             }
             if (existingIdx >= 0) {
                 recentSpatialStates[existingIdx] = snap

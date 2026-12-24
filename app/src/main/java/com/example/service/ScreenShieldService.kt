@@ -74,7 +74,10 @@ import com.example.domain.model.ScreenShieldStatus
 import com.example.domain.model.StrictPersonFilterEngine
 import com.example.domain.model.TemporalGenderStabilizer
 import com.example.shared.AdaptiveResolutionController
+import com.example.shared.BufferedBlurRegion
 import com.example.shared.DevicePerformanceTier
+import com.example.shared.DoubleBufferedBlurOverlay
+import com.example.shared.NormRect
 import com.example.shared.ShieldPipelineMetrics
 import com.example.shared.ShieldPipelineTelemetry
 import kotlinx.coroutines.CoroutineScope
@@ -806,7 +809,8 @@ class ScreenShieldService : Service() {
                             regions = stabilizedRegions,
                             personFilter = activeSettings.personFilter,
                             minFemaleConfidence = minFemConf,
-                            maxFemaleConfidenceForMale = maxFemForMale
+                            maxFemaleConfidenceForMale = maxFemForMale,
+                            blurUnknownFallback = activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                         )
                         val filteredRegions = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                             if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
@@ -2370,7 +2374,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var currentIntensity: Float = 0.78f
     private var currentGrayscale: Boolean = false
     private var showTrackingIndicator: Boolean = false
-    private var styledBitmap: Bitmap? = null
+    // Atomic Double Buffering: Front Buffer continuously draws the last guaranteed-valid blur layer
+    // while Back Buffer stages the next frame's regions & Bitmap; evicted Bitmaps recycle ONLY after swap.
+    private val doubleBuffer = DoubleBufferedBlurOverlay<Bitmap>()
 
     private val grayscaleFilter = ColorMatrixColorFilter(
         ColorMatrix().apply { setSaturation(0f) }
@@ -2455,10 +2461,37 @@ private class ShieldOverlayView(context: Context) : View(context) {
         keepExistingAngles: Boolean = false,
         showTrackingIndicator: Boolean = false
     ) {
-        if (!keepExistingBitmapIfNull || styledBitmap != null) {
-            val oldBitmap = this.styledBitmap
-            this.styledBitmap = styledBitmap
-            if (oldBitmap != null && oldBitmap !== styledBitmap && !oldBitmap.isRecycled) {
+        val stagedRegions = List(normalizedRects.size) { i ->
+            val r = normalizedRects[i]
+            val v = normalizedVelocities.getOrNull(i)
+            val vs = normalizedVelocitiesPerSec.getOrNull(i)
+            val acc = normalizedAccelPerSec.getOrNull(i)
+            BufferedBlurRegion(
+                trackId = trackIds.getOrElse(i) { -1 },
+                bounds = NormRect(r.left, r.top, r.right, r.bottom),
+                angleDeg = anglesDeg.getOrElse(i) { 0f },
+                velocityX = v?.first ?: 0f,
+                velocityY = v?.second ?: 0f,
+                velocityPerSecX = vs?.first ?: 0f,
+                velocityPerSecY = vs?.second ?: 0f,
+                accelPerSecX = acc?.first ?: 0f,
+                accelPerSecY = acc?.second ?: 0f
+            )
+        }
+        val swapResult = doubleBuffer.stageAndSwap(
+            regions = stagedRegions,
+            payload = styledBitmap,
+            isHorizontalBand = isHorizontalBand,
+            styleName = blurStyle.name,
+            intensity = blurIntensity,
+            grayscale = grayscaleBlur,
+            showTrackingIndicator = showTrackingIndicator,
+            updatedAtMs = SystemClock.uptimeMillis(),
+            keepFrontPayloadIfNull = keepExistingBitmapIfNull,
+            allowClear = normalizedRects.isEmpty()
+        )
+        swapResult.evictedPayload?.let { oldBitmap ->
+            if (!oldBitmap.isRecycled && oldBitmap !== doubleBuffer.currentFront().payload) {
                 oldBitmap.recycle()
             }
         }
@@ -2615,9 +2648,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
             targetNormalizedContours = emptyList()
             cancelAnimFrame()
             removeCallbacks(staleWatchdogRunnable)
-            val old = this.styledBitmap
-            this.styledBitmap = null
-            if (old != null && !old.isRecycled) old.recycle()
+            for (old in doubleBuffer.clearBoth()) {
+                if (!old.isRecycled) old.recycle()
+            }
             invalidate()
             return
         }
@@ -2646,9 +2679,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
         lastConfirmedNanos = 0L
         lastStepUptimeNanos = 0L
         targetNormalizedContours = emptyList()
-        val old = styledBitmap
-        styledBitmap = null
-        if (old != null && !old.isRecycled) old.recycle()
+        for (old in doubleBuffer.clearBoth()) {
+            if (!old.isRecycled) old.recycle()
+        }
         cancelAnimFrame()
         removeCallbacks(staleWatchdogRunnable)
         invalidate()
@@ -2801,7 +2834,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
             BlurStyle.GAUSSIAN, BlurStyle.PIXELATE -> Triple(
                 Color.rgb(22, 30, 34),
                 (218f + intensityNorm * 37f).roundToInt().coerceIn(218, 255),
-                styledBitmap
+                doubleBuffer.currentFront().payload
             )
         }
 

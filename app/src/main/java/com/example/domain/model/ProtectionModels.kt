@@ -187,7 +187,8 @@ object StrictPersonFilterEngine {
         regions: List<DetectedFaceRegion>,
         personFilter: PersonFilter,
         minFemaleConfidence: Float = SharedStrictFilterEngine.DEFAULT_MIN_FEMALE_CONFIDENCE,
-        maxFemaleConfidenceForMale: Float = SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE
+        maxFemaleConfidenceForMale: Float = SharedStrictFilterEngine.DEFAULT_MAX_FEMALE_FOR_MALE,
+        blurUnknownFallback: Boolean = false
     ): FilteredFaceSelection {
         val accepted = ArrayList<DetectedFaceRegion>(regions.size)
         val rejected = ArrayList<RectF>()
@@ -205,10 +206,16 @@ object StrictPersonFilterEngine {
             )
 
             val matchesFilter = when (personFilter) {
-                PersonFilter.WOMEN_ONLY -> resolvedGender == DetectedGender.FEMALE
-                PersonFilter.MEN_ONLY -> resolvedGender == DetectedGender.MALE
+                PersonFilter.WOMEN_ONLY ->
+                    resolvedGender == DetectedGender.FEMALE ||
+                        (blurUnknownFallback && resolvedGender == DetectedGender.UNKNOWN && region.beardMustacheScore < 0.22f)
+                PersonFilter.MEN_ONLY ->
+                    resolvedGender == DetectedGender.MALE ||
+                        (blurUnknownFallback && resolvedGender == DetectedGender.UNKNOWN)
                 PersonFilter.WOMEN_AND_MEN ->
-                    resolvedGender == DetectedGender.FEMALE || resolvedGender == DetectedGender.MALE
+                    resolvedGender == DetectedGender.FEMALE ||
+                        resolvedGender == DetectedGender.MALE ||
+                        (blurUnknownFallback && resolvedGender == DetectedGender.UNKNOWN)
             }
 
             if (matchesFilter) {
