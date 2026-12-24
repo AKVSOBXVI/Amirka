@@ -163,7 +163,22 @@ class UnifiedAuditEngine(
 
         for (signal in candidates) {
             seenIds.add(signal.trackId)
-            val existing = locks[signal.trackId]
+            var existing = locks[signal.trackId]
+            if (existing == null) {
+                val reacquiredKey = findReassociableLockKey(
+                    signal = signal,
+                    selectedGender = selectedGender,
+                    nowMs = nowMs,
+                    excludeIds = seenIds
+                )
+                if (reacquiredKey != null) {
+                    existing = locks.remove(reacquiredKey)
+                    logAudit(
+                        "UnifiedAuditEngine",
+                        "TRACK_REASSOCIATED oldTrackId=$reacquiredKey newTrackId=${signal.trackId} override=${existing?.isFemaleLingerieOverride == true}"
+                    )
+                }
+            }
             val voiceFemale = signal.voiceFemaleScore ?: 0f
             val voiceMale = signal.voiceMaleScore ?: 0f
 
@@ -327,17 +342,71 @@ class UnifiedAuditEngine(
         return locks.values.toList()
     }
 
+    private fun findReassociableLockKey(
+        signal: CandidateSignal,
+        selectedGender: TargetGender,
+        nowMs: Long,
+        excludeIds: Set<String>
+    ): String? {
+        var bestKey: String? = null
+        var bestDist = Double.MAX_VALUE
+        for ((key, target) in locks) {
+            if (key in excludeIds) continue
+            val ageMs = (nowMs - target.lastSeenMs).coerceAtLeast(0L)
+            val maxReassocMs = if (target.isFemaleLingerieOverride) {
+                max(REASSOCIATION_WINDOW_MS, LOCK_RETENTION_MS)
+            } else {
+                REASSOCIATION_WINDOW_MS
+            }
+            if (ageMs > maxReassocMs) continue
+            if (!target.isFemaleLingerieOverride && target.gender != selectedGender) continue
+            val sigBounds = if (target.isFemaleLingerieOverride && signal.bodyBox != null) {
+                signal.bodyBox
+            } else {
+                signal.bounds
+            }
+            val sigArea = max(1e-5f, sigBounds.width() * sigBounds.height())
+            val dtSec = min(ageMs / 1000f, 0.35f)
+            val predCx = target.bounds.centerX() + target.velocityX * dtSec
+            val predCy = target.bounds.centerY() + target.velocityY * dtSec
+            val dist = hypot(
+                (sigBounds.centerX() - predCx).toDouble(),
+                (sigBounds.centerY() - predCy).toDouble()
+            )
+            val targetArea = max(1e-5f, target.bounds.width() * target.bounds.height())
+            val areaRatio = sigArea / targetArea
+            val maxReach = max(0.16, max(target.bounds.width(), sigBounds.width()).toDouble() * 1.35)
+            val faceInsideBodyOverride = target.isFemaleLingerieOverride &&
+                signal.bodyBox == null &&
+                target.bounds.contains(signal.bounds.centerX(), signal.bounds.centerY())
+            if ((faceInsideBodyOverride || (dist <= maxReach && areaRatio in 0.35f..2.85f)) && dist < bestDist) {
+                bestDist = dist
+                bestKey = key
+            }
+        }
+        return bestKey
+    }
+
     @Synchronized
     fun predictAt(nowMs: Long): List<LockedTarget> {
         return locks.values.map { target ->
             val dtSec = max(0f, (nowMs - target.lastSeenMs) / 1000f)
             val step = min(dtSec, 0.08f)
-            val nextBounds = RectF(
-                target.bounds.left + target.velocityX * step,
-                target.bounds.top + target.velocityY * step,
-                target.bounds.right + target.velocityX * step,
-                target.bounds.bottom + target.velocityY * step
-            )
+            val left = target.bounds.left + target.velocityX * step
+            val top = target.bounds.top + target.velocityY * step
+            val right = target.bounds.right + target.velocityX * step
+            val bottom = target.bounds.bottom + target.velocityY * step
+            val isNorm = target.bounds.right <= 2f && target.bounds.bottom <= 2f
+            val nextBounds = if (isNorm) {
+                RectF(
+                    left.coerceIn(0f, 1f),
+                    top.coerceIn(0f, 1f),
+                    right.coerceIn(0f, 1f),
+                    bottom.coerceIn(0f, 1f)
+                )
+            } else {
+                RectF(left, top, right, bottom)
+            }
             target.copy(bounds = nextBounds)
         }
     }
@@ -374,6 +443,7 @@ class UnifiedAuditEngine(
         const val MAX_AUDIO_WEIGHT_AMBIGUOUS = 0.50f
         const val MAX_AUDIO_SCORE_DELTA = 0.06f
         const val LOCK_RETENTION_MS = 3_600_000L
+        const val REASSOCIATION_WINDOW_MS = 5_000L
         const val STATIONARY_CENTER_DELTA = 0.004f
         const val STATIONARY_SIZE_DELTA = 0.006f
 

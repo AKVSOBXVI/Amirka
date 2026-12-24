@@ -82,7 +82,7 @@ data class AudioVisualFusionResult(
 object AudioVisualFusionEngine {
     const val MIN_AUDIO_CONF_FOR_BOOST = 0.55f
     const val MIN_AUDIO_CONF_FOR_CONFLICT = 0.70f
-    const val MAX_AUDIO_BOOST = 0.12f
+    const val MAX_AUDIO_BOOST = 0.08f
     const val CONFLICT_DAMPEN_DELTA = 0.08f
 
     fun fuse(
@@ -143,7 +143,7 @@ object AudioVisualFusionEngine {
             )
         }
 
-        val scaledBoost = (0.05f + 0.07f * audioHint.confidence.coerceIn(0f, 1f))
+        val scaledBoost = (0.03f + 0.05f * audioHint.confidence.coerceIn(0f, 1f))
             .coerceAtMost(MAX_AUDIO_BOOST)
         val isSingleSpeakerScene = frameHumanCount <= 1
 

@@ -170,9 +170,11 @@ class SharedMotionTracker(
     private var nextTrackId = 1
     private var lockedTrackId: Int? = null
     private val activeTracks = mutableListOf<SharedTrackedRegion>()
+    private val recentlyExpiredTracks = mutableListOf<SharedTrackedRegion>()
 
     fun reset() {
         activeTracks.clear()
+        recentlyExpiredTracks.clear()
         nextTrackId = 1
         lockedTrackId = null
     }
@@ -273,8 +275,8 @@ class SharedMotionTracker(
         rejectedNormalizedBounds: List<NormRect>,
         protectedNormalizedBounds: List<NormRect> = emptyList()
     ) {
-        if (rejectedNormalizedBounds.isEmpty() || activeTracks.isEmpty()) return
-        activeTracks.removeAll { track ->
+        if (rejectedNormalizedBounds.isEmpty()) return
+        val shouldEvict: (SharedTrackedRegion) -> Boolean = { track ->
             val protectedByActiveMatch = protectedNormalizedBounds.any { matched ->
                 track.bounds.intersects(matched) ||
                     hypot(
@@ -282,18 +284,24 @@ class SharedMotionTracker(
                         (track.bounds.centerY - matched.centerY).toDouble()
                     ) < max(0.18, max(track.bounds.width, matched.width) * 1.1)
             }
-            if (protectedByActiveMatch) return@removeAll false
-            rejectedNormalizedBounds.any { rej ->
-                val padW = max(rej.width * 0.45f, 0.06f)
-                val padH = max(rej.height * 0.55f, 0.08f)
-                val expanded = rej.expanded(padW, padH, clampUnit = true)
-                track.bounds.intersects(expanded) ||
-                    hypot(
-                        (track.bounds.centerX - rej.centerX).toDouble(),
-                        (track.bounds.centerY - rej.centerY).toDouble()
-                    ) < max(0.18, max(track.bounds.width, rej.width) * 1.1)
+            if (protectedByActiveMatch) {
+                false
+            } else {
+                rejectedNormalizedBounds.any { rej ->
+                    val padW = max(rej.width * 0.45f, 0.06f)
+                    val padH = max(rej.height * 0.55f, 0.08f)
+                    val expanded = rej.expanded(padW, padH, clampUnit = true)
+                    track.bounds.intersects(expanded) ||
+                        hypot(
+                            (track.bounds.centerX - rej.centerX).toDouble(),
+                            (track.bounds.centerY - rej.centerY).toDouble()
+                        ) < max(0.18, max(track.bounds.width, rej.width) * 1.1)
+                }
             }
         }
+        recentlyExpiredTracks.removeAll(shouldEvict)
+        if (activeTracks.isEmpty()) return
+        activeTracks.removeAll(shouldEvict)
         val lockedId = lockedTrackId
         if (lockedId != null && activeTracks.none { it.trackId == lockedId }) {
             lockedTrackId = activeTracks.firstOrNull()?.trackId
@@ -306,7 +314,9 @@ class SharedMotionTracker(
     }
 
     fun evictTracksByIds(trackIds: Set<Int>) {
-        if (trackIds.isEmpty() || activeTracks.isEmpty()) return
+        if (trackIds.isEmpty()) return
+        recentlyExpiredTracks.removeAll { it.trackId in trackIds }
+        if (activeTracks.isEmpty()) return
         activeTracks.removeAll { it.trackId in trackIds }
         val lockedId = lockedTrackId
         if (lockedId != null && activeTracks.none { it.trackId == lockedId }) {
@@ -812,34 +822,53 @@ class SharedMotionTracker(
                                 isEligibleMatch = true
                             )
                         )
+                    } else {
+                        recordRecentlyExpired(existing)
                     }
+                } else {
+                    recordRecentlyExpired(existing)
                 }
             }
         }
 
-        for (newRect in unmatchedDetections) {
-            val newId = nextTrackId++
-            val shouldLockNew = lockedTrackId == null || updatedTracks.none { it.trackId == lockedTrackId }
-            if (shouldLockNew) {
-                lockedTrackId = newId
+        if (sceneCut) {
+            recentlyExpiredTracks.clear()
+        } else {
+            recentlyExpiredTracks.removeAll { expired ->
+                (nowElapsedMs - expired.lastSeenElapsedMs) > REACQUISITION_MEMORY_MS
             }
+        }
+
+        val usedTrackIds = HashSet<Int>(updatedTracks.size).apply {
+            for (t in updatedTracks) add(t.trackId)
+        }
+        for (newRect in unmatchedDetections) {
+            val reacquiredIdx = if (!sceneCut) findReacquisitionMatchIndex(newRect, nowElapsedMs, usedTrackIds) else -1
+            val reacquired = if (reacquiredIdx >= 0) recentlyExpiredTracks.removeAt(reacquiredIdx) else null
+            val assignedId = reacquired?.trackId ?: nextTrackId++
+            usedTrackIds.add(assignedId)
+            val shouldLockNew = lockedTrackId == null || updatedTracks.none { it.trackId == lockedTrackId }
+            if (shouldLockNew && (reacquired?.isLocked == true || lockedTrackId == null || updatedTracks.none { it.trackId == lockedTrackId })) {
+                lockedTrackId = assignedId
+            }
+            val isNowLocked = assignedId == lockedTrackId
             updatedTracks.add(
                 SharedTrackedRegion(
-                    trackId = newId,
+                    trackId = assignedId,
                     bounds = newRect,
                     velocityX = 0f,
                     velocityY = 0f,
                     framesMissed = 0,
                     lastSeenElapsedMs = nowElapsedMs,
-                    prevBounds = newRect,
+                    prevBounds = reacquired?.bounds ?: newRect,
                     lastUpdateElapsedMs = nowElapsedMs,
                     interpolationDurationMs = TARGET_INTERP_WINDOW_MS,
                     lastUpdateElapsedNanos = nowElapsedNanos,
-                    isLocked = newId == lockedTrackId,
-                    matchState = if (newId == lockedTrackId) {
-                        SharedTrackMatchState.MATCHED_LOCKED
-                    } else {
-                        SharedTrackMatchState.PENDING_TRIAGE
+                    isLocked = isNowLocked || reacquired?.isLocked == true,
+                    matchState = when {
+                        isNowLocked || reacquired?.isLocked == true -> SharedTrackMatchState.MATCHED_LOCKED
+                        reacquired != null -> reacquired.matchState
+                        else -> SharedTrackMatchState.PENDING_TRIAGE
                     },
                     isEligibleMatch = true
                 )
@@ -866,6 +895,49 @@ class SharedMotionTracker(
             heldByAntiFlicker = heldByAntiFlicker,
             clearedBySceneCutOrDeparture = sceneCut || (finalizedTracks.isEmpty() && backgroundDepartureConfirmed)
         )
+    }
+
+    private fun recordRecentlyExpired(track: SharedTrackedRegion) {
+        if (track.bounds.width <= 0f || track.bounds.height <= 0f) return
+        recentlyExpiredTracks.removeAll { it.trackId == track.trackId }
+        recentlyExpiredTracks.add(track)
+        while (recentlyExpiredTracks.size > MAX_REACQUISITION_MEMORY) {
+            recentlyExpiredTracks.removeAt(0)
+        }
+    }
+
+    private fun findReacquisitionMatchIndex(
+        rect: NormRect,
+        nowElapsedMs: Long,
+        excludeTrackIds: Set<Int>
+    ): Int {
+        val newArea = max(1e-5f, rect.width * rect.height)
+        var bestIdx = -1
+        var bestScore = Float.NEGATIVE_INFINITY
+        for (i in recentlyExpiredTracks.indices) {
+            val candidate = recentlyExpiredTracks[i]
+            if (candidate.trackId in excludeTrackIds) continue
+            val ageMs = nowElapsedMs - candidate.lastSeenElapsedMs
+            if (ageMs < 0L || ageMs > REACQUISITION_MEMORY_MS) continue
+            val candArea = max(1e-5f, candidate.bounds.width * candidate.bounds.height)
+            val areaRatio = newArea / candArea
+            if (areaRatio !in 0.35f..2.85f) continue
+            val dist = hypot(
+                (rect.centerX - candidate.bounds.centerX).toDouble(),
+                (rect.centerY - candidate.bounds.centerY).toDouble()
+            )
+            val maxDist = max(0.16, max(rect.width, candidate.bounds.width) * 1.35)
+            if (dist > maxDist) continue
+            val proximity = (1.0 - dist / (maxDist + 1e-4)).toFloat().coerceIn(0f, 1f)
+            val sizeSimilarity = (min(newArea, candArea) / max(newArea, candArea)).coerceIn(0f, 1f)
+            val lockBonus = if (candidate.isLocked) 0.15f else 0f
+            val score = proximity * 0.65f + sizeSimilarity * 0.35f + lockBonus
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        return bestIdx
     }
 
     private fun computeMatchScore(
@@ -944,6 +1016,8 @@ class SharedMotionTracker(
         const val MAX_PREDICT_SHIFT_Y = 0.18f
         const val MAX_VELOCITY_X_PER_SEC = 1.4f
         const val MAX_VELOCITY_Y_PER_SEC = 1.2f
+        const val REACQUISITION_MEMORY_MS = 5_000L
+        const val MAX_REACQUISITION_MEMORY = 32
     }
 }
 
