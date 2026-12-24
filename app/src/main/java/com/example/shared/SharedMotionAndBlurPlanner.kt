@@ -843,6 +843,33 @@ class SharedMotionTracker(
             for (t in updatedTracks) add(t.trackId)
         }
         for (newRect in unmatchedDetections) {
+            // Anti-duplicate guard: if a returning detection overlaps a currently HELD track
+            // (framesMissed > 0), update that existing track & keep its trackId instead of
+            // spawning a second overlapping mask on top of the old held mask.
+            val heldMatchIdx = findOverlappingHeldTrackIndex(updatedTracks, newRect)
+            if (heldMatchIdx >= 0) {
+                val held = updatedTracks[heldMatchIdx]
+                val anchorPrev = held.interpolateBoundsAtNanos(nowElapsedNanos)
+                updatedTracks[heldMatchIdx] = held.copy(
+                    bounds = newRect,
+                    velocityX = 0f,
+                    velocityY = 0f,
+                    framesMissed = 0,
+                    lastSeenElapsedMs = nowElapsedMs,
+                    prevBounds = anchorPrev,
+                    lastUpdateElapsedMs = nowElapsedMs,
+                    interpolationDurationMs = TARGET_INTERP_WINDOW_MS,
+                    velocityPerSecX = 0f,
+                    velocityPerSecY = 0f,
+                    lastUpdateElapsedNanos = nowElapsedNanos,
+                    accelPerSecX = 0f,
+                    accelPerSecY = 0f,
+                    matchState = if (held.isLocked) SharedTrackMatchState.MATCHED_LOCKED else held.matchState,
+                    isEligibleMatch = true
+                )
+                continue
+            }
+
             val reacquiredIdx = if (!sceneCut) findReacquisitionMatchIndex(newRect, nowElapsedMs, usedTrackIds) else -1
             val reacquired = if (reacquiredIdx >= 0) recentlyExpiredTracks.removeAt(reacquiredIdx) else null
             val assignedId = reacquired?.trackId ?: nextTrackId++
@@ -875,11 +902,13 @@ class SharedMotionTracker(
             )
         }
 
-        if (lockedTrackId == null || updatedTracks.none { it.trackId == lockedTrackId }) {
-            lockedTrackId = updatedTracks.firstOrNull()?.trackId
+        // Collapse any residual duplicate tracks covering the same face so only ONE track/mask exists per face.
+        val dedupedTracks = deduplicateOverlappingTracks(updatedTracks, lockedTrackId)
+        if (lockedTrackId == null || dedupedTracks.none { it.trackId == lockedTrackId }) {
+            lockedTrackId = dedupedTracks.firstOrNull()?.trackId
         }
         val finalLockedId = lockedTrackId
-        val finalizedTracks = updatedTracks.map {
+        val finalizedTracks = dedupedTracks.map {
             val locked = it.trackId == finalLockedId
             it.copy(
                 isLocked = locked,
@@ -895,6 +924,96 @@ class SharedMotionTracker(
             heldByAntiFlicker = heldByAntiFlicker,
             clearedBySceneCutOrDeparture = sceneCut || (finalizedTracks.isEmpty() && backgroundDepartureConfirmed)
         )
+    }
+
+    private fun findOverlappingHeldTrackIndex(
+        tracks: List<SharedTrackedRegion>,
+        rect: NormRect
+    ): Int {
+        var bestIdx = -1
+        var bestScore = 0f
+        for (i in tracks.indices) {
+            val candidate = tracks[i]
+            if (candidate.framesMissed <= 0) continue
+            val iou = trackIou(candidate.bounds, rect)
+            val overlapRatio = trackMinOverlapRatio(candidate.bounds, rect)
+            val centerInside = trackContainsPoint(candidate.bounds, rect.centerX, rect.centerY) ||
+                trackContainsPoint(rect, candidate.bounds.centerX, candidate.bounds.centerY)
+            if (iou >= 0.18f || (centerInside && overlapRatio >= 0.45f)) {
+                val score = iou + if (centerInside) 0.25f else 0f + if (candidate.isLocked) 0.15f else 0f
+                if (score > bestScore) {
+                    bestScore = score
+                    bestIdx = i
+                }
+            }
+        }
+        return bestIdx
+    }
+
+    private fun deduplicateOverlappingTracks(
+        tracks: List<SharedTrackedRegion>,
+        lockedId: Int?
+    ): List<SharedTrackedRegion> {
+        if (tracks.size <= 1) return tracks
+        val prioritized = tracks.sortedWith(
+            compareByDescending<SharedTrackedRegion> { it.framesMissed == 0 }
+                .thenByDescending { it.trackId == lockedId }
+                .thenBy { it.framesMissed }
+                .thenBy { it.trackId }
+        )
+        val kept = ArrayList<SharedTrackedRegion>(prioritized.size)
+        for (candidate in prioritized) {
+            val dupIdx = kept.indexOfFirst { existing ->
+                if (existing.trackId == candidate.trackId) {
+                    true
+                } else {
+                    val iou = trackIou(existing.bounds, candidate.bounds)
+                    val overlapRatio = trackMinOverlapRatio(existing.bounds, candidate.bounds)
+                    val centerInside = trackContainsPoint(existing.bounds, candidate.bounds.centerX, candidate.bounds.centerY) ||
+                        trackContainsPoint(candidate.bounds, existing.bounds.centerX, existing.bounds.centerY)
+                    iou >= 0.35f || (centerInside && overlapRatio >= 0.65f)
+                }
+            }
+            if (dupIdx < 0) {
+                kept.add(candidate)
+            } else if (candidate.trackId == lockedId && kept[dupIdx].trackId != lockedId) {
+                // Keep the locked track ID attached to the fresher position instead of spawning a ghost.
+                val fresh = kept[dupIdx]
+                kept[dupIdx] = fresh.copy(
+                    trackId = candidate.trackId,
+                    isLocked = true,
+                    matchState = SharedTrackMatchState.MATCHED_LOCKED
+                )
+            }
+        }
+        return kept
+    }
+
+    private fun trackContainsPoint(r: NormRect, x: Float, y: Float): Boolean =
+        x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+
+    private fun trackIou(a: NormRect, b: NormRect): Float {
+        val interL = max(a.left, b.left)
+        val interT = max(a.top, b.top)
+        val interR = min(a.right, b.right)
+        val interB = min(a.bottom, b.bottom)
+        val iw = max(0f, interR - interL)
+        val ih = max(0f, interB - interT)
+        val inter = iw * ih
+        val union = (a.width * a.height) + (b.width * b.height) - inter
+        return if (union > 0f) inter / union else 0f
+    }
+
+    private fun trackMinOverlapRatio(a: NormRect, b: NormRect): Float {
+        val interL = max(a.left, b.left)
+        val interT = max(a.top, b.top)
+        val interR = min(a.right, b.right)
+        val interB = min(a.bottom, b.bottom)
+        val iw = max(0f, interR - interL)
+        val ih = max(0f, interB - interT)
+        val inter = iw * ih
+        val minArea = max(1e-5f, min(a.width * a.height, b.width * b.height))
+        return inter / minArea
     }
 
     private fun recordRecentlyExpired(track: SharedTrackedRegion) {

@@ -76,8 +76,9 @@ import com.example.domain.model.TemporalGenderStabilizer
 import com.example.shared.AdaptiveResolutionController
 import com.example.shared.BufferedBlurRegion
 import com.example.shared.DevicePerformanceTier
-import com.example.shared.DoubleBufferedBlurOverlay
+import com.example.shared.FaceBlurLayerState
 import com.example.shared.NormRect
+import com.example.shared.PerFaceDoubleBufferManager
 import com.example.shared.ShieldPipelineMetrics
 import com.example.shared.ShieldPipelineTelemetry
 import kotlinx.coroutines.CoroutineScope
@@ -810,7 +811,7 @@ class ScreenShieldService : Service() {
                             personFilter = activeSettings.personFilter,
                             minFemaleConfidence = minFemConf,
                             maxFemaleConfidenceForMale = maxFemForMale,
-                            blurUnknownFallback = activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
+                            blurUnknownFallback = activeSettings.blurUnknownFallback || activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
                         )
                         val filteredRegions = StrictPersonFilterEngine.filterStrictlyLockedEligible(
                             if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
@@ -1908,6 +1909,42 @@ object ShieldOverlayRenderer {
     private val CONTOUR_FEATHER_SCALES = floatArrayOf(1.00f, 0.94f, 0.88f, 0.82f, 0.76f, 0.70f)
     private val CONTOUR_FEATHER_ALPHAS = intArrayOf(24, 58, 98, 148, 204, 255)
 
+    private fun fillBlurredSrcRect(
+        layerRect: RectF,
+        viewW: Float,
+        viewH: Float,
+        blurredBmp: Bitmap,
+        normBounds: NormRect?,
+        outSrc: Rect
+    ) {
+        val bw = blurredBmp.width
+        val bh = blurredBmp.height
+        val safeViewW = viewW.coerceAtLeast(1f)
+        val safeViewH = viewH.coerceAtLeast(1f)
+        val nl = layerRect.left / safeViewW
+        val nt = layerRect.top / safeViewH
+        val nr = layerRect.right / safeViewW
+        val nb = layerRect.bottom / safeViewH
+        if (normBounds != null && normBounds.width > 0.001f && normBounds.height > 0.001f) {
+            val uL = ((nl - normBounds.left) / normBounds.width).coerceIn(0f, 1f)
+            val uT = ((nt - normBounds.top) / normBounds.height).coerceIn(0f, 1f)
+            val uR = ((nr - normBounds.left) / normBounds.width).coerceIn(0f, 1f)
+            val uB = ((nb - normBounds.top) / normBounds.height).coerceIn(0f, 1f)
+            val srcL = (uL * bw).roundToInt().coerceIn(0, (bw - 1).coerceAtLeast(0))
+            val srcT = (uT * bh).roundToInt().coerceIn(0, (bh - 1).coerceAtLeast(0))
+            val srcR = (uR * bw).roundToInt().coerceIn((srcL + 1).coerceAtMost(bw), bw)
+            val srcB = (uB * bh).roundToInt().coerceIn((srcT + 1).coerceAtMost(bh), bh)
+            outSrc.set(srcL, srcT, srcR, srcB)
+        } else {
+            outSrc.set(
+                (nl * bw).roundToInt().coerceIn(0, (bw - 1).coerceAtLeast(0)),
+                (nt * bh).roundToInt().coerceIn(0, (bh - 1).coerceAtLeast(0)),
+                (nr * bw).roundToInt().coerceIn(1, bw),
+                (nb * bh).roundToInt().coerceIn(1, bh)
+            )
+        }
+    }
+
     fun drawBlurredRegion(
         canvas: Canvas,
         rect: RectF,
@@ -1925,7 +1962,8 @@ object ShieldOverlayRenderer {
         angleDeg: Float = 0f,
         scratch: OverlayRenderScratch? = null,
         contourPoints: List<PointF> = emptyList(),
-        useSquareBoxMask: Boolean = false
+        useSquareBoxMask: Boolean = false,
+        blurredBmpNormBounds: NormRect? = null
     ) {
         val s = scratch ?: OverlayRenderScratch()
 
@@ -1942,7 +1980,8 @@ object ShieldOverlayRenderer {
                 maskDstInPaint = maskDstInPaint,
                 fallbackPaint = fallbackPaint,
                 srcRect = srcRect,
-                s = s
+                s = s,
+                blurredBmpNormBounds = blurredBmpNormBounds
             )
             return
         }
@@ -1959,7 +1998,8 @@ object ShieldOverlayRenderer {
                 bitmapPaint = bitmapPaint,
                 fallbackPaint = fallbackPaint,
                 srcRect = srcRect,
-                s = s
+                s = s,
+                blurredBmpNormBounds = blurredBmpNormBounds
             )
             return
         }
@@ -2026,12 +2066,7 @@ object ShieldOverlayRenderer {
                 canvas.save()
                 canvas.clipPath(roundRectPath)
                 if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
-                    srcRect.set(
-                        ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
-                        ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
-                        ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
-                        ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
-                    )
+                    fillBlurredSrcRect(layerRect, viewW, viewH, blurredBmp, blurredBmpNormBounds, srcRect)
                     canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
                 } else {
                     fallbackPaint.color = Color.argb(
@@ -2114,12 +2149,7 @@ object ShieldOverlayRenderer {
             canvas.clipPath(roundRectPath)
 
             if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
-                srcRect.set(
-                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
-                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
-                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
-                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
-                )
+                fillBlurredSrcRect(layerRect, viewW, viewH, blurredBmp, blurredBmpNormBounds, srcRect)
                 canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
             } else {
                 fallbackPaint.color = Color.argb(
@@ -2194,7 +2224,8 @@ object ShieldOverlayRenderer {
         bitmapPaint: Paint,
         fallbackPaint: Paint,
         srcRect: Rect,
-        s: OverlayRenderScratch
+        s: OverlayRenderScratch,
+        blurredBmpNormBounds: NormRect? = null
     ) {
         var minX = Float.MAX_VALUE
         var maxX = -Float.MAX_VALUE
@@ -2250,12 +2281,7 @@ object ShieldOverlayRenderer {
             }
 
             if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
-                srcRect.set(
-                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
-                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
-                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
-                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
-                )
+                fillBlurredSrcRect(layerRect, viewW, viewH, blurredBmp, blurredBmpNormBounds, srcRect)
                 val prevXfer = bitmapPaint.xfermode
                 bitmapPaint.xfermode = s.srcInXfermode
                 canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
@@ -2291,7 +2317,8 @@ object ShieldOverlayRenderer {
         maskDstInPaint: Paint,
         fallbackPaint: Paint,
         srcRect: Rect,
-        s: OverlayRenderScratch
+        s: OverlayRenderScratch,
+        blurredBmpNormBounds: NormRect? = null
     ) {
         if (rect.width() <= 1f || rect.height() <= 1f) return
         val w = rect.width().coerceAtLeast(4f)
@@ -2323,12 +2350,7 @@ object ShieldOverlayRenderer {
             canvas.save()
             canvas.clipPath(roundRectPath)
             if (blurredBmp != null && !blurredBmp.isRecycled && viewW > 0f && viewH > 0f) {
-                srcRect.set(
-                    ((layerRect.left / viewW) * blurredBmp.width).roundToInt().coerceIn(0, blurredBmp.width - 1),
-                    ((layerRect.top / viewH) * blurredBmp.height).roundToInt().coerceIn(0, blurredBmp.height - 1),
-                    ((layerRect.right / viewW) * blurredBmp.width).roundToInt().coerceIn(1, blurredBmp.width),
-                    ((layerRect.bottom / viewH) * blurredBmp.height).roundToInt().coerceIn(1, blurredBmp.height)
-                )
+                fillBlurredSrcRect(layerRect, viewW, viewH, blurredBmp, blurredBmpNormBounds, srcRect)
                 canvas.drawBitmap(blurredBmp, srcRect, layerRect, bitmapPaint)
             } else {
                 fallbackPaint.color = Color.argb(
@@ -2374,9 +2396,11 @@ private class ShieldOverlayView(context: Context) : View(context) {
     private var currentIntensity: Float = 0.78f
     private var currentGrayscale: Boolean = false
     private var showTrackingIndicator: Boolean = false
-    // Atomic Double Buffering: Front Buffer continuously draws the last guaranteed-valid blur layer
-    // while Back Buffer stages the next frame's regions & Bitmap; evicted Bitmaps recycle ONLY after swap.
-    private val doubleBuffer = DoubleBufferedBlurOverlay<Bitmap>()
+    // Per-face independent Double Buffering:
+    // EVERY detected face (trackId) owns its own dedicated Layer A & Layer B pair (e.g. 6 faces = 12 layers).
+    // Swapping one face A <-> B never affects any other face, and each face draws ONLY its single active layer.
+    private val perFaceBuffers = PerFaceDoubleBufferManager<Bitmap>()
+    private val contoursByTrackId = mutableMapOf<Int, List<PointF>>()
 
     private val grayscaleFilter = ColorMatrixColorFilter(
         ColorMatrix().apply { setSaturation(0f) }
@@ -2461,13 +2485,14 @@ private class ShieldOverlayView(context: Context) : View(context) {
         keepExistingAngles: Boolean = false,
         showTrackingIndicator: Boolean = false
     ) {
-        val stagedRegions = List(normalizedRects.size) { i ->
+        // Build deduplicated per-face regions so two masks never stack on the same face.
+        val rawStagedRegions = List(normalizedRects.size) { i ->
             val r = normalizedRects[i]
             val v = normalizedVelocities.getOrNull(i)
             val vs = normalizedVelocitiesPerSec.getOrNull(i)
             val acc = normalizedAccelPerSec.getOrNull(i)
             BufferedBlurRegion(
-                trackId = trackIds.getOrElse(i) { -1 },
+                trackId = trackIds.getOrElse(i) { -(i + 1) },
                 bounds = NormRect(r.left, r.top, r.right, r.bottom),
                 angleDeg = anglesDeg.getOrElse(i) { 0f },
                 velocityX = v?.first ?: 0f,
@@ -2478,21 +2503,61 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 accelPerSecY = acc?.second ?: 0f
             )
         }
-        val swapResult = doubleBuffer.stageAndSwap(
+        val stagedRegions = PerFaceDoubleBufferManager.deduplicateRegions(rawStagedRegions)
+
+        // Slice each face's OWN independent cropped Bitmap into its standby layer (A or B)
+        // so 6 faces = 12 small independent Bitmaps (zero shared-screen swap, low RAM footprint).
+        val perFacePayloads = HashMap<Int, Bitmap?>(stagedRegions.size)
+        val perFacePayloadBounds = HashMap<Int, NormRect?>(stagedRegions.size)
+        val canSliceBitmap = styledBitmap != null && !styledBitmap.isRecycled && stagedRegions.isNotEmpty()
+        if (canSliceBitmap && styledBitmap != null) {
+            for (region in stagedRegions) {
+                val (cropBmp, cropNorm) = cropFaceLayerBitmap(styledBitmap, region.bounds)
+                if (cropBmp != null) {
+                    perFacePayloads[region.trackId] = cropBmp
+                    perFacePayloadBounds[region.trackId] = cropNorm
+                }
+            }
+        }
+
+        val nowUiMs = SystemClock.uptimeMillis()
+        val syncResult = perFaceBuffers.syncTracks(
             regions = stagedRegions,
-            payload = styledBitmap,
+            payloadsByTrackId = perFacePayloads,
+            payloadBoundsByTrackId = perFacePayloadBounds,
             isHorizontalBand = isHorizontalBand,
             styleName = blurStyle.name,
             intensity = blurIntensity,
             grayscale = grayscaleBlur,
             showTrackingIndicator = showTrackingIndicator,
-            updatedAtMs = SystemClock.uptimeMillis(),
-            keepFrontPayloadIfNull = keepExistingBitmapIfNull,
-            allowClear = normalizedRects.isEmpty()
+            nowMs = nowUiMs,
+            keepActivePayloadIfNull = keepExistingBitmapIfNull,
+            allowRemoveMissing = true,
+            maxHoldMs = watchdogTtlMs.coerceIn(120L, 3200L)
         )
-        swapResult.evictedPayload?.let { oldBitmap ->
-            if (!oldBitmap.isRecycled && oldBitmap !== doubleBuffer.currentFront().payload) {
+        // Recycle the temporary full-screen source bitmap strictly after per-face crops are staged.
+        if (styledBitmap != null && !styledBitmap.isRecycled) {
+            val activeRefs = syncResult.activeLayers.mapNotNull { it.payload }
+            if (activeRefs.none { it === styledBitmap }) {
+                styledBitmap.recycle()
+            }
+        }
+        // Recycle ONLY evicted standby/old payloads that are no longer referenced by ANY active face layer.
+        for (oldBitmap in syncResult.evictedPayloads) {
+            if (!oldBitmap.isRecycled) {
                 oldBitmap.recycle()
+            }
+        }
+        for (removedTid in syncResult.removedTrackIds) {
+            contoursByTrackId.remove(removedTid)
+        }
+        if (!keepExistingContours) {
+            for (i in normalizedRects.indices) {
+                val tid = trackIds.getOrElse(i) { -(i + 1) }
+                val contour = normalizedContours.getOrNull(i)
+                if (contour != null && contour.size >= 6) {
+                    contoursByTrackId[tid] = contour
+                }
             }
         }
 
@@ -2512,7 +2577,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
             prevAngleSnapshot.add(displayAnglePool[i])
         }
 
-        val newCount = normalizedRects.size
+        val activeLayers = syncResult.activeLayers
+        val newCount = activeLayers.size
         while (baseTargetRectPool.size < newCount) baseTargetRectPool.add(RectF())
         while (displayRectPool.size < newCount) displayRectPool.add(RectF())
         while (trackIdPool.size < newCount) trackIdPool.add(-1)
@@ -2527,27 +2593,27 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
         val usedPrev = BooleanArray(prevCount)
         for (i in 0 until newCount) {
-            val targetRect = normalizedRects[i]
+            val layerState = activeLayers[i]
+            val layerRegion = layerState.region ?: continue
+            val nb = layerRegion.bounds
+            val targetRect = RectF(nb.left, nb.top, nb.right, nb.bottom)
             baseTargetRectPool[i].set(targetRect)
 
-            val tid = trackIds.getOrElse(i) { -1 }
+            val tid = layerState.trackId
             trackIdPool[i] = tid
 
-            val vPair = normalizedVelocities.getOrNull(i)
-            val vx = vPair?.first ?: 0f
-            val vy = vPair?.second ?: 0f
+            val vx = layerRegion.velocityX
+            val vy = layerRegion.velocityY
             velocityXPool[i] = vx
             velocityYPool[i] = vy
 
-            val vSecPair = normalizedVelocitiesPerSec.getOrNull(i)
-            velocityPerSecXPool[i] = vSecPair?.first ?: (vx * 30f)
-            velocityPerSecYPool[i] = vSecPair?.second ?: (vy * 30f)
+            velocityPerSecXPool[i] = layerRegion.velocityPerSecX
+            velocityPerSecYPool[i] = layerRegion.velocityPerSecY
 
-            val aSecPair = normalizedAccelPerSec.getOrNull(i)
-            accelPerSecXPool[i] = aSecPair?.first ?: 0f
-            accelPerSecYPool[i] = aSecPair?.second ?: 0f
+            accelPerSecXPool[i] = layerRegion.accelPerSecX
+            accelPerSecYPool[i] = layerRegion.accelPerSecY
 
-            val inAngle = anglesDeg.getOrElse(i) { 0f }
+            val inAngle = layerRegion.angleDeg
 
             // Match existing smoothly displayed overlay rect/angle by trackId first, then spatial proximity,
             // so adding/dropping another face never causes active masks to snap or jump!
@@ -2646,9 +2712,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
             lastConfirmedNanos = 0L
             lastStepUptimeNanos = 0L
             targetNormalizedContours = emptyList()
+            contoursByTrackId.clear()
             cancelAnimFrame()
             removeCallbacks(staleWatchdogRunnable)
-            for (old in doubleBuffer.clearBoth()) {
+            for (old in perFaceBuffers.clearAll()) {
                 if (!old.isRecycled) old.recycle()
             }
             invalidate()
@@ -2679,12 +2746,39 @@ private class ShieldOverlayView(context: Context) : View(context) {
         lastConfirmedNanos = 0L
         lastStepUptimeNanos = 0L
         targetNormalizedContours = emptyList()
-        for (old in doubleBuffer.clearBoth()) {
+        contoursByTrackId.clear()
+        for (old in perFaceBuffers.clearAll()) {
             if (!old.isRecycled) old.recycle()
         }
         cancelAnimFrame()
         removeCallbacks(staleWatchdogRunnable)
         invalidate()
+    }
+
+    private fun cropFaceLayerBitmap(source: Bitmap, normBounds: NormRect): Pair<Bitmap?, NormRect> {
+        val sw = source.width
+        val sh = source.height
+        if (sw <= 1 || sh <= 1 || source.isRecycled) return null to normBounds
+        val padX = (normBounds.width * 0.14f).coerceAtLeast(0.015f)
+        val padY = (normBounds.height * 0.14f).coerceAtLeast(0.015f)
+        val cL = (normBounds.left - padX).coerceIn(0f, 1f)
+        val cT = (normBounds.top - padY).coerceIn(0f, 1f)
+        val cR = (normBounds.right + padX).coerceIn(cL + 0.005f, 1f).coerceAtMost(1f)
+        val cB = (normBounds.bottom + padY).coerceIn(cT + 0.005f, 1f).coerceAtMost(1f)
+        val pxL = (cL * sw).toInt().coerceIn(0, sw - 1)
+        val pxT = (cT * sh).toInt().coerceIn(0, sh - 1)
+        val pxR = (cR * sw).roundToInt().coerceIn(pxL + 1, sw)
+        val pxB = (cB * sh).roundToInt().coerceIn(pxT + 1, sh)
+        val actualNorm = NormRect(
+            pxL.toFloat() / sw,
+            pxT.toFloat() / sh,
+            pxR.toFloat() / sw,
+            pxB.toFloat() / sh
+        )
+        val cropped = runCatching {
+            Bitmap.createBitmap(source, pxL, pxT, pxR - pxL, pxB - pxT)
+        }.getOrNull()
+        return cropped to actualNorm
     }
 
     override fun onDetachedFromWindow() {
@@ -2804,54 +2898,99 @@ private class ShieldOverlayView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (activeRectCount == 0) return
+        val activeLayers = perFaceBuffers.activeLayersSnapshot()
+        if (activeLayers.isEmpty()) return
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 1f || vh <= 1f) return
         // Direct Frame-Synced Pose: update mask coordinates on the exact draw frame with zero Animator lag
         val drawNanos = System.nanoTime()
-        if (lastConfirmedNanos > 0L) {
+        if (lastConfirmedNanos > 0L && activeRectCount > 0) {
             stepLerpTowardTargets(SystemClock.uptimeMillis(), drawNanos)
         }
 
         val intensityNorm = ((currentIntensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
-        val (baseColor, centerAlpha, useBmp) = when (currentStyle) {
+        val (baseColor, centerAlpha, styleAllowsBitmap) = when (currentStyle) {
             BlurStyle.SOLID_BLACK -> Triple(
                 Color.rgb(8, 10, 12),
                 (232f + intensityNorm * 23f).roundToInt().coerceIn(232, 255),
-                null
+                false
             )
             BlurStyle.SOLID_GRAY -> Triple(
                 Color.rgb(108, 114, 120),
                 (224f + intensityNorm * 31f).roundToInt().coerceIn(224, 255),
-                null
+                false
             )
             BlurStyle.FROSTED_SOLID -> Triple(
                 Color.rgb(22, 30, 34),
                 (218f + intensityNorm * 37f).roundToInt().coerceIn(218, 255),
-                null
+                false
             )
             BlurStyle.GAUSSIAN, BlurStyle.PIXELATE -> Triple(
                 Color.rgb(22, 30, 34),
                 (218f + intensityNorm * 37f).roundToInt().coerceIn(218, 255),
-                doubleBuffer.currentFront().payload
+                true
             )
         }
 
-        for (i in 0 until activeRectCount) {
-            val n = displayRectPool[i]
-            val baseN = baseTargetRectPool[i]
+        // Draw EXACTLY ONE active layer (Layer A OR Layer B) per independent face pair.
+        for (layerState in activeLayers) {
+            val layerRegion = layerState.region ?: continue
+            var poolIdx = -1
+            for (p in 0 until activeRectCount) {
+                if (trackIdPool[p] == layerState.trackId) {
+                    poolIdx = p
+                    break
+                }
+            }
+            val nLeft: Float
+            val nTop: Float
+            val nRight: Float
+            val nBottom: Float
+            val nCx: Float
+            val nCy: Float
+            val baseCx: Float
+            val baseCy: Float
+            val angle: Float
+            if (poolIdx >= 0) {
+                val n = displayRectPool[poolIdx]
+                val baseN = baseTargetRectPool[poolIdx]
+                nLeft = n.left
+                nTop = n.top
+                nRight = n.right
+                nBottom = n.bottom
+                nCx = n.centerX()
+                nCy = n.centerY()
+                baseCx = baseN.centerX()
+                baseCy = baseN.centerY()
+                angle = displayAnglePool[poolIdx]
+            } else {
+                val nb = layerRegion.bounds
+                nLeft = nb.left
+                nTop = nb.top
+                nRight = nb.right
+                nBottom = nb.bottom
+                nCx = nb.centerX
+                nCy = nb.centerY
+                baseCx = nCx
+                baseCy = nCy
+                angle = layerRegion.angleDeg
+            }
+
             screenRectScratch.set(
-                (n.left * vw).coerceIn(0f, vw),
-                (n.top * vh).coerceIn(0f, vh),
-                (n.right * vw).coerceIn(0f, vw),
-                (n.bottom * vh).coerceIn(0f, vh)
+                (nLeft * vw).coerceIn(0f, vw),
+                (nTop * vh).coerceIn(0f, vh),
+                (nRight * vw).coerceIn(0f, vw),
+                (nBottom * vh).coerceIn(0f, vh)
             )
-            val angle = displayAnglePool[i]
-            val normContour = if (!isBandMode && i < targetNormalizedContours.size) targetNormalizedContours[i] else emptyList()
+            val normContour = if (!isBandMode) {
+                contoursByTrackId[layerState.trackId] ?: emptyList()
+            } else {
+                emptyList()
+            }
             val screenContour = if (normContour.size >= 6) {
-                val shiftX = n.centerX() - baseN.centerX()
-                val shiftY = n.centerY() - baseN.centerY()
+                val shiftX = nCx - baseCx
+                val shiftY = nCy - baseCy
                 val pts = renderScratch.contourScreenPts
                 pts.clear()
                 for (pt in normContour) {
@@ -2866,12 +3005,13 @@ private class ShieldOverlayView(context: Context) : View(context) {
             } else {
                 emptyList()
             }
+            val faceBmp = if (styleAllowsBitmap) layerState.payload else null
             ShieldOverlayRenderer.drawBlurredRegion(
                 canvas = canvas,
                 rect = screenRectScratch,
                 viewW = vw,
                 viewH = vh,
-                blurredBmp = useBmp,
+                blurredBmp = faceBmp,
                 baseColor = baseColor,
                 centerAlpha = centerAlpha,
                 bitmapPaint = bitmapPaint,
@@ -2879,19 +3019,20 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 fallbackPaint = fallbackPaint,
                 srcRect = srcRect,
                 gradMatrix = gradMatrix,
-                isHorizontalBand = isBandMode,
+                isHorizontalBand = layerState.isHorizontalBand,
                 angleDeg = angle,
                 scratch = renderScratch,
                 contourPoints = screenContour,
-                useSquareBoxMask = false
+                useSquareBoxMask = false,
+                blurredBmpNormBounds = if (faceBmp != null) layerState.payloadNormBounds else null
             )
-            if (showTrackingIndicator) {
+            if (layerState.showTrackingIndicator || showTrackingIndicator) {
                 BlurRenderer.drawTrackingLockIndicator(
                     canvas = canvas,
                     rect = screenRectScratch,
                     angleDeg = angle,
                     isLockedEligible = true,
-                    showBadge = !isBandMode && screenRectScratch.width() >= 84f
+                    showBadge = !layerState.isHorizontalBand && screenRectScratch.width() >= 84f
                 )
             }
         }

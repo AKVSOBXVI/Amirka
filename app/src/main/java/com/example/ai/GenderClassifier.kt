@@ -34,7 +34,8 @@ data class FacialDetailReport(
     val lightingSkewed: Boolean,
     val lowerFaceMaleCueScore: Float,
     val detailBias: Float,
-    val isLikelyJuvenileTexture: Boolean = false
+    val isLikelyJuvenileTexture: Boolean = false,
+    val shadowLikely: Boolean = false
 )
 
 object FacialDetailAnalyzer {
@@ -89,63 +90,120 @@ object FacialDetailAnalyzer {
         }
         val sharpnessScore = if (gradCount > 0) gradSum.toFloat() / gradCount else 0f
 
-        // 3. Upper cheek/forehead smooth reference texture vs lower jaw/chin/upper-lip micro-contrast
+        // 3. Upper cheek/forehead smooth reference texture & high-frequency micro-texture (1-px Laplacian)
         var upperGradSum = 0L
+        var upperMicroSum = 0L
         var upperLumaSum = 0L
         var upperCount = 0
         for (y in 34..54) {
             val row = y * SIZE
             for (x in 38..89) {
                 val c = luma(pixels[row + x])
+                val lx = luma(pixels[row + x - 1])
                 val rx = luma(pixels[row + x + 1])
                 val dx2 = luma(pixels[row + x + 2])
                 upperGradSum += abs(c - rx) + abs(c - dx2) / 2
+                upperMicroSum += abs(2 * c - lx - rx)
                 upperLumaSum += c
                 upperCount++
             }
         }
         val upperGradMean = if (upperCount > 0) upperGradSum.toFloat() / upperCount else 1f
+        val upperMicroMean = if (upperCount > 0) upperMicroSum.toFloat() / upperCount else 1f
         val upperLumaMean = if (upperCount > 0) upperLumaSum.toFloat() / upperCount else 128f
 
+        // Lower jaw/chin + bilateral symmetry & high-frequency hair-stroke energy (separates hair from smooth shadow)
         var lowerGradSum = 0L
+        var lowerMicroSum = 0L
         var lowerLumaSum = 0L
+        var lowerLeftLuma = 0L
+        var lowerRightLuma = 0L
+        var lowerLeftCount = 0
+        var lowerRightCount = 0
         var lowerCount = 0
         for (y in 78..112) {
             val row = y * SIZE
             for (x in 40..87) {
                 val c = luma(pixels[row + x])
+                val lx = luma(pixels[row + x - 1])
                 val rx = luma(pixels[row + x + 1])
                 val dx2 = luma(pixels[row + x + 2])
                 lowerGradSum += abs(c - rx) + abs(c - dx2) / 2
+                lowerMicroSum += abs(2 * c - lx - rx)
                 lowerLumaSum += c
                 lowerCount++
+                if (x < 64) {
+                    lowerLeftLuma += c
+                    lowerLeftCount++
+                } else {
+                    lowerRightLuma += c
+                    lowerRightCount++
+                }
             }
         }
         val lowerGradMean = if (lowerCount > 0) lowerGradSum.toFloat() / lowerCount else 0f
+        val lowerMicroMean = if (lowerCount > 0) lowerMicroSum.toFloat() / lowerCount else 0f
         val lowerLumaMean = if (lowerCount > 0) lowerLumaSum.toFloat() / lowerCount else 128f
+        val lowerLeftMean = if (lowerLeftCount > 0) lowerLeftLuma.toFloat() / lowerLeftCount else lowerLumaMean
+        val lowerRightMean = if (lowerRightCount > 0) lowerRightLuma.toFloat() / lowerRightCount else lowerLumaMean
+        val jawAsymmetry = (abs(lowerLeftMean - lowerRightMean) / 255f).coerceIn(0f, 1f)
+
+        // Upper-lip mustache zone (distinguishes mustache stubble from under-chin vertical shadows)
+        var lipMicroSum = 0L
+        var lipLumaSum = 0L
+        var lipCount = 0
+        for (y in 70..84) {
+            val row = y * SIZE
+            for (x in 48..79) {
+                val c = luma(pixels[row + x])
+                val lx = luma(pixels[row + x - 1])
+                val rx = luma(pixels[row + x + 1])
+                lipMicroSum += abs(2 * c - lx - rx)
+                lipLumaSum += c
+                lipCount++
+            }
+        }
+        val lipMicroMean = if (lipCount > 0) lipMicroSum.toFloat() / lipCount else 0f
+        val lipLumaMean = if (lipCount > 0) lipLumaSum.toFloat() / lipCount else upperLumaMean
+        val lipMicroRatio = lipMicroMean / max(upperMicroMean, 2.0f)
+        val lipDarkDrop = ((upperLumaMean - lipLumaMean) / 255f).coerceIn(0f, 1f)
 
         val textureRatio = lowerGradMean / max(upperGradMean, 2.5f)
+        val microTextureRatio = lowerMicroMean / max(upperMicroMean, 2.0f)
         val lowerDarkDrop = ((upperLumaMean - lowerLumaMean) / 255f).coerceIn(0f, 1f)
         val lowerFaceTextureContrast = (textureRatio * 0.45f + lowerDarkDrop * 1.4f).coerceIn(0f, 3f)
 
         val detailQualityOk = sharpnessScore >= 4.2f && lightingAsymmetry < 0.34f
-        val lightingSkewed = lightingAsymmetry >= 0.24f
+        val lightingSkewed = lightingAsymmetry >= 0.24f || jawAsymmetry >= 0.22f
 
-        // Strong jaw/chin micro-contrast & darkening when sharp & evenly lit points toward stubble/beard texture.
-        // Dampen under skewed lighting so hijab/chin shadows never masquerade as an explicit beard.
+        // Overhead/chin shadow signature: noticeable darkening WITHOUT dense hair-stroke micro-texture.
+        val shadowLikely = (lowerDarkDrop >= 0.075f && microTextureRatio < 1.28f && lipMicroRatio < 1.28f) ||
+            (lightingAsymmetry >= 0.24f && microTextureRatio < 1.38f)
+
+        // Real facial hair (beard/mustache/stubble) requires high-frequency micro-texture relative to upper cheeks,
+        // never smooth lighting shadows alone. Clean-shaven faces yield 0f with ZERO female bias.
+        val mustacheBonus = if (!shadowLikely && lipMicroRatio >= 1.38f && lipDarkDrop >= 0.05f) {
+            ((lipMicroRatio - 1.28f) * 0.22f).coerceIn(0f, 0.20f)
+        } else {
+            0f
+        }
         val unskewedMaleCue = when {
-            sharpnessScore < 4.5f -> 0f
-            textureRatio >= 1.55f && lowerDarkDrop >= 0.08f ->
-                ((textureRatio - 1.35f) * 0.45f + lowerDarkDrop * 1.8f).coerceIn(0f, 1f)
-            textureRatio >= 1.38f && lowerGradMean >= 8.5f ->
-                ((textureRatio - 1.30f) * 0.38f + lowerDarkDrop * 1.2f).coerceIn(0f, 0.75f)
+            sharpnessScore < 4.5f || shadowLikely -> 0f
+            textureRatio >= 1.55f && microTextureRatio >= 1.36f && lowerDarkDrop >= 0.08f ->
+                ((textureRatio - 1.35f) * 0.42f + lowerDarkDrop * 1.6f + mustacheBonus).coerceIn(0f, 1f)
+            textureRatio >= 1.38f && microTextureRatio >= 1.30f && lowerGradMean >= 8.5f ->
+                ((textureRatio - 1.30f) * 0.36f + lowerDarkDrop * 1.1f + mustacheBonus).coerceIn(0f, 0.78f)
+            lipMicroRatio >= 1.60f && lipDarkDrop >= 0.08f && lowerMicroMean >= 6.0f ->
+                (0.32f + mustacheBonus).coerceIn(0f, 0.52f)
             else -> 0f
         }
-        val rawMaleCue = if (lightingSkewed) (unskewedMaleCue * 0.55f).coerceIn(0f, 1f) else unskewedMaleCue
-        val detailBias = if (lightingSkewed) {
-            (-rawMaleCue * 0.06f).coerceIn(-0.14f, 0.04f)
+        val rawMaleCue = if (lightingSkewed) (unskewedMaleCue * 0.50f).coerceIn(0f, 1f) else unskewedMaleCue
+        // Strict probabilistic cap: facial hair is a supporting cue only (never decides gender alone),
+        // and absence of facial hair contributes 0f (never treated as evidence of female appearance).
+        val detailBias = if (lightingSkewed || shadowLikely) {
+            (-rawMaleCue * 0.05f).coerceIn(-0.12f, 0f)
         } else if (rawMaleCue > 0.08f) {
-            (-rawMaleCue * 0.14f).coerceIn(-0.14f, 0.04f)
+            (-rawMaleCue * 0.14f).coerceIn(-0.14f, 0f)
         } else {
             0f
         }
@@ -153,6 +211,7 @@ object FacialDetailAnalyzer {
         // Juvenile/child smoothness cue: very uniform smooth cheek & chin texture with zero stubble/jawline contrast
         val isLikelyJuvenileTexture = sharpnessScore >= 5.0f &&
             !lightingSkewed &&
+            !shadowLikely &&
             rawMaleCue < 0.05f &&
             textureRatio in 0.72f..1.16f &&
             lowerGradMean < 6.2f &&
@@ -166,7 +225,8 @@ object FacialDetailAnalyzer {
             lightingSkewed = lightingSkewed,
             lowerFaceMaleCueScore = rawMaleCue,
             detailBias = detailBias,
-            isLikelyJuvenileTexture = isLikelyJuvenileTexture
+            isLikelyJuvenileTexture = isLikelyJuvenileTexture,
+            shadowLikely = shadowLikely
         )
     }
 

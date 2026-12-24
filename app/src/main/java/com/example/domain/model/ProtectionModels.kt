@@ -381,7 +381,8 @@ data class AppSettings(
     val blurImageLegs: Boolean = true,
     val aiAutoBlurStrength: Boolean = true,
     val showTrackingIndicator: Boolean = false,
-    val autoShieldPackages: Set<String> = emptySet()
+    val autoShieldPackages: Set<String> = emptySet(),
+    val blurUnknownFallback: Boolean = true
 ) {
     val blurStrengthLevel: Int
         get() = intensityToLevel(blurIntensity)

@@ -47,6 +47,7 @@ class SettingsRepository(private val context: Context) {
         val BLUR_IMAGE_LEGS = booleanPreferencesKey("blur_image_legs")
         val AI_AUTO_BLUR_STRENGTH = booleanPreferencesKey("ai_auto_blur_strength")
         val SHOW_TRACKING_INDICATOR = booleanPreferencesKey("show_tracking_indicator")
+        val BLUR_UNKNOWN_FALLBACK = booleanPreferencesKey("blur_unknown_fallback")
 
         val PHOTOS_PROTECTED = intPreferencesKey("photos_protected")
         val VIDEOS_PROTECTED = intPreferencesKey("videos_protected")
@@ -89,7 +90,8 @@ class SettingsRepository(private val context: Context) {
             blurImageLegs = prefs[Keys.BLUR_IMAGE_LEGS] ?: true,
             aiAutoBlurStrength = prefs[Keys.AI_AUTO_BLUR_STRENGTH] ?: true,
             showTrackingIndicator = prefs[Keys.SHOW_TRACKING_INDICATOR] ?: false,
-            autoShieldPackages = prefs[Keys.AUTO_SHIELD_PACKAGES] ?: emptySet()
+            autoShieldPackages = prefs[Keys.AUTO_SHIELD_PACKAGES] ?: emptySet(),
+            blurUnknownFallback = prefs[Keys.BLUR_UNKNOWN_FALLBACK] ?: true
         )
     }
 
@@ -191,6 +193,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateShowTrackingIndicator(enabled: Boolean) {
         context.privacyDataStore.edit { it[Keys.SHOW_TRACKING_INDICATOR] = enabled }
+    }
+
+    suspend fun updateBlurUnknownFallback(enabled: Boolean) {
+        context.privacyDataStore.edit { it[Keys.BLUR_UNKNOWN_FALLBACK] = enabled }
     }
 
     suspend fun updateBlurImageHands(enabled: Boolean) {
