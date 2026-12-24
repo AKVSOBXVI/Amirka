@@ -64,6 +64,11 @@ import com.example.ai.HaloMotionTracker
 import com.example.ai.PersonDetectorEngine
 import com.example.ai.PersonMotionTracker
 import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditFrameSnapshot
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditRepairAction
+import com.aistudio.ghaddalbasar.khfpzm.audit.AuditRepairCommand
+import com.aistudio.ghaddalbasar.khfpzm.audit.BlurQualityAuditAgent
+import com.aistudio.ghaddalbasar.khfpzm.audit.MlKitIndependentFaceSpotter
 import com.example.ai.SceneChangeType
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
@@ -79,6 +84,7 @@ import com.example.shared.BufferedBlurRegion
 import com.example.shared.DevicePerformanceTier
 import com.example.shared.FaceBlurLayerState
 import com.example.shared.NormRect
+import com.example.shared.PerFaceBufferHealthSnapshot
 import com.example.shared.PerFaceDoubleBufferManager
 import com.example.shared.ShieldPipelineMetrics
 import com.example.shared.ShieldPipelineTelemetry
@@ -197,6 +203,9 @@ class ScreenShieldService : Service() {
         gracePeriodMs = 2600L,
         motionAlpha = 0.88f,
         lookaheadSec = 0.032f
+    )
+    private val blurQualityAuditor = BlurQualityAuditAgent(
+        onRepairCommands = { commands -> handleAuditRepairCommands(commands) }
     )
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
@@ -750,6 +759,7 @@ class ScreenShieldService : Service() {
 
         val initSettings = currentSettings
         reconfigureTrackersForSettings(initSettings)
+        blurQualityAuditor.start()
         _telemetry.value = pipelineTelemetry.snapshot()
 
         mlWorkerJob = serviceScope.launch(Dispatchers.Default) {
@@ -1221,6 +1231,13 @@ class ScreenShieldService : Service() {
                         }
                     )
                     processShieldDetection(rawDetection, isProvisional = false)
+                    submitFrameToQualityAuditor(
+                        frameBitmap = frameBitmap,
+                        activeSettings = activeSettings,
+                        primaryDetectedCount = rawDetection.detectedFacesCount,
+                        isStaticScene = pending.sceneChange == SceneChangeType.STATIC,
+                        nowMs = SystemClock.elapsedRealtime()
+                    )
                     val detectDoneMs = SystemClock.elapsedRealtime()
                     val detectLatencyMs = (detectDoneMs - detectStartMs).coerceAtLeast(1L)
                     val updatedPlan = adaptiveController.recordInferenceLatency(detectLatencyMs, detectDoneMs)
@@ -1668,6 +1685,7 @@ class ScreenShieldService : Service() {
         haloTracker.reset()
         genderStabilizer.clear()
         focusedGenderBlurEngine.reset()
+        blurQualityAuditor.stop()
         sceneAnalyzer.reset()
         passiveOutsideAnalyzer.reset()
 
@@ -1701,6 +1719,88 @@ class ScreenShieldService : Service() {
         stopSelf()
     }
 
+    private fun submitFrameToQualityAuditor(
+        frameBitmap: Bitmap,
+        activeSettings: AppSettings,
+        primaryDetectedCount: Int,
+        isStaticScene: Boolean,
+        nowMs: Long
+    ) {
+        if (isPaused || frameBitmap.isRecycled) return
+        if (!blurQualityAuditor.shouldAcceptSnapshot(nowMs, isStaticScene)) return
+        val bufferHealth = overlayView?.auditBufferSnapshot().orEmpty()
+        val masks = activeNormalizedRegions.map { r ->
+            NormRect(
+                r.left.coerceIn(0f, 1f),
+                r.top.coerceIn(0f, 1f),
+                r.right.coerceIn(0f, 1f),
+                r.bottom.coerceIn(0f, 1f)
+            )
+        }
+        val scaled = MlKitIndependentFaceSpotter.downscaleForAudit(
+            source = frameBitmap,
+            maxSide = MlKitIndependentFaceSpotter.MAX_AUDIT_INPUT_SIDE_PX
+        )
+        val ownedCopy = if (scaled !== frameBitmap) {
+            scaled
+        } else {
+            runCatching { frameBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        }
+        blurQualityAuditor.submitSnapshot(
+            AuditFrameSnapshot(
+                timestampMs = nowMs,
+                frameBitmap = ownedCopy,
+                ownsBitmap = ownedCopy != null,
+                activeMasks = masks,
+                activeTrackIds = bufferHealth.map { it.trackId },
+                primaryDetectorFoundCount = primaryDetectedCount,
+                bufferHealth = bufferHealth,
+                isStaticScene = isStaticScene,
+                strictFilterAllTargetsMode = activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
+            )
+        )
+    }
+
+    private fun handleAuditRepairCommands(commands: List<AuditRepairCommand>) {
+        if (isPaused || commands.isEmpty()) return
+        val ordered = commands.sortedByDescending { it.action.priority }
+        val needsSweep = ordered.any {
+            it.action == AuditRepairAction.TRIGGER_DETECTOR_REACQUISITION ||
+                it.action == AuditRepairAction.REBLUR_UNCOVERED_FACE ||
+                it.action == AuditRepairAction.FORCE_UPDATE_MASK_POSITION
+        }
+        if (needsSweep) {
+            runCatching { detector.triggerReacquisitionSweep(SystemClock.elapsedRealtime()) }
+        }
+        mainHandler.post {
+            val view = overlayView ?: return@post
+            for (cmd in ordered) {
+                when (cmd.action) {
+                    AuditRepairAction.HOLD_ACTIVE_LAYER_DO_NOT_HIDE -> {
+                        view.extendWatchdogForAudit()
+                    }
+                    AuditRepairAction.FORCE_SAFE_LAYER_SWAP -> {
+                        view.triggerAuditSafeSwap(cmd.trackId)
+                    }
+                    AuditRepairAction.REBLUR_UNCOVERED_FACE,
+                    AuditRepairAction.FORCE_UPDATE_MASK_POSITION -> {
+                        view.applyAuditEmergencyMask(
+                            trackId = cmd.trackId,
+                            bounds = cmd.targetBounds,
+                            preserveExisting = cmd.preserveCurrentActiveLayer
+                        )
+                    }
+                    AuditRepairAction.FREEZE_STATIC_MASK -> {
+                        view.freezeAuditStaticMask(cmd.trackId, cmd.targetBounds)
+                    }
+                    AuditRepairAction.TRIGGER_DETECTOR_REACQUISITION -> {
+                        view.extendWatchdogForAudit()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -1719,6 +1819,7 @@ class ScreenShieldService : Service() {
             releaseCaptureScratchBitmaps()
         }
         serviceScope.cancel()
+        runCatching { blurQualityAuditor.close() }
         runCatching { detector.close() }
         super.onDestroy()
     }
@@ -3149,5 +3250,127 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 )
             }
         }
+    }
+
+    /** Lock-free read-only snapshot of every face's Layer A/B state for the independent auditor. */
+    fun auditBufferSnapshot(): List<PerFaceBufferHealthSnapshot> = perFaceBuffers.auditSnapshot()
+
+    /** Keeps active blur layers visible while an audit repair or re-acquisition is running. */
+    fun extendWatchdogForAudit() {
+        val now = SystemClock.uptimeMillis()
+        lastConfirmedUiMs = now
+        activeWatchdogTtlMs = maxOf(activeWatchdogTtlMs, DEFAULT_OVERLAY_WATCHDOG_TTL_MS + 1_200L)
+        removeCallbacks(staleWatchdogRunnable)
+        if (activeRectCount > 0) {
+            postDelayed(staleWatchdogRunnable, OVERLAY_WATCHDOG_CHECK_MS)
+        }
+    }
+
+    /** Swaps Layer A <-> B atomically for [trackId] (or all ready tracks) ONLY if standby is READY. */
+    fun triggerAuditSafeSwap(trackId: Int?) {
+        val now = SystemClock.uptimeMillis()
+        if (trackId != null) {
+            val res = perFaceBuffers.swapFaceIfReady(trackId, now)
+            if (res?.swapped == true) {
+                val evicted = res.evictedPayload
+                if (evicted != null && !evicted.isRecycled && evicted !== res.activeLayer.payload) {
+                    evicted.recycle()
+                }
+                invalidate()
+            }
+        } else {
+            val swapped = perFaceBuffers.swapAllReady(now)
+            for (res in swapped) {
+                val evicted = res.evictedPayload
+                if (evicted != null && !evicted.isRecycled && evicted !== res.activeLayer.payload) {
+                    evicted.recycle()
+                }
+            }
+            if (swapped.isNotEmpty()) invalidate()
+        }
+    }
+
+    /**
+     * Immediately places or repositions a protective blur mask for an uncovered/drifted face
+     * while preserving all currently active blur layers (never exposes faces during repair).
+     */
+    fun applyAuditEmergencyMask(trackId: Int?, bounds: NormRect?, preserveExisting: Boolean) {
+        if (bounds == null) return
+        val tid = trackId ?: -999_001
+        val now = SystemClock.uptimeMillis()
+        val rect = RectF(
+            bounds.left.coerceIn(0f, 1f),
+            bounds.top.coerceIn(0f, 1f),
+            bounds.right.coerceIn(0f, 1f),
+            bounds.bottom.coerceIn(0f, 1f)
+        )
+        if (rect.width() <= 0.005f || rect.height() <= 0.005f) return
+
+        val existingIdx = (0 until activeRectCount).firstOrNull { idx ->
+            trackIdPool.getOrNull(idx) == tid
+        }
+        if (existingIdx != null) {
+            baseTargetRectPool[existingIdx].set(rect)
+            displayRectPool[existingIdx].set(rect)
+            velocityPerSecXPool[existingIdx] = 0f
+            velocityPerSecYPool[existingIdx] = 0f
+        } else if (preserveExisting || activeRectCount == 0) {
+            if (activeRectCount < baseTargetRectPool.size) {
+                baseTargetRectPool[activeRectCount].set(rect)
+                displayRectPool[activeRectCount].set(rect)
+                trackIdPool[activeRectCount] = tid
+                velocityXPool[activeRectCount] = 0f
+                velocityYPool[activeRectCount] = 0f
+                velocityPerSecXPool[activeRectCount] = 0f
+                velocityPerSecYPool[activeRectCount] = 0f
+                accelPerSecXPool[activeRectCount] = 0f
+                accelPerSecYPool[activeRectCount] = 0f
+                targetAnglePool[activeRectCount] = 0f
+                displayAnglePool[activeRectCount] = 0f
+            } else {
+                baseTargetRectPool.add(RectF(rect))
+                displayRectPool.add(RectF(rect))
+                trackIdPool.add(tid)
+                velocityXPool.add(0f)
+                velocityYPool.add(0f)
+                velocityPerSecXPool.add(0f)
+                velocityPerSecYPool.add(0f)
+                accelPerSecXPool.add(0f)
+                accelPerSecYPool.add(0f)
+                targetAnglePool.add(0f)
+                displayAnglePool.add(0f)
+            }
+            activeRectCount++
+        }
+        // Keep active layer alive inside perFaceBuffers using existing payload when available.
+        val region = BufferedBlurRegion(trackId = tid, bounds = bounds)
+        perFaceBuffers.updateFace(
+            trackId = tid,
+            region = region,
+            payload = null,
+            payloadNormBounds = bounds,
+            isHorizontalBand = isBandMode,
+            styleName = currentStyle.name,
+            intensity = currentIntensity,
+            grayscale = currentGrayscale,
+            showTrackingIndicator = showTrackingIndicator,
+            updatedAtMs = now,
+            keepActivePayloadIfNull = true
+        )
+        lastConfirmedUiMs = now
+        invalidate()
+    }
+
+    /** Freezes exact mask coordinates for a stationary face to stop static jitter. */
+    fun freezeAuditStaticMask(trackId: Int?, bounds: NormRect?) {
+        if (trackId == null || bounds == null) return
+        val idx = (0 until activeRectCount).firstOrNull { trackIdPool.getOrNull(it) == trackId } ?: return
+        baseTargetRectPool[idx].set(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        displayRectPool[idx].set(bounds.left, bounds.top, bounds.right, bounds.bottom)
+        velocityPerSecXPool[idx] = 0f
+        velocityPerSecYPool[idx] = 0f
+        accelPerSecXPool[idx] = 0f
+        accelPerSecYPool[idx] = 0f
+        invalidate()
     }
 }

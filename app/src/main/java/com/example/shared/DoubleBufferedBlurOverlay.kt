@@ -821,6 +821,41 @@ class PerFaceDoubleBufferManager<T>(
         return payloads
     }
 
+    /**
+     * Lock-free, read-only health snapshot of every tracked face's Layer A & Layer B pair.
+     * Used by the independent blur-quality auditor without mutating or blocking rendering.
+     */
+    fun auditSnapshot(): List<PerFaceBufferHealthSnapshot> {
+        val out = ArrayList<PerFaceBufferHealthSnapshot>(pairs.size)
+        for (pair in pairs.values) {
+            val layerA = pair.layerSnapshot(FaceLayerSlot.LAYER_A)
+            val layerB = pair.layerSnapshot(FaceLayerSlot.LAYER_B)
+            val activeSlot = pair.currentActiveSlot()
+            val active = if (activeSlot == FaceLayerSlot.LAYER_A) layerA else layerB
+            val standby = if (activeSlot == FaceLayerSlot.LAYER_A) layerB else layerA
+            val bothActive = layerA.phase == FaceLayerPhase.ACTIVE && layerB.phase == FaceLayerPhase.ACTIVE
+            out.add(
+                PerFaceBufferHealthSnapshot(
+                    trackId = pair.trackId,
+                    activeSlot = activeSlot,
+                    activePhase = active.phase,
+                    standbyPhase = standby.phase,
+                    activeDisplayable = active.isDisplayable,
+                    standbyReady = pair.hasReadyStandby(),
+                    bothLayersActiveAnomaly = bothActive,
+                    activeBounds = active.region?.bounds,
+                    standbyBounds = standby.region?.bounds,
+                    activeUpdatedAtMs = active.updatedAtMs,
+                    standbyUpdatedAtMs = standby.updatedAtMs,
+                    lastSeenMs = pair.lastSeenMs(),
+                    swapCount = pair.swapCount(),
+                    missedUpdates = pair.missedUpdateCount()
+                )
+            )
+        }
+        return out
+    }
+
     companion object {
         /**
          * Collapses duplicate regions covering the SAME face (high IoU or center containment)
@@ -878,4 +913,24 @@ class PerFaceDoubleBufferManager<T>(
         }
     }
 }
+
+/**
+ * Immutable read-only health snapshot of one face's Layer A & Layer B pair for independent auditing.
+ */
+data class PerFaceBufferHealthSnapshot(
+    val trackId: Int,
+    val activeSlot: FaceLayerSlot,
+    val activePhase: FaceLayerPhase,
+    val standbyPhase: FaceLayerPhase,
+    val activeDisplayable: Boolean,
+    val standbyReady: Boolean,
+    val bothLayersActiveAnomaly: Boolean,
+    val activeBounds: NormRect?,
+    val standbyBounds: NormRect?,
+    val activeUpdatedAtMs: Long,
+    val standbyUpdatedAtMs: Long,
+    val lastSeenMs: Long,
+    val swapCount: Long,
+    val missedUpdates: Int
+)
 
