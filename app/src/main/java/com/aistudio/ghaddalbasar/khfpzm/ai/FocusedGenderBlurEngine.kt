@@ -3,14 +3,18 @@ package com.aistudio.ghaddalbasar.khfpzm.ai
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PointF
 import android.graphics.RectF
 import android.os.SystemClock
+import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
+import com.aistudio.ghaddalbasar.khfpzm.audit.UnifiedAuditEngine
 import com.example.ai.FacialDetailAnalyzer
 import com.example.ai.GenderClassifier
 import com.example.ai.LiteRtGenderClassifier
+import com.example.ai.SubjectSpeciesFilter
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
@@ -29,21 +33,34 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * Target mask scope emitted strictly by [FocusedGenderBlurEngine].
+ * Target mask scope emitted by [FocusedGenderBlurEngine].
  */
 enum class FocusedBlurTarget {
     FACIAL_FEATURES,
-    FULL_FACE
+    FULL_FACE,
+    FULL_BODY
 }
 
 /**
- * Final normalized `[0..1]` blur mask emitted ONLY when a face matches the active
- * gender filter (`WOMEN_ONLY` or `MEN_ONLY`).
+ * Result of direct torso pixel exposure analysis calibrated against the subject's own face skin.
+ */
+data class TorsoExposureAssessment(
+    val skinExposureRatio: Float,
+    val varianceScore: Float,
+    val isRevealingByPixels: Boolean
+)
+
+/**
+ * Final normalized `[0..1]` blur mask emitted by [FocusedGenderBlurEngine].
+ * When [isOverrideLingerieBody] is true, [blurMode] is always [BlurMode.BODY],
+ * [requiredBlurIntensity] is [FocusedGenderBlurEngine.OVERRIDE_HEAVY_BLUR_INTENSITY] (`1.0f`),
+ * and the mask overrides all gender filters (including [PersonFilter.MEN_ONLY]).
  */
 data class FocusedBlurMask(
     val trackingId: Int,
@@ -56,8 +73,21 @@ data class FocusedBlurMask(
     val fullFaceNormBounds: RectF,
     val targetNormBounds: RectF,
     val targetNormContour: List<PointF>,
-    val observationCount: Int
-)
+    val observationCount: Int,
+    val blurMode: BlurMode = BlurMode.FACE,
+    val isOverrideLingerieBody: Boolean = false,
+    val requiredBlurIntensity: Float = DEFAULT_NORMAL_BLUR_INTENSITY,
+    val bodyNormBounds: RectF = RectF(fullFaceNormBounds),
+    val velocityX: Float = 0f,
+    val velocityY: Float = 0f,
+    val isStaticFrozen: Boolean = false,
+    val isSessionLocked: Boolean = false,
+    val lockedSinceMs: Long = 0L
+) {
+    companion object {
+        const val DEFAULT_NORMAL_BLUR_INTENSITY = 0.85f
+    }
+}
 
 /**
  * Result of updating a single face's EMA + multi-frame stability + anti-flip hysteresis state.
@@ -67,21 +97,28 @@ data class FocusedClassificationResult(
     val emaFemaleProbability: Float,
     val observationCount: Int,
     val isConfirmed: Boolean,
-    val flipBlockedByHysteresis: Boolean
+    val flipBlockedByHysteresis: Boolean,
+    val isOverrideLingerieBody: Boolean = false,
+    val isSessionLocked: Boolean = false
 )
 
 /**
- * Standalone, single-purpose local AI engine dedicated ONLY to:
- * 1. ML Kit face & landmark/contour detection with roll/yaw pose alignment.
- * 2. Single-pass dimension normalization for close-up and distant faces (zero double division).
- * 3. LiteRT gender estimation (`FEMALE` / `MALE`) with beard/mustache micro-texture cue
- *    (distinguishing real hair from shadows; never treating beard absence as female proof).
- * 4. Per-track EMA moving average + multi-frame stability + anti-flip hysteresis.
- * 5. Returning blur masks strictly matching [PersonFilter.WOMEN_ONLY] or [PersonFilter.MEN_ONLY]
- *    for either tight facial features ([FocusedBlurTarget.FACIAL_FEATURES]) or full face
- *    ([FocusedBlurTarget.FULL_FACE]).
+ * Standalone, high-precision local AI vision engine for Ghadd Al-Basar (`com.aistudio.ghaddalbasar.khfpzm`).
  *
- * Intentionally excludes clothing/lingerie rules, audio/voice hints, and 60-minute locks.
+ * Capabilities:
+ * 1. Direct frame visual inspection (ML Kit Face Detection + LiteRT gender classifier + optional
+ *    ML Kit Image Labeling + face-calibrated YCbCr torso exposure analysis directly on screen frames).
+ * 2. Eye-landmark roll alignment & yaw-aware square crop extraction.
+ * 3. Single-pass coordinate normalization for close-up and distant faces (zero double division).
+ * 4. Adaptive EMA smoothing + multi-frame confirmation + anti-flip hysteresis with beard/mustache cue
+ *    (distinguishing real hair from shadows; zero female bias when clean-shaven).
+ * 5. Real-time persistent `TrackID` tracking with spatial re-association, smooth velocity following,
+ *    and static-image dead-zone freeze (zero jitter/vibration on still images).
+ * 6. 60-minute session lock (`SESSION_LOCK_RETENTION_MS = 3_600_000L`) preserving `TrackID`, gender lock,
+ *    and revealing-body escalation across temporary occlusions or head turns.
+ * 7. Supreme absolute-priority `OVERRIDE_LINGERIE_BODY` (`BlurMode.BODY`, intensity `1.0f`):
+ *    forces heavy, comprehensive full-body blur for revealing/lingerie/underwear/nude attire
+ *    EVEN when the user selected [PersonFilter.MEN_ONLY].
  */
 class FocusedGenderBlurEngine(
     context: Context? = null,
@@ -89,11 +126,13 @@ class FocusedGenderBlurEngine(
         LiteRtGenderClassifier(it)
     },
     private val ownsClassifier: Boolean = context != null,
+    private val subjectSpeciesFilter: SubjectSpeciesFilter? = null,
+    private val ownsSpeciesFilter: Boolean = false,
     private val accurateMode: Boolean = true,
     private val baseEmaAlpha: Float = 0.38f,
     private val requiredConfirmFrames: Int = 2,
     private val flipConfirmFrames: Int = 3,
-    private val trackExpiryMs: Long = 10_000L
+    private val trackExpiryMs: Long = SESSION_LOCK_RETENTION_MS
 ) : AutoCloseable {
 
     private data class FocusedTrackState(
@@ -103,7 +142,16 @@ class FocusedGenderBlurEngine(
         val pendingOppositeGender: DetectedGender,
         val pendingOppositeCount: Int,
         val lastBeardScore: Float,
-        val lastSeenMs: Long
+        val lockedSinceMs: Long,
+        val lastSeenMs: Long,
+        val isSessionLocked: Boolean,
+        val isOverrideLingerieBody: Boolean,
+        val effectiveMode: BlurMode,
+        val lastStableBounds: RectF,
+        val lastBodyBounds: RectF,
+        val velocityX: Float,
+        val velocityY: Float,
+        val isStaticFrozen: Boolean
     )
 
     private val trackStates = ConcurrentHashMap<Int, FocusedTrackState>()
@@ -135,15 +183,19 @@ class FocusedGenderBlurEngine(
     }
 
     /**
-     * Full standalone pipeline: ML Kit face detection -> single-pass normalization ->
-     * roll/yaw upright alignment -> LiteRT classification + beard cue ->
-     * EMA + multi-frame stability + anti-flip hysteresis -> strict gender mask output.
+     * Full direct-frame standalone pipeline:
+     * ML Kit face detection -> single-pass normalization -> roll/yaw alignment ->
+     * LiteRT gender + beard cue -> direct torso revealing/lingerie check (pixels + ML Kit labels) ->
+     * TrackID re-association + static dead-zone freeze + 60-minute session lock ->
+     * EMA + anti-flip hysteresis -> supreme `OVERRIDE_LINGERIE_BODY` (`BlurMode.BODY`, intensity `1.0f`)
+     * or filter-matched mask output (`WOMEN_ONLY`, `MEN_ONLY`, `WOMEN_AND_MEN`).
      */
     suspend fun detectAndFilter(
         bitmap: Bitmap,
         personFilter: PersonFilter,
         blurTarget: FocusedBlurTarget = FocusedBlurTarget.FULL_FACE,
-        nowMs: Long = SystemClock.elapsedRealtime()
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        isStaticFrame: Boolean = false
     ): List<FocusedBlurMask> {
         if (detectorClosed || bitmap.isRecycled || bitmap.width < 16 || bitmap.height < 16) {
             return emptyList()
@@ -158,16 +210,26 @@ class FocusedGenderBlurEngine(
         val sourceW = bitmap.width
         val sourceH = bitmap.height
         val classifier = genderClassifier
+        val speciesFilter = subjectSpeciesFilter
+        val claimedIds = HashSet<Int>(faces.size)
         val output = ArrayList<FocusedBlurMask>(faces.size)
 
         for ((index, face) in faces.withIndex()) {
-            val trackingId = face.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
+            val rawTid = face.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
             val boundsPx = RectF(face.boundingBox)
             // Single-pass pixel -> normalized conversion (NO double division).
-            val fullFaceNorm = normalizeBoundsOnce(boundsPx, sourceW, sourceH)
-            if (fullFaceNorm.width() < MIN_NORM_FACE_DIM || fullFaceNorm.height() < MIN_NORM_FACE_DIM) {
+            val rawFullFaceNorm = normalizeBoundsOnce(boundsPx, sourceW, sourceH)
+            if (rawFullFaceNorm.width() < MIN_NORM_FACE_DIM || rawFullFaceNorm.height() < MIN_NORM_FACE_DIM) {
                 continue
             }
+
+            val trackingId = resolvePersistentTrackId(
+                incomingId = rawTid,
+                normBounds = rawFullFaceNorm,
+                claimedIds = claimedIds,
+                nowMs = nowMs
+            )
+            claimedIds.add(trackingId)
 
             val leftEyePx = face.getLandmark(FaceLandmark.LEFT_EYE)?.position
             val rightEyePx = face.getLandmark(FaceLandmark.RIGHT_EYE)?.position
@@ -201,28 +263,88 @@ class FocusedGenderBlurEngine(
                 }
             }
 
+            // Direct visual torso inspection (both ML Kit attire labels and face-calibrated pixel exposure).
+            val bodyNormBounds = estimateBodyNormBoundsFromFace(rawFullFaceNorm)
+            val bodyPx = RectF(
+                (bodyNormBounds.left * sourceW).coerceIn(0f, sourceW.toFloat()),
+                (bodyNormBounds.top * sourceH).coerceIn(0f, sourceH.toFloat()),
+                (bodyNormBounds.right * sourceW).coerceIn(0f, sourceW.toFloat()),
+                (bodyNormBounds.bottom * sourceH).coerceIn(0f, sourceH.toFloat())
+            )
+            var isRevealingByLabels = false
+            if (speciesFilter != null) {
+                val bodyCrop = extractCropSafe(bitmap, bodyPx)
+                if (bodyCrop != null) {
+                    try {
+                        val bodyAnalysis = speciesFilter.analyzeBodySubjectCrop(bodyCrop)
+                        if (bodyAnalysis.isNonHuman) {
+                            continue
+                        }
+                        isRevealingByLabels = bodyAnalysis.isRevealingClothing
+                    } finally {
+                        if (!bodyCrop.isRecycled) bodyCrop.recycle()
+                    }
+                }
+            }
+            val pixelExposure = estimateTorsoSkinExposure(bitmap, boundsPx, bodyPx)
+            val isRevealingDetected = isRevealingByLabels || pixelExposure.isRevealingByPixels
+
+            val prevState = trackStates[trackingId]
+            val overrideActive = isRevealingDetected || (prevState?.isOverrideLingerieBody == true)
+            val motion = computeTrackedBounds(
+                prev = prevState,
+                incomingFaceNorm = rawFullFaceNorm,
+                incomingBodyNorm = bodyNormBounds,
+                isStaticFrame = isStaticFrame,
+                nowMs = nowMs
+            )
+
             val classified = updateTrackGender(
                 trackingId = trackingId,
                 rawFemaleProb = rawFemaleProb,
                 beardMustacheScore = beardScore,
-                faceNormWidth = fullFaceNorm.width(),
+                faceNormWidth = motion.faceBounds.width(),
                 yawDeg = yawDeg,
                 lightingSkewed = skewedLighting,
-                nowMs = nowMs
+                nowMs = nowMs,
+                isRevealingOverride = overrideActive,
+                trackedFaceNormBounds = motion.faceBounds,
+                trackedBodyNormBounds = motion.bodyBounds,
+                velocityX = motion.vx,
+                velocityY = motion.vy,
+                isStaticFrozen = motion.isStaticFrozen,
+                requestedMode = toBlurMode(blurTarget)
             )
 
-            if (!classified.isConfirmed || !matchesSelectedFilter(classified.gender, personFilter)) {
-                continue
+            val shouldEmit = if (classified.isOverrideLingerieBody) {
+                // Absolute highest priority: OVERRIDE_LINGERIE_BODY bypasses MEN_ONLY and all filters.
+                true
+            } else {
+                classified.isConfirmed && matchesSelectedFilter(classified.gender, personFilter)
+            }
+            if (!shouldEmit) continue
+
+            val effectiveMode = if (classified.isOverrideLingerieBody) {
+                BlurMode.BODY
+            } else {
+                toBlurMode(blurTarget)
+            }
+            if (classified.isOverrideLingerieBody) {
+                UnifiedAuditEngine.logAudit(
+                    "FocusedGenderBlurEngine",
+                    "OVERRIDE_LINGERIE_BODY trackId=$trackingId filter=$personFilter mode=BODY intensity=${OVERRIDE_HEAVY_BLUR_INTENSITY} label=${classified.gender} byLabels=$isRevealingByLabels pixelSkin=${(pixelExposure.skinExposureRatio * 100).toInt()}%"
+                )
             }
 
             val normContour = extractNormalizedContour(face, sourceW, sourceH)
             val leftEyeNorm = leftEyePx?.let { PointF((it.x / sourceW).coerceIn(0f, 1f), (it.y / sourceH).coerceIn(0f, 1f)) }
             val rightEyeNorm = rightEyePx?.let { PointF((it.x / sourceW).coerceIn(0f, 1f), (it.y / sourceH).coerceIn(0f, 1f)) }
-            val targetNormBounds = if (blurTarget == FocusedBlurTarget.FACIAL_FEATURES) {
-                extractFacialFeaturesMask(fullFaceNorm, normContour, leftEyeNorm, rightEyeNorm)
-            } else {
-                fullFaceNorm
+            val targetNormBounds = when (effectiveMode) {
+                BlurMode.BODY -> motion.bodyBounds
+                BlurMode.EYES -> extractFacialFeaturesMask(motion.faceBounds, normContour, leftEyeNorm, rightEyeNorm)
+                BlurMode.FACE -> motion.faceBounds
             }
+            val updatedState = trackStates[trackingId]
 
             output.add(
                 FocusedBlurMask(
@@ -233,10 +355,23 @@ class FocusedGenderBlurEngine(
                     beardMustacheScore = beardScore,
                     headEulerAngleZ = rollDeg,
                     headEulerAngleY = yawDeg,
-                    fullFaceNormBounds = fullFaceNorm,
+                    fullFaceNormBounds = motion.faceBounds,
                     targetNormBounds = targetNormBounds,
-                    targetNormContour = normContour,
-                    observationCount = classified.observationCount
+                    targetNormContour = if (effectiveMode == BlurMode.BODY) emptyList() else normContour,
+                    observationCount = classified.observationCount,
+                    blurMode = effectiveMode,
+                    isOverrideLingerieBody = classified.isOverrideLingerieBody,
+                    requiredBlurIntensity = if (classified.isOverrideLingerieBody) {
+                        OVERRIDE_HEAVY_BLUR_INTENSITY
+                    } else {
+                        FocusedBlurMask.DEFAULT_NORMAL_BLUR_INTENSITY
+                    },
+                    bodyNormBounds = motion.bodyBounds,
+                    velocityX = motion.vx,
+                    velocityY = motion.vy,
+                    isStaticFrozen = motion.isStaticFrozen,
+                    isSessionLocked = updatedState?.isSessionLocked == true,
+                    lockedSinceMs = updatedState?.lockedSinceMs ?: nowMs
                 )
             )
         }
@@ -244,46 +379,137 @@ class FocusedGenderBlurEngine(
     }
 
     /**
-     * One-line synchronous hook for [PersonDetectorEngine] and [ScreenShieldService]:
-     * applies EMA smoothing, multi-frame stability, beard/mustache support, and anti-flip hysteresis
-     * to already-normalized [DetectedFaceRegion] detections, returning masks strictly matching [personFilter].
+     * One-line synchronous hook for [PersonDetectorEngine] and [ScreenShieldService].
+     * Optionally inspects [frameBitmap] directly for pixel-level revealing/lingerie torso exposure,
+     * preserves persistent `TrackID`s, freezes masks on static frames (zero jitter), enforces
+     * 60-minute session locks, and elevates `OVERRIDE_LINGERIE_BODY` (`BlurMode.BODY`, intensity `1.0f`)
+     * with absolute highest priority even under [PersonFilter.MEN_ONLY].
      */
     fun refineAndFilterMasks(
         regions: List<DetectedFaceRegion>,
         personFilter: PersonFilter,
         blurTarget: BlurTarget = BlurTarget.FULL_FACE,
-        nowMs: Long = SystemClock.elapsedRealtime()
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        frameBitmap: Bitmap? = null,
+        sourceWidthPx: Int = frameBitmap?.width ?: 0,
+        sourceHeightPx: Int = frameBitmap?.height ?: 0,
+        isStaticFrame: Boolean = false
     ): List<FocusedBlurMask> {
         if (regions.isEmpty()) return emptyList()
         evictExpiredTracks(nowMs)
-        val focusedTarget = if (blurTarget == BlurTarget.EYES_ONLY) {
-            FocusedBlurTarget.FACIAL_FEATURES
-        } else {
-            FocusedBlurTarget.FULL_FACE
+
+        val defaultMode = when (blurTarget) {
+            BlurTarget.EYES_ONLY -> BlurMode.EYES
+            BlurTarget.FULL_FACE -> BlurMode.FACE
+            BlurTarget.FULL_PERSON, BlurTarget.PERSONS_AND_FACES -> BlurMode.BODY
         }
+        val claimedIds = HashSet<Int>(regions.size)
         val output = ArrayList<FocusedBlurMask>(regions.size)
+
         for ((index, region) in regions.withIndex()) {
-            val tid = region.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
-            val fullNorm = normalizeRegionIfNeeded(region.bounds, isAlreadyNormalized = true, sourceWidthPx = 1, sourceHeightPx = 1)
+            val rawTid = region.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
+            val alreadyNormalized = region.bounds.right <= 1.5f && region.bounds.bottom <= 1.5f
+            val fullNorm = normalizeRegionIfNeeded(
+                rect = region.bounds,
+                isAlreadyNormalized = alreadyNormalized,
+                sourceWidthPx = if (sourceWidthPx > 0) sourceWidthPx else 1,
+                sourceHeightPx = if (sourceHeightPx > 0) sourceHeightPx else 1
+            )
+            if (fullNorm.width() <= 0f || fullNorm.height() <= 0f) continue
+
+            val tid = resolvePersistentTrackId(
+                incomingId = rawTid,
+                normBounds = fullNorm,
+                claimedIds = claimedIds,
+                nowMs = nowMs
+            )
+            claimedIds.add(tid)
+
+            val prevState = trackStates[tid]
+            val estimatedBodyNorm = if (region.isFullBodyFallback) {
+                RectF(fullNorm)
+            } else {
+                estimateBodyNormBoundsFromFace(fullNorm)
+            }
+
+            // Direct pixel check on live screen frame when caller didn't already mark revealing override.
+            val pixelRevealing = if (!region.isRevealingBodyOverride &&
+                prevState?.isOverrideLingerieBody != true &&
+                !region.isFullBodyFallback &&
+                frameBitmap != null &&
+                !frameBitmap.isRecycled &&
+                frameBitmap.width >= 32 &&
+                frameBitmap.height >= 32
+            ) {
+                val fw = frameBitmap.width.toFloat()
+                val fh = frameBitmap.height.toFloat()
+                val facePx = RectF(fullNorm.left * fw, fullNorm.top * fh, fullNorm.right * fw, fullNorm.bottom * fh)
+                val bodyPx = RectF(
+                    estimatedBodyNorm.left * fw,
+                    estimatedBodyNorm.top * fh,
+                    estimatedBodyNorm.right * fw,
+                    estimatedBodyNorm.bottom * fh
+                )
+                estimateTorsoSkinExposure(frameBitmap, facePx, bodyPx).isRevealingByPixels
+            } else {
+                false
+            }
+
+            val overrideActive = region.isRevealingBodyOverride ||
+                pixelRevealing ||
+                (prevState?.isOverrideLingerieBody == true)
+
+            val motion = computeTrackedBounds(
+                prev = prevState,
+                incomingFaceNorm = fullNorm,
+                incomingBodyNorm = estimatedBodyNorm,
+                isStaticFrame = isStaticFrame,
+                nowMs = nowMs
+            )
+
             val rollDeg = resolveEyeRollAngleDeg(region.leftEyeCenter, region.rightEyeCenter, region.headEulerAngleZ)
             val classified = updateTrackGender(
                 trackingId = tid,
                 rawFemaleProb = region.femaleConfidence.coerceIn(0f, 1f),
                 beardMustacheScore = region.beardMustacheScore.coerceIn(0f, 1f),
-                faceNormWidth = fullNorm.width(),
+                faceNormWidth = motion.faceBounds.width(),
                 yawDeg = region.headEulerAngleY,
                 lightingSkewed = false,
-                nowMs = nowMs
+                nowMs = nowMs,
+                isRevealingOverride = overrideActive,
+                trackedFaceNormBounds = motion.faceBounds,
+                trackedBodyNormBounds = motion.bodyBounds,
+                velocityX = motion.vx,
+                velocityY = motion.vy,
+                isStaticFrozen = motion.isStaticFrozen,
+                requestedMode = defaultMode
             )
-            if (!classified.isConfirmed || !matchesSelectedFilter(classified.gender, personFilter)) {
-                continue
-            }
-            val targetNorm = if (focusedTarget == FocusedBlurTarget.FACIAL_FEATURES) {
-                region.facialFeaturesBounds?.let { RectF(it) }
-                    ?: extractFacialFeaturesMask(fullNorm, region.faceContour, region.leftEyeCenter, region.rightEyeCenter)
+
+            val shouldEmit = if (classified.isOverrideLingerieBody) {
+                // Supreme priority: always emit OVERRIDE_LINGERIE_BODY even under MEN_ONLY!
+                true
             } else {
-                fullNorm
+                classified.isConfirmed && matchesSelectedFilter(classified.gender, personFilter)
             }
+            if (!shouldEmit) continue
+
+            val effectiveMode = if (classified.isOverrideLingerieBody) BlurMode.BODY else defaultMode
+            if (classified.isOverrideLingerieBody && prevState?.isOverrideLingerieBody != true) {
+                UnifiedAuditEngine.logAudit(
+                    "FocusedGenderBlurEngine",
+                    "OVERRIDE_LINGERIE_BODY trackId=$tid filter=$personFilter mode=BODY intensity=${OVERRIDE_HEAVY_BLUR_INTENSITY} label=${classified.gender} pixelTriggered=$pixelRevealing"
+                )
+            }
+
+            val targetNorm = when (effectiveMode) {
+                BlurMode.BODY -> motion.bodyBounds
+                BlurMode.EYES -> region.facialFeaturesBounds?.let {
+                    normalizeRegionIfNeeded(it, alreadyNormalized, max(sourceWidthPx, 1), max(sourceHeightPx, 1))
+                } ?: extractFacialFeaturesMask(motion.faceBounds, region.faceContour, region.leftEyeCenter, region.rightEyeCenter)
+                BlurMode.FACE -> motion.faceBounds
+            }
+            val updatedState = trackStates[tid]
+
             output.add(
                 FocusedBlurMask(
                     trackingId = tid,
@@ -293,14 +519,27 @@ class FocusedGenderBlurEngine(
                     beardMustacheScore = region.beardMustacheScore.coerceIn(0f, 1f),
                     headEulerAngleZ = rollDeg,
                     headEulerAngleY = region.headEulerAngleY,
-                    fullFaceNormBounds = fullNorm,
+                    fullFaceNormBounds = motion.faceBounds,
                     targetNormBounds = targetNorm,
-                    targetNormContour = if (focusedTarget == FocusedBlurTarget.FACIAL_FEATURES) {
-                        region.facialFeaturesContour.ifEmpty { region.faceContour }
-                    } else {
-                        region.faceContour
+                    targetNormContour = when (effectiveMode) {
+                        BlurMode.BODY -> emptyList()
+                        BlurMode.EYES -> region.facialFeaturesContour.ifEmpty { region.faceContour }
+                        BlurMode.FACE -> region.faceContour
                     },
-                    observationCount = classified.observationCount
+                    observationCount = classified.observationCount,
+                    blurMode = effectiveMode,
+                    isOverrideLingerieBody = classified.isOverrideLingerieBody,
+                    requiredBlurIntensity = if (classified.isOverrideLingerieBody) {
+                        OVERRIDE_HEAVY_BLUR_INTENSITY
+                    } else {
+                        FocusedBlurMask.DEFAULT_NORMAL_BLUR_INTENSITY
+                    },
+                    bodyNormBounds = motion.bodyBounds,
+                    velocityX = motion.vx,
+                    velocityY = motion.vy,
+                    isStaticFrozen = motion.isStaticFrozen,
+                    isSessionLocked = updatedState?.isSessionLocked == true,
+                    lockedSinceMs = updatedState?.lockedSinceMs ?: nowMs
                 )
             )
         }
@@ -308,7 +547,8 @@ class FocusedGenderBlurEngine(
     }
 
     /**
-     * Per-track EMA moving average + multi-frame stability + beard/mustache support + anti-flip hysteresis.
+     * Per-track EMA moving average + multi-frame stability + beard/mustache support +
+     * anti-flip hysteresis + 60-minute session lock + supreme `OVERRIDE_LINGERIE_BODY` latch.
      */
     fun updateTrackGender(
         trackingId: Int,
@@ -317,7 +557,14 @@ class FocusedGenderBlurEngine(
         faceNormWidth: Float = 0.14f,
         yawDeg: Float = 0f,
         lightingSkewed: Boolean = false,
-        nowMs: Long = SystemClock.elapsedRealtime()
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        isRevealingOverride: Boolean = false,
+        trackedFaceNormBounds: RectF? = null,
+        trackedBodyNormBounds: RectF? = null,
+        velocityX: Float = 0f,
+        velocityY: Float = 0f,
+        isStaticFrozen: Boolean = false,
+        requestedMode: BlurMode = BlurMode.FACE
     ): FocusedClassificationResult {
         val clampedRaw = rawFemaleProb.coerceIn(0f, 1f)
         val clampedBeard = beardMustacheScore.coerceIn(0f, 1f)
@@ -328,7 +575,7 @@ class FocusedGenderBlurEngine(
             lightingSkewed = lightingSkewed
         )
 
-        val prev = trackStates[trackingId]
+        val prev = trackStates[trackingId]?.takeIf { (nowMs - it.lastSeenMs) <= trackExpiryMs }
         val blendedBeard = if (prev != null) {
             prev.lastBeardScore * 0.65f + clampedBeard * 0.35f
         } else {
@@ -342,11 +589,20 @@ class FocusedGenderBlurEngine(
             clampedRaw
         }
 
+        val overrideLatched = isRevealingOverride || (prev?.isOverrideLingerieBody == true)
+        val safeFaceBounds = trackedFaceNormBounds?.let { RectF(it) }
+            ?: prev?.lastStableBounds?.let { RectF(it) }
+            ?: RectF(0f, 0f, 0f, 0f)
+        val safeBodyBounds = trackedBodyNormBounds?.let { RectF(it) }
+            ?: prev?.lastBodyBounds?.let { RectF(it) }
+            ?: estimateBodyNormBoundsFromFace(safeFaceBounds)
+
         if (prev == null) {
             val frameVote = classifyRawFrameVote(beardAdjustedProb, blendedBeard)
             val strongInstant = (frameVote == DetectedGender.FEMALE && beardAdjustedProb >= STRONG_FEMALE_INSTANT_THRESHOLD && blendedBeard < BEARD_BLOCK_FEMALE_THRESHOLD) ||
                 (frameVote == DetectedGender.MALE && (beardAdjustedProb <= STRONG_MALE_INSTANT_THRESHOLD || blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD))
             val confirmed = if (strongInstant || requiredConfirmFrames <= 1) frameVote else DetectedGender.UNKNOWN
+            val lockedNow = overrideLatched || confirmed != DetectedGender.UNKNOWN
             val nextState = FocusedTrackState(
                 emaFemaleProb = beardAdjustedProb,
                 confirmedGender = confirmed,
@@ -354,7 +610,16 @@ class FocusedGenderBlurEngine(
                 pendingOppositeGender = DetectedGender.UNKNOWN,
                 pendingOppositeCount = 0,
                 lastBeardScore = blendedBeard,
-                lastSeenMs = nowMs
+                lockedSinceMs = nowMs,
+                lastSeenMs = nowMs,
+                isSessionLocked = lockedNow,
+                isOverrideLingerieBody = overrideLatched,
+                effectiveMode = if (overrideLatched) BlurMode.BODY else requestedMode,
+                lastStableBounds = safeFaceBounds,
+                lastBodyBounds = safeBodyBounds,
+                velocityX = velocityX,
+                velocityY = velocityY,
+                isStaticFrozen = isStaticFrozen
             )
             trackStates[trackingId] = nextState
             return FocusedClassificationResult(
@@ -362,7 +627,9 @@ class FocusedGenderBlurEngine(
                 emaFemaleProbability = nextState.emaFemaleProb,
                 observationCount = 1,
                 isConfirmed = confirmed != DetectedGender.UNKNOWN,
-                flipBlockedByHysteresis = false
+                flipBlockedByHysteresis = false,
+                isOverrideLingerieBody = overrideLatched,
+                isSessionLocked = lockedNow
             )
         }
 
@@ -425,6 +692,8 @@ class FocusedGenderBlurEngine(
             }
         }
 
+        val lockedNow = prev.isSessionLocked || overrideLatched || nextConfirmed != DetectedGender.UNKNOWN
+        val effectiveMode = if (overrideLatched) BlurMode.BODY else prev.effectiveMode
         val updated = FocusedTrackState(
             emaFemaleProb = newEma,
             confirmedGender = nextConfirmed,
@@ -432,7 +701,16 @@ class FocusedGenderBlurEngine(
             pendingOppositeGender = nextOppGender,
             pendingOppositeCount = nextOppCount,
             lastBeardScore = blendedBeard,
-            lastSeenMs = nowMs
+            lockedSinceMs = if (prev.isSessionLocked) prev.lockedSinceMs else nowMs,
+            lastSeenMs = nowMs,
+            isSessionLocked = lockedNow,
+            isOverrideLingerieBody = overrideLatched,
+            effectiveMode = effectiveMode,
+            lastStableBounds = safeFaceBounds,
+            lastBodyBounds = safeBodyBounds,
+            velocityX = velocityX,
+            velocityY = velocityY,
+            isStaticFrozen = isStaticFrozen
         )
         trackStates[trackingId] = updated
         return FocusedClassificationResult(
@@ -440,8 +718,42 @@ class FocusedGenderBlurEngine(
             emaFemaleProbability = newEma,
             observationCount = newObs,
             isConfirmed = nextConfirmed != DetectedGender.UNKNOWN,
-            flipBlockedByHysteresis = flipBlocked
+            flipBlockedByHysteresis = flipBlocked,
+            isOverrideLingerieBody = overrideLatched,
+            isSessionLocked = lockedNow
         )
+    }
+
+    /**
+     * Checks whether [trackId] is currently locked under `OVERRIDE_LINGERIE_BODY` (`BlurMode.BODY`).
+     */
+    fun isTrackOverrideLocked(trackId: Int, nowMs: Long = SystemClock.elapsedRealtime()): Boolean {
+        val state = trackStates[trackId] ?: return false
+        if ((nowMs - state.lastSeenMs) > trackExpiryMs) {
+            trackStates.remove(trackId, state)
+            return false
+        }
+        return state.isOverrideLingerieBody
+    }
+
+    /**
+     * Returns remaining session lock retention in milliseconds (`0L` if unlocked or expired).
+     */
+    fun getLockRemainingMs(trackId: Int, nowMs: Long = SystemClock.elapsedRealtime()): Long {
+        val state = trackStates[trackId] ?: return 0L
+        val elapsed = (nowMs - state.lastSeenMs).coerceAtLeast(0L)
+        return (trackExpiryMs - elapsed).coerceAtLeast(0L)
+    }
+
+    /**
+     * Returns all currently active locked `TrackID`s inside the 60-minute retention window.
+     */
+    fun getActiveLockedTrackIds(nowMs: Long = SystemClock.elapsedRealtime()): Set<Int> {
+        evictExpiredTracks(nowMs)
+        return trackStates.entries
+            .filter { it.value.isSessionLocked }
+            .map { it.key }
+            .toSet()
     }
 
     fun reset() {
@@ -460,6 +772,127 @@ class FocusedGenderBlurEngine(
         if (ownsClassifier) {
             runCatching { genderClassifier?.close() }
         }
+        if (ownsSpeciesFilter) {
+            runCatching { subjectSpeciesFilter?.close() }
+        }
+    }
+
+    private data class TrackedMotionStep(
+        val faceBounds: RectF,
+        val bodyBounds: RectF,
+        val vx: Float,
+        val vy: Float,
+        val isStaticFrozen: Boolean
+    )
+
+    private fun resolvePersistentTrackId(
+        incomingId: Int,
+        normBounds: RectF,
+        claimedIds: Set<Int>,
+        nowMs: Long
+    ): Int {
+        val direct = trackStates[incomingId]
+        if (direct != null && (nowMs - direct.lastSeenMs) <= trackExpiryMs && incomingId !in claimedIds) {
+            return incomingId
+        }
+        // Spatial re-association preserves TrackID & 60-minute lock across occlusion/re-detection.
+        var bestId = incomingId
+        var bestScore = 0f
+        for ((tid, state) in trackStates.entries) {
+            if (tid in claimedIds) continue
+            if ((nowMs - state.lastSeenMs) > trackExpiryMs) continue
+            val ref = state.lastStableBounds
+            if (ref.width() <= 0f || ref.height() <= 0f) continue
+            val iou = computeIoU(ref, normBounds)
+            val dist = hypot(
+                (ref.centerX() - normBounds.centerX()).toDouble(),
+                (ref.centerY() - normBounds.centerY()).toDouble()
+            ).toFloat()
+            val scaleRatio = max(
+                normBounds.width() / ref.width().coerceAtLeast(1e-3f),
+                ref.width() / normBounds.width().coerceAtLeast(1e-3f)
+            )
+            if ((iou >= REASSOC_MIN_IOU || (dist <= REASSOC_MAX_CENTER_DIST && scaleRatio <= 1.8f))) {
+                val score = iou * 2.0f + (1f - dist).coerceIn(0f, 1f) + if (state.isOverrideLingerieBody) 0.5f else 0f
+                if (score > bestScore) {
+                    bestScore = score
+                    bestId = tid
+                }
+            }
+        }
+        return bestId
+    }
+
+    private fun computeTrackedBounds(
+        prev: FocusedTrackState?,
+        incomingFaceNorm: RectF,
+        incomingBodyNorm: RectF,
+        isStaticFrame: Boolean,
+        nowMs: Long
+    ): TrackedMotionStep {
+        if (prev == null || prev.lastStableBounds.width() <= 0f || prev.lastStableBounds.height() <= 0f) {
+            return TrackedMotionStep(
+                faceBounds = RectF(incomingFaceNorm),
+                bodyBounds = RectF(incomingBodyNorm),
+                vx = 0f,
+                vy = 0f,
+                isStaticFrozen = isStaticFrame
+            )
+        }
+        val prevFace = prev.lastStableBounds
+        val dx = incomingFaceNorm.centerX() - prevFace.centerX()
+        val dy = incomingFaceNorm.centerY() - prevFace.centerY()
+        val dw = abs(incomingFaceNorm.width() - prevFace.width())
+        val dh = abs(incomingFaceNorm.height() - prevFace.height())
+        val staticLockHit = isStaticFrame || (
+            abs(dx) < STATIC_CENTER_DEADZONE &&
+                abs(dy) < STATIC_CENTER_DEADZONE &&
+                dw < STATIC_SIZE_DEADZONE &&
+                dh < STATIC_SIZE_DEADZONE
+            )
+
+        if (staticLockHit) {
+            // Static image: freeze exact previous mask with zero velocity -> zero jitter/vibration.
+            return TrackedMotionStep(
+                faceBounds = RectF(prevFace),
+                bodyBounds = if (prev.lastBodyBounds.width() > 0f) RectF(prev.lastBodyBounds) else RectF(incomingBodyNorm),
+                vx = 0f,
+                vy = 0f,
+                isStaticFrozen = true
+            )
+        }
+
+        val dtSec = max(0.016f, ((nowMs - prev.lastSeenMs).coerceIn(16L, 500L)) / 1000f)
+        val rawVx = (dx / dtSec).coerceIn(-3.0f, 3.0f)
+        val rawVy = (dy / dtSec).coerceIn(-3.0f, 3.0f)
+        val smoothVx = prev.velocityX * 0.45f + rawVx * 0.55f
+        val smoothVy = prev.velocityY * 0.45f + rawVy * 0.55f
+        // Fast responsive attachment so blur sticks to the moving person frame-by-frame.
+        val followAlpha = 0.86f
+        val blendedFace = RectF(
+            (prevFace.left + (incomingFaceNorm.left - prevFace.left) * followAlpha).coerceIn(0f, 1f),
+            (prevFace.top + (incomingFaceNorm.top - prevFace.top) * followAlpha).coerceIn(0f, 1f),
+            (prevFace.right + (incomingFaceNorm.right - prevFace.right) * followAlpha).coerceIn(0f, 1f),
+            (prevFace.bottom + (incomingFaceNorm.bottom - prevFace.bottom) * followAlpha).coerceIn(0f, 1f)
+        )
+        val prevBody = prev.lastBodyBounds
+        val blendedBody = if (prevBody.width() > 0f && prevBody.height() > 0f) {
+            RectF(
+                (prevBody.left + (incomingBodyNorm.left - prevBody.left) * followAlpha).coerceIn(0f, 1f),
+                (prevBody.top + (incomingBodyNorm.top - prevBody.top) * followAlpha).coerceIn(0f, 1f),
+                (prevBody.right + (incomingBodyNorm.right - prevBody.right) * followAlpha).coerceIn(0f, 1f),
+                (prevBody.bottom + (incomingBodyNorm.bottom - prevBody.bottom) * followAlpha).coerceIn(0f, 1f)
+            )
+        } else {
+            RectF(incomingBodyNorm)
+        }
+        return TrackedMotionStep(
+            faceBounds = blendedFace,
+            bodyBounds = blendedBody,
+            vx = smoothVx,
+            vy = smoothVy,
+            isStaticFrozen = false
+        )
     }
 
     private fun evictExpiredTracks(nowMs: Long) {
@@ -500,6 +933,18 @@ class FocusedGenderBlurEngine(
         }
     }
 
+    private fun extractCropSafe(source: Bitmap, rectPx: RectF): Bitmap? {
+        if (source.isRecycled || source.width < 16 || source.height < 16) return null
+        val l = rectPx.left.roundToInt().coerceIn(0, source.width - 1)
+        val t = rectPx.top.roundToInt().coerceIn(0, source.height - 1)
+        val r = rectPx.right.roundToInt().coerceIn(l + 1, source.width)
+        val b = rectPx.bottom.roundToInt().coerceIn(t + 1, source.height)
+        val w = r - l
+        val h = b - t
+        if (w < 16 || h < 16) return null
+        return runCatching { Bitmap.createBitmap(source, l, t, w, h) }.getOrNull()
+    }
+
     private suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
         addOnSuccessListener { result ->
             if (cont.isActive) cont.resume(result)
@@ -517,6 +962,12 @@ class FocusedGenderBlurEngine(
         private const val MIN_NORM_FACE_DIM = 0.015f
         private const val FALLBACK_TRACK_ID_BASE = 900_000
 
+        /** 60-minute session lock retention matching [UnifiedAuditEngine.LOCK_RETENTION_MS]. */
+        const val SESSION_LOCK_RETENTION_MS: Long = UnifiedAuditEngine.LOCK_RETENTION_MS
+
+        /** Maximum dense blur intensity forced on every `OVERRIDE_LINGERIE_BODY` (`BlurMode.BODY`) mask. */
+        const val OVERRIDE_HEAVY_BLUR_INTENSITY: Float = 1.0f
+
         const val FEMALE_THRESHOLD = 0.56f
         const val MALE_THRESHOLD = 0.44f
         const val STRONG_FEMALE_INSTANT_THRESHOLD = 0.80f
@@ -525,6 +976,14 @@ class FocusedGenderBlurEngine(
         const val HYSTERESIS_FLIP_TO_FEMALE_MIN = 0.68f
         const val BEARD_CUE_MIN_SUPPORT = 0.22f
         const val BEARD_BLOCK_FEMALE_THRESHOLD = 0.42f
+
+        const val STATIC_CENTER_DEADZONE = 0.008f
+        const val STATIC_SIZE_DEADZONE = 0.012f
+        private const val REASSOC_MIN_IOU = 0.28f
+        private const val REASSOC_MAX_CENTER_DIST = 0.14f
+
+        const val TORSO_SKIN_EXPOSURE_OVERRIDE_THRESHOLD = 0.54f
+        private const val TORSO_MIN_LUMA_VARIANCE = 6.0f
 
         /**
          * Single-pass pixel -> normalized `[0f..1f]` conversion.
@@ -562,6 +1021,154 @@ class FocusedGenderBlurEngine(
         }
 
         /**
+         * Computes an expanded full-body normalized box anchored on normalized face bounds.
+         */
+        fun estimateBodyNormBoundsFromFace(faceNorm: RectF): RectF {
+            val fw = faceNorm.width().coerceAtLeast(0.02f)
+            val fh = faceNorm.height().coerceAtLeast(0.02f)
+            val l = (faceNorm.left - fw * 1.15f).coerceIn(0f, 1f)
+            val t = (faceNorm.top - fh * 0.25f).coerceIn(0f, 1f)
+            val r = (faceNorm.right + fw * 1.15f).coerceIn(l, 1f)
+            val b = (faceNorm.bottom + fh * 4.90f).coerceIn(t, 1f)
+            return RectF(l, t, r, b)
+        }
+
+        /**
+         * Fast zero-allocation pixel-level torso skin-exposure estimator calibrated against
+         * the detected person's own face skin YCbCr statistics so it handles diverse skin tones
+         * while rejecting flat beige walls/backgrounds.
+         */
+        fun estimateTorsoSkinExposure(
+            source: Bitmap,
+            faceBoundsPx: RectF,
+            bodyBoundsPx: RectF
+        ): TorsoExposureAssessment {
+            if (source.isRecycled || source.width < 32 || source.height < 32) {
+                return TorsoExposureAssessment(0f, 0f, false)
+            }
+            val bw = source.width
+            val bh = source.height
+
+            // 1. Sample central face area (inner 50%) to calibrate person's own skin YCbCr cluster.
+            val fL = (faceBoundsPx.left + faceBoundsPx.width() * 0.25f).roundToInt().coerceIn(0, bw - 1)
+            val fR = (faceBoundsPx.right - faceBoundsPx.width() * 0.25f).roundToInt().coerceIn(fL + 1, bw)
+            val fT = (faceBoundsPx.top + faceBoundsPx.height() * 0.25f).roundToInt().coerceIn(0, bh - 1)
+            val fB = (faceBoundsPx.bottom - faceBoundsPx.height() * 0.20f).roundToInt().coerceIn(fT + 1, bh)
+
+            var refY = 0f
+            var refCb = 0f
+            var refCr = 0f
+            var refCount = 0
+            val fStepX = max(1, (fR - fL) / 8)
+            val fStepY = max(1, (fB - fT) / 8)
+            var y = fT
+            while (y < fB) {
+                var x = fL
+                while (x < fR) {
+                    val p = source.getPixel(x, y)
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+                    val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+                    if (cb in 74f..132f && cr in 128f..178f) {
+                        refY += 0.299f * r + 0.587f * g + 0.114f * b
+                        refCb += cb
+                        refCr += cr
+                        refCount++
+                    }
+                    x += fStepX
+                }
+                y += fStepY
+            }
+            if (refCount < 6) {
+                return TorsoExposureAssessment(0f, 0f, false)
+            }
+            val meanRefY = refY / refCount
+            val meanRefCb = refCb / refCount
+            val meanRefCr = refCr / refCount
+
+            // 2. Sample torso band below chin/neck down to mid-torso (avoiding face/neck and background edges).
+            val tTop = (faceBoundsPx.bottom + faceBoundsPx.height() * 0.35f).roundToInt().coerceIn(0, bh - 1)
+            val tBot = min(
+                bodyBoundsPx.bottom.roundToInt(),
+                (faceBoundsPx.bottom + faceBoundsPx.height() * 2.55f).roundToInt()
+            ).coerceIn(tTop, bh)
+            val torsoSpanH = tBot - tTop
+            if (torsoSpanH < 12) {
+                return TorsoExposureAssessment(0f, 0f, false)
+            }
+            val halfTorsoW = (faceBoundsPx.width() * 0.85f).coerceAtLeast(10f)
+            val tLeft = (faceBoundsPx.centerX() - halfTorsoW).roundToInt().coerceIn(0, bw - 1)
+            val tRight = (faceBoundsPx.centerX() + halfTorsoW).roundToInt().coerceIn(tLeft + 1, bw)
+            val tStepX = max(1, (tRight - tLeft) / 14)
+            val tStepY = max(1, torsoSpanH / 14)
+
+            var skinHits = 0
+            var total = 0
+            var sumY = 0f
+            var sumY2 = 0f
+            var ty = tTop
+            while (ty < tBot) {
+                var tx = tLeft
+                while (tx < tRight) {
+                    val p = source.getPixel(tx, ty)
+                    val r = Color.red(p)
+                    val g = Color.green(p)
+                    val b = Color.blue(p)
+                    val ly = 0.299f * r + 0.587f * g + 0.114f * b
+                    val cb = 128f - 0.168736f * r - 0.331264f * g + 0.5f * b
+                    val cr = 128f + 0.5f * r - 0.418688f * g - 0.081312f * b
+                    val matchesSkinBand = cb in 74f..132f && cr in 128f..178f
+                    val matchesFaceCluster =
+                        abs(cb - meanRefCb) <= 18f &&
+                            abs(cr - meanRefCr) <= 18f &&
+                            abs(ly - meanRefY) <= 78f
+                    if (matchesSkinBand && matchesFaceCluster) {
+                        skinHits++
+                    }
+                    sumY += ly
+                    sumY2 += ly * ly
+                    total++
+                    tx += tStepX
+                }
+                ty += tStepY
+            }
+            if (total < 20) {
+                return TorsoExposureAssessment(0f, 0f, false)
+            }
+            val ratio = skinHits.toFloat() / total.toFloat()
+            val meanY = sumY / total
+            val variance = (sumY2 / total - meanY * meanY).coerceAtLeast(0f)
+            val stdDev = kotlin.math.sqrt(variance)
+            val revealing = ratio >= TORSO_SKIN_EXPOSURE_OVERRIDE_THRESHOLD && stdDev >= TORSO_MIN_LUMA_VARIANCE
+            return TorsoExposureAssessment(
+                skinExposureRatio = ratio.coerceIn(0f, 1f),
+                varianceScore = stdDev,
+                isRevealingByPixels = revealing
+            )
+        }
+
+        private fun computeIoU(a: RectF, b: RectF): Float {
+            val l = max(a.left, b.left)
+            val t = max(a.top, b.top)
+            val r = min(a.right, b.right)
+            val bot = min(a.bottom, b.bottom)
+            if (r <= l || bot <= t) return 0f
+            val inter = (r - l) * (bot - t)
+            val areaA = (a.width() * a.height()).coerceAtLeast(0f)
+            val areaB = (b.width() * b.height()).coerceAtLeast(0f)
+            val union = (areaA + areaB - inter).coerceAtLeast(1e-6f)
+            return (inter / union).coerceIn(0f, 1f)
+        }
+
+        private fun toBlurMode(target: FocusedBlurTarget): BlurMode = when (target) {
+            FocusedBlurTarget.FACIAL_FEATURES -> BlurMode.EYES
+            FocusedBlurTarget.FULL_FACE -> BlurMode.FACE
+            FocusedBlurTarget.FULL_BODY -> BlurMode.BODY
+        }
+
+        /**
          * Computes roll correction angle from eye landmarks, falling back to ML Kit Euler Z.
          */
         fun resolveEyeRollAngleDeg(
@@ -577,7 +1184,6 @@ class FocusedGenderBlurEngine(
             if (abs(dx) < 1e-3f && abs(dy) < 1e-3f) {
                 return fallbackEulerZ.coerceIn(-45f, 45f)
             }
-            // Ensure left-to-right ordering regardless of mirrored/landmark convention.
             val angleRad = if (dx >= 0f) atan2(dy, dx) else atan2(-dy, -dx)
             return Math.toDegrees(angleRad.toDouble()).toFloat().coerceIn(-45f, 45f)
         }
@@ -665,8 +1271,8 @@ class FocusedGenderBlurEngine(
         }
 
         /**
-         * Strictly matches the requested filter (`WOMEN_ONLY` or `MEN_ONLY`);
-         * never includes unconfirmed/UNKNOWN faces in strict single-gender modes.
+         * Strictly matches the requested filter (`WOMEN_ONLY`, `MEN_ONLY`, or `WOMEN_AND_MEN`).
+         * Note: `OVERRIDE_LINGERIE_BODY` bypasses this filter at the call site.
          */
         fun matchesSelectedFilter(gender: DetectedGender, personFilter: PersonFilter): Boolean = when (personFilter) {
             PersonFilter.WOMEN_ONLY -> gender == DetectedGender.FEMALE

@@ -91,7 +91,9 @@ class PersonDetectorEngine(
     val focusedGenderBlurEngine: FocusedGenderBlurEngine = FocusedGenderBlurEngine(
         context = null,
         genderClassifier = genderClassifier,
-        ownsClassifier = false
+        ownsClassifier = false,
+        subjectSpeciesFilter = subjectSpeciesFilter,
+        ownsSpeciesFilter = false
     )
     @Volatile var lastFocusedBlurMasks: List<com.aistudio.ghaddalbasar.khfpzm.ai.FocusedBlurMask> = emptyList()
         private set
@@ -2036,7 +2038,15 @@ class PersonDetectorEngine(
                 }
             }
 
-            lastFocusedBlurMasks = focusedGenderBlurEngine.refineAndFilterMasks(acceptedRegions, personFilter, target)
+            lastFocusedBlurMasks = focusedGenderBlurEngine.refineAndFilterMasks(
+                regions = acceptedRegions,
+                personFilter = personFilter,
+                blurTarget = target,
+                nowMs = nowMs,
+                frameBitmap = bitmap,
+                sourceWidthPx = frameW.toInt(),
+                sourceHeightPx = frameH.toInt()
+            )
 
             DetectionMaskResult(
                 maskBitmap = finalMaskBitmap,

@@ -4,11 +4,13 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PointF
 import android.graphics.RectF
-import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedBlurTarget
 import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
+import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
+import com.example.ai.BlurRenderer
 import com.example.domain.model.BlurTarget
 import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
+import com.example.domain.model.DetectionMaskResult
 import com.example.domain.model.PersonFilter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -32,7 +34,6 @@ class FocusedGenderBlurEngineTest {
         assertEquals(0.60f, closeNorm.right, 0.001f)
         assertEquals(0.60f, closeNorm.bottom, 0.001f)
 
-        // Calling normalizeRegionIfNeeded with isAlreadyNormalized = true must NOT divide again!
         val guarded = FocusedGenderBlurEngine.normalizeRegionIfNeeded(
             rect = closeNorm,
             isAlreadyNormalized = true,
@@ -42,7 +43,6 @@ class FocusedGenderBlurEngineTest {
         assertEquals(0.10f, guarded.left, 0.001f)
         assertEquals(0.60f, guarded.right, 0.001f)
 
-        // Distant small face stays accurately scaled.
         val distantPx = RectF(500f, 300f, 554f, 376f)
         val distantNorm = FocusedGenderBlurEngine.normalizeBoundsOnce(distantPx, 1080, 1920)
         assertEquals(0.05f, distantNorm.width(), 0.002f)
@@ -103,24 +103,20 @@ class FocusedGenderBlurEngineTest {
             flipConfirmFrames = 3
         )
 
-        // Frame 1 & 2: consistent female classification -> confirmed FEMALE.
         val f1 = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.70f, beardMustacheScore = 0f, nowMs = 1_000L)
         assertFalse(f1.isConfirmed)
         val f2 = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.72f, beardMustacheScore = 0f, nowMs = 1_030L)
         assertTrue(f2.isConfirmed)
         assertEquals(DetectedGender.FEMALE, f2.gender)
 
-        // Single noisy male frame MUST be blocked by anti-flip hysteresis!
         val noisy = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.22f, beardMustacheScore = 0f, nowMs = 1_060L)
         assertTrue(noisy.flipBlockedByHysteresis)
         assertEquals(DetectedGender.FEMALE, noisy.gender)
 
-        // Clean-shaven man (beard = 0f) still confirms cleanly as MALE via visual probability.
         val m1 = engine.updateTrackGender(trackingId = 20, rawFemaleProb = 0.16f, beardMustacheScore = 0f, nowMs = 1_000L)
         assertTrue(m1.isConfirmed)
         assertEquals(DetectedGender.MALE, m1.gender)
 
-        // Bearded male stays MALE even on borderline female flicker.
         val bm = engine.updateTrackGender(trackingId = 30, rawFemaleProb = 0.58f, beardMustacheScore = 0.55f, nowMs = 1_000L)
         assertTrue(bm.isConfirmed)
         assertEquals(DetectedGender.MALE, bm.gender)
@@ -130,7 +126,7 @@ class FocusedGenderBlurEngineTest {
     }
 
     @Test
-    fun `refineAndFilterMasks emits strictly matching gender masks for WOMEN_ONLY and MEN_ONLY`() {
+    fun `refineAndFilterMasks supports WOMEN_ONLY MEN_ONLY and WOMEN_AND_MEN`() {
         val engine = FocusedGenderBlurEngine(
             context = null,
             genderClassifier = null,
@@ -167,39 +163,211 @@ class FocusedGenderBlurEngineTest {
 
         val womenMasks = engine.refineAndFilterMasks(regions, PersonFilter.WOMEN_ONLY, BlurTarget.EYES_ONLY, nowMs = 2_000L)
         assertEquals(listOf(1), womenMasks.map { it.trackingId })
-        assertEquals(DetectedGender.FEMALE, womenMasks.first().gender)
+        assertEquals(BlurMode.EYES, womenMasks.first().blurMode)
         assertTrue(womenMasks.first().targetNormBounds.width() < womenMasks.first().fullFaceNormBounds.width())
 
         val menMasks = engine.refineAndFilterMasks(regions, PersonFilter.MEN_ONLY, BlurTarget.FULL_FACE, nowMs = 2_030L)
         assertEquals(listOf(2), menMasks.map { it.trackingId })
-        assertEquals(DetectedGender.MALE, menMasks.first().gender)
-        assertEquals(menMasks.first().fullFaceNormBounds.width(), menMasks.first().targetNormBounds.width(), 0.001f)
+        assertEquals(BlurMode.FACE, menMasks.first().blurMode)
+
+        val allMasks = engine.refineAndFilterMasks(regions, PersonFilter.WOMEN_AND_MEN, BlurTarget.FULL_FACE, nowMs = 2_060L)
+        assertEquals(setOf(1, 2), allMasks.map { it.trackingId }.toSet())
     }
 
     @Test
-    fun `track expiry clears short-lived local state without 60-minute lock`() {
+    fun `OVERRIDE_LINGERIE_BODY forces BlurMode BODY and 1_0 heavy blur even in MEN_ONLY and survives 60-minute lock`() {
         val engine = FocusedGenderBlurEngine(
             context = null,
             genderClassifier = null,
             ownsClassifier = false,
-            requiredConfirmFrames = 2,
-            trackExpiryMs = 5_000L
+            requiredConfirmFrames = 2
         )
-        engine.updateTrackGender(trackingId = 99, rawFemaleProb = 0.85f, beardMustacheScore = 0f, nowMs = 1_000L)
-        // After trackExpiryMs elapses, state expires cleanly (no 60-minute lock inside FocusedGenderBlurEngine).
-        val afterExpiry = engine.refineAndFilterMasks(
+        val t0 = 10_000L
+        val revealingWoman = DetectedFaceRegion(
+            trackingId = 77,
+            bounds = RectF(0.35f, 0.10f, 0.55f, 0.30f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.91f,
+            beardMustacheScore = 0f,
+            isRevealingBodyOverride = true
+        )
+
+        // Even under MEN_ONLY + EYES_ONLY, revealing woman is forced to FULL BODY with intensity 1.0f immediately!
+        val first = engine.refineAndFilterMasks(
+            regions = listOf(revealingWoman),
+            personFilter = PersonFilter.MEN_ONLY,
+            blurTarget = BlurTarget.EYES_ONLY,
+            nowMs = t0
+        )
+        assertEquals(1, first.size)
+        val mask = first.first()
+        assertTrue(mask.isOverrideLingerieBody)
+        assertEquals(BlurMode.BODY, mask.blurMode)
+        assertEquals(FocusedGenderBlurEngine.OVERRIDE_HEAVY_BLUR_INTENSITY, mask.requiredBlurIntensity, 0.001f)
+        assertTrue("Body mask must expand far beyond face bounds", mask.targetNormBounds.height() > mask.fullFaceNormBounds.height() * 2.0f)
+        assertTrue(mask.isSessionLocked)
+        assertTrue(engine.isTrackOverrideLocked(77, t0))
+
+        // 59 minutes later, even if detector drops flag and changes ID slightly overlapping, lock + TrackID + BODY override remain!
+        val t59Min = t0 + 59L * 60L * 1_000L
+        val reappeared = DetectedFaceRegion(
+            trackingId = 205, // new detector ID
+            bounds = RectF(0.36f, 0.11f, 0.56f, 0.31f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.88f,
+            beardMustacheScore = 0f,
+            isRevealingBodyOverride = false
+        )
+        val persisted = engine.refineAndFilterMasks(
+            regions = listOf(reappeared),
+            personFilter = PersonFilter.MEN_ONLY,
+            blurTarget = BlurTarget.EYES_ONLY,
+            nowMs = t59Min
+        )
+        assertEquals(1, persisted.size)
+        assertEquals("Original TrackID must be preserved via spatial re-association", 77, persisted.first().trackingId)
+        assertTrue("OVERRIDE_LINGERIE_BODY must remain latched inside 60-min lock", persisted.first().isOverrideLingerieBody)
+        assertEquals(BlurMode.BODY, persisted.first().blurMode)
+        assertEquals(1.0f, persisted.first().requiredBlurIntensity, 0.001f)
+
+        // Past 60 minutes without sightings -> session lock expires cleanly.
+        val t61Min = t59Min + FocusedGenderBlurEngine.SESSION_LOCK_RETENTION_MS + 1_000L
+        assertFalse(engine.isTrackOverrideLocked(77, t61Min))
+        assertEquals(0L, engine.getLockRemainingMs(77, t61Min))
+    }
+
+    @Test
+    fun `static image freezes mask with zero jitter while moving subject updates position and velocity`() {
+        val engine = FocusedGenderBlurEngine(
+            context = null,
+            genderClassifier = null,
+            ownsClassifier = false,
+            requiredConfirmFrames = 1
+        )
+        val frame1 = engine.refineAndFilterMasks(
             regions = listOf(
                 DetectedFaceRegion(
-                    trackingId = 99,
-                    bounds = RectF(0.20f, 0.20f, 0.40f, 0.45f),
-                    gender = DetectedGender.UNKNOWN,
-                    femaleConfidence = 0.62f,
-                    beardMustacheScore = 0f
+                    trackingId = 55,
+                    bounds = RectF(0.20f, 0.20f, 0.40f, 0.40f),
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.90f
                 )
             ),
             personFilter = PersonFilter.WOMEN_ONLY,
-            nowMs = 10_000L
+            nowMs = 1_000L
+        ).first()
+
+        // Tiny sub-deadzone jitter on a still photo -> mask stays frozen verbatim with zero velocity.
+        val frame2Jitter = engine.refineAndFilterMasks(
+            regions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 55,
+                    bounds = RectF(0.203f, 0.202f, 0.403f, 0.402f),
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.90f
+                )
+            ),
+            personFilter = PersonFilter.WOMEN_ONLY,
+            nowMs = 1_033L
+        ).first()
+        assertTrue(frame2Jitter.isStaticFrozen)
+        assertEquals(frame1.targetNormBounds.left, frame2Jitter.targetNormBounds.left, 0.0001f)
+        assertEquals(frame1.targetNormBounds.top, frame2Jitter.targetNormBounds.top, 0.0001f)
+        assertEquals(0f, frame2Jitter.velocityX, 0.0001f)
+
+        // Real movement -> mask smoothly tracks right with positive velocity and same TrackID.
+        val frame3Moved = engine.refineAndFilterMasks(
+            regions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 55,
+                    bounds = RectF(0.32f, 0.22f, 0.52f, 0.42f),
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.90f
+                )
+            ),
+            personFilter = PersonFilter.WOMEN_ONLY,
+            nowMs = 1_100L
+        ).first()
+        assertFalse(frame3Moved.isStaticFrozen)
+        assertEquals(55, frame3Moved.trackingId)
+        assertTrue(frame3Moved.targetNormBounds.left > frame1.targetNormBounds.left + 0.08f)
+        assertTrue(frame3Moved.velocityX > 0.2f)
+    }
+
+    @Test
+    fun `direct torso pixel exposure detects textured skin torso and ignores flat solid wall`() {
+        val w = 200
+        val h = 400
+        val facePx = RectF(65f, 30f, 135f, 100f)
+        val bodyPx = RectF(20f, 20f, 180f, 380f)
+
+        // Textured realistic warm skin torso (simulates shading across body).
+        val skinBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val shade = ((x * 3 + y * 2) % 36) - 18
+                val r = (222 + shade).coerceIn(0, 255)
+                val g = (172 + shade).coerceIn(0, 255)
+                val b = (138 + shade).coerceIn(0, 255)
+                skinBmp.setPixel(x, y, Color.rgb(r, g, b))
+            }
+        }
+        val skinResult = FocusedGenderBlurEngine.estimateTorsoSkinExposure(skinBmp, facePx, bodyPx)
+        assertTrue("Expected high skin ratio, got ${skinResult.skinExposureRatio}", skinResult.skinExposureRatio > 0.85f)
+        assertTrue("Expected revealing flag for textured exposed skin torso", skinResult.isRevealingByPixels)
+        skinBmp.recycle()
+
+        // Completely flat solid beige wall (stdDev == 0) must NOT false-trigger!
+        val flatBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        flatBmp.eraseColor(Color.rgb(220, 174, 140))
+        val flatResult = FocusedGenderBlurEngine.estimateTorsoSkinExposure(flatBmp, facePx, bodyPx)
+        assertFalse("Flat solid wall must not false-trigger revealing override", flatResult.isRevealingByPixels)
+        flatBmp.recycle()
+    }
+
+    @Test
+    fun `BlurRenderer forces maximum 1_0 blur intensity for OVERRIDE_LINGERIE_BODY even with low manual slider`() {
+        val dummyBmp = Bitmap.createBitmap(200, 300, Bitmap.Config.ARGB_8888)
+        val detection = DetectionMaskResult(
+            maskBitmap = null,
+            faceBounds = listOf(RectF(20f, 20f, 160f, 260f)),
+            personCoveragePercent = 40,
+            detectedFacesCount = 1,
+            processingTimeMs = 5L,
+            faceRegions = listOf(
+                DetectedFaceRegion(
+                    trackingId = 9,
+                    bounds = RectF(20f, 20f, 160f, 260f),
+                    gender = DetectedGender.FEMALE,
+                    femaleConfidence = 0.92f,
+                    isFullBodyFallback = true,
+                    isRevealingBodyOverride = true
+                )
+            )
         )
-        assertTrue("Expired track should start fresh and require confirmation", afterExpiry.isEmpty())
+        val intensity = BlurRenderer.resolveEffectiveBlurIntensity(
+            source = dummyBmp,
+            detection = detection,
+            target = BlurTarget.FULL_FACE,
+            baseIntensity = 0.30f,
+            aiAutoStrengthEnabled = false
+        )
+        assertEquals(1.0f, intensity, 0.001f)
+        dummyBmp.recycle()
+    }
+
+    @Test
+    fun `default session lock retention equals exactly 60 minutes`() {
+        assertEquals(3_600_000L, FocusedGenderBlurEngine.SESSION_LOCK_RETENTION_MS)
+        val engine = FocusedGenderBlurEngine(
+            context = null,
+            genderClassifier = null,
+            ownsClassifier = false,
+            requiredConfirmFrames = 1
+        )
+        engine.updateTrackGender(trackingId = 42, rawFemaleProb = 0.88f, beardMustacheScore = 0f, nowMs = 5_000L)
+        assertEquals(FocusedGenderBlurEngine.SESSION_LOCK_RETENTION_MS, engine.getLockRemainingMs(42, 5_000L))
+        assertTrue(engine.getActiveLockedTrackIds(5_000L + 59L * 60L * 1_000L).contains(42))
+        assertFalse(engine.getActiveLockedTrackIds(5_000L + 60L * 60L * 1_000L + 1L).contains(42))
     }
 }

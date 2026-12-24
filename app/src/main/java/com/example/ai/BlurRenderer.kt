@@ -451,6 +451,9 @@ object BlurRenderer {
         aiAutoStrengthEnabled: Boolean,
         trackedNormalizedRegions: List<RectF> = emptyList()
     ): Float {
+        if (detection?.faceRegions?.any { it.isRevealingBodyOverride } == true) {
+            return 1.0f
+        }
         val clampedBase = baseIntensity.coerceIn(0.25f, 1.0f)
         if (!aiAutoStrengthEnabled) return clampedBase
         if (source.isRecycled || source.width <= 0 || source.height <= 0) {
