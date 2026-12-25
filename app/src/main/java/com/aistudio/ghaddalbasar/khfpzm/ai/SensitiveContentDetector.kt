@@ -341,6 +341,15 @@ class SensitiveContentDetector(
                     "OVERRIDE_LINGERIE_BODY mode=BODY intensity=$OVERRIDE_REQUIRED_BLUR_INTENSITY confidence=${(confidence * 100).toInt()}% reasons=$reasons"
                 )
             }
+            val clampedBounds = if (isSensitive) {
+                val l = bodyNormBounds.left.coerceIn(0f, 1f)
+                val t = bodyNormBounds.top.coerceIn(0f, 1f)
+                val r = bodyNormBounds.right.coerceIn(l, 1f)
+                val b = bodyNormBounds.bottom.coerceIn(t, 1f)
+                RectF(l, t, r, b)
+            } else {
+                null
+            }
             return SensitiveContentAssessment(
                 isSensitive = isSensitive,
                 confidence = confidence,
@@ -348,13 +357,23 @@ class SensitiveContentDetector(
                 nsfwModelScore = nsfwModelScore,
                 skinExposureSupportRatio = clampedSkin,
                 hasCorroboratingGeometry = hasValidBodyGeometry,
-                sensitiveNormBounds = if (isSensitive) RectF(bodyNormBounds) else null,
+                sensitiveNormBounds = clampedBounds,
                 triggeredReasons = reasons
             )
         }
 
         fun hasValidTorsoGeometry(faceNormBounds: RectF, bodyNormBounds: RectF): Boolean {
+            if (!bodyNormBounds.left.isFinite() || !bodyNormBounds.top.isFinite() ||
+                !bodyNormBounds.right.isFinite() || !bodyNormBounds.bottom.isFinite()
+            ) {
+                return false
+            }
             if (bodyNormBounds.width() < 0.04f || bodyNormBounds.height() < 0.08f) return false
+            if (!faceNormBounds.left.isFinite() || !faceNormBounds.top.isFinite() ||
+                !faceNormBounds.right.isFinite() || !faceNormBounds.bottom.isFinite()
+            ) {
+                return false
+            }
             if (faceNormBounds.width() <= 0f || faceNormBounds.height() <= 0f) return true
             return bodyNormBounds.height() >= faceNormBounds.height() * 1.4f &&
                 bodyNormBounds.width() >= faceNormBounds.width() * 0.8f

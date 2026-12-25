@@ -281,8 +281,9 @@ class IntegratedAiProtectionSuiteTest {
         assertTrue(distant.isUncertain)
         assertEquals(DetectedGender.UNKNOWN, distant.predictedGender)
         assertTrue(distant.confidence < 0.50f)
-        assertTrue(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = true))
+        assertFalse(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = true))
         assertFalse(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = false))
+        assertFalse(distant.shouldBlurForFilter(PersonFilter.MEN_ONLY, blurUnknownFallback = true))
 
         // Clean-shaven man (beard = 0f) still classifies MALE without female bias.
         val cleanShavenMale = FacialAppearanceAnalyzer.analyze(

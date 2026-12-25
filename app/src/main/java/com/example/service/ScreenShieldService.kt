@@ -3149,11 +3149,14 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 evicted.recycle()
             }
         }
-        // Proactive equal-bounds Layer A <-> B handoff before visible stutter, confidence drop, or delay.
+        // Proactive equal-bounds Layer A <-> B handoff before visible stutter, confidence drop, delay, or frame-budget pressure.
+        val stepElapsedMs = ((System.nanoTime() - frameTimeNanos).coerceAtLeast(0L)) / 1_000_000L
+        val frameBudgetRemainingMs = (16L - stepElapsedMs).coerceAtLeast(0L)
         val proactiveSwaps = perFaceBuffers.proactiveStepAll(
             nowMs = now,
             confidenceByTrackId = trackConfidences,
-            maxFrameDelayMs = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS
+            maxFrameDelayMs = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS,
+            frameBudgetRemainingMs = frameBudgetRemainingMs
         )
         // Zero-void bidirectional A <-> B failover: if an active layer goes stale/fades/recedes,
         // immediately promote standby or restore last valid backup into the opposite slot.

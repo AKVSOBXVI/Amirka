@@ -658,7 +658,8 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     fun proactiveSwitchIfNeeded(
         nowMs: Long,
         activeConfidence: Float = lastConfidenceRef.get(),
-        maxFrameDelayMs: Long = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS
+        maxFrameDelayMs: Long = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS,
+        frameBudgetRemainingMs: Long = Long.MAX_VALUE
     ): PerFaceSwapResult<T> {
         val oldActiveSlot = activeSlotRef.get()
         val oldActiveRef = refFor(oldActiveSlot)
@@ -696,8 +697,9 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
             0L
         }
         val frameDelayed = maxFrameDelayMs > 0L && activeAgeMs >= maxFrameDelayMs
+        val budgetPressed = frameBudgetRemainingMs <= PerFaceDoubleBufferManager.PROACTIVE_MIN_FRAME_BUDGET_MS
         val degradedOrMissing = !oldActive.isDisplayable || oldActive.region == null
-        val needsProactiveSwitch = degradedOrMissing || confidenceDropped || frameDelayed
+        val needsProactiveSwitch = degradedOrMissing || confidenceDropped || frameDelayed || budgetPressed
 
         fun mirrorStandby(targetRef: AtomicReference<FaceBlurLayerState<T>>, slot: FaceLayerSlot, ts: Long) {
             // Preserve READY state if a background worker already staged fresh content.
@@ -958,7 +960,8 @@ class PerFaceDoubleBufferManager<T>(
     fun proactiveStepAll(
         nowMs: Long,
         confidenceByTrackId: Map<Int, Float> = emptyMap(),
-        maxFrameDelayMs: Long = DEFAULT_PROACTIVE_DELAY_MS
+        maxFrameDelayMs: Long = DEFAULT_PROACTIVE_DELAY_MS,
+        frameBudgetRemainingMs: Long = Long.MAX_VALUE
     ): List<PerFaceSwapResult<T>> {
         val swapped = ArrayList<PerFaceSwapResult<T>>()
         for (pair in pairs.values) {
@@ -966,7 +969,8 @@ class PerFaceDoubleBufferManager<T>(
             val res = pair.proactiveSwitchIfNeeded(
                 nowMs = nowMs,
                 activeConfidence = conf,
-                maxFrameDelayMs = maxFrameDelayMs
+                maxFrameDelayMs = maxFrameDelayMs,
+                frameBudgetRemainingMs = frameBudgetRemainingMs
             )
             if (res.swapped) {
                 swapped.add(res)
@@ -1261,6 +1265,7 @@ class PerFaceDoubleBufferManager<T>(
         const val PROACTIVE_MIN_CONFIDENCE = 0.65f
         const val PROACTIVE_CONFIDENCE_DROP_DELTA = 0.15f
         const val DEFAULT_PROACTIVE_DELAY_MS = 160L
+        const val PROACTIVE_MIN_FRAME_BUDGET_MS = 4L
         const val STABILITY_RETURN_TO_A_FRAMES = 3
 
         /**

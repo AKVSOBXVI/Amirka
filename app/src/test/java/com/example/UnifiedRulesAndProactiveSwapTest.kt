@@ -1,7 +1,12 @@
 package com.example
 
 import android.graphics.RectF
+import com.aistudio.ghaddalbasar.khfpzm.ai.ActiveBlurLayer
+import com.aistudio.ghaddalbasar.khfpzm.ai.FacialAppearanceAnalyzer
+import com.aistudio.ghaddalbasar.khfpzm.ai.FacialStructureCues
 import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
+import com.aistudio.ghaddalbasar.khfpzm.ai.PredictiveLayerABCoordinator
+import com.aistudio.ghaddalbasar.khfpzm.ai.SensitiveContentDetector
 import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
 import com.example.ai.LiteRtGenderClassifier
 import com.example.domain.model.BlurTarget
@@ -259,5 +264,156 @@ class UnifiedRulesAndProactiveSwapTest {
         assertEquals(FaceLayerSlot.LAYER_B, pair.currentActiveSlot())
         assertTrue(pair.layersShareExactBounds())
         assertFalse(mgr.auditSnapshot().first().bothLayersActiveAnomaly)
+
+        // Stabilize back to LAYER_A, then verify frame-budget pressure (<= 4ms) proactively promotes LAYER_B.
+        assertTrue(mgr.proactiveStepAll(1_380L, mapOf(tid to 0.93f)).isEmpty())
+        assertTrue(mgr.proactiveStepAll(1_400L, mapOf(tid to 0.93f)).isEmpty())
+        assertEquals(1, mgr.proactiveStepAll(1_420L, mapOf(tid to 0.93f)).size)
+        assertEquals(FaceLayerSlot.LAYER_A, pair.currentActiveSlot())
+
+        val promotedByBudget = mgr.proactiveStepAll(
+            nowMs = 1_430L,
+            confidenceByTrackId = mapOf(tid to 0.93f),
+            maxFrameDelayMs = 160L,
+            frameBudgetRemainingMs = 2L
+        )
+        assertEquals(1, promotedByBudget.size)
+        assertEquals(FaceLayerSlot.LAYER_B, pair.currentActiveSlot())
+        assertTrue(pair.layersShareExactBounds())
+    }
+
+    @Test
+    fun `facial hair threshold 0_30 and model orientation inversion guard strictly protect WOMEN_ONLY`() {
+        assertEquals(0.30f, FocusedGenderBlurEngine.BEARD_BLOCK_FEMALE_THRESHOLD, 0.0001f)
+        assertEquals(0.30f, FacialAppearanceAnalyzer.VERIFIED_FACIAL_HAIR_BLOCK_THRESHOLD, 0.0001f)
+
+        // Beard score right at 0.30f must strictly exclude from WOMEN_ONLY.
+        assertFalse(
+            FocusedGenderBlurEngine.matchesSelectedFilter(
+                DetectedGender.FEMALE,
+                PersonFilter.WOMEN_ONLY,
+                beardMustacheScore = 0.30f
+            )
+        )
+        assertTrue(
+            FocusedGenderBlurEngine.matchesSelectedFilter(
+                DetectedGender.FEMALE,
+                PersonFilter.WOMEN_ONLY,
+                beardMustacheScore = 0.29f
+            )
+        )
+
+        // Orientation check flags conflict when femaleProb is high alongside strong beard + male cues.
+        val beardConflict = FacialAppearanceAnalyzer.checkModelOutputOrientation(
+            maleProb = 0.15f,
+            femaleProb = 0.85f,
+            verifiedFacialHairScore = 0.60f,
+            femaleCueCount = 0,
+            maleCueCount = 3
+        )
+        assertTrue(beardConflict.inversionSuspected)
+        assertTrue(beardConflict.probabilitySumValid)
+
+        // Orientation check flags conflict when maleProb is high alongside strong female cues + zero beard.
+        val femaleConflict = FacialAppearanceAnalyzer.checkModelOutputOrientation(
+            maleProb = 0.88f,
+            femaleProb = 0.12f,
+            verifiedFacialHairScore = 0.0f,
+            femaleCueCount = 4,
+            maleCueCount = 0
+        )
+        assertTrue(femaleConflict.inversionSuspected)
+
+        // Consistent male output passes cleanly.
+        val validMale = FacialAppearanceAnalyzer.checkModelOutputOrientation(
+            maleProb = 0.88f,
+            femaleProb = 0.12f,
+            verifiedFacialHairScore = 0.55f,
+            femaleCueCount = 0,
+            maleCueCount = 3
+        )
+        assertFalse(validMale.inversionSuspected)
+        assertTrue(validMale.probabilitySumValid)
+
+        // Analyzer itself refuses FEMALE on beard >= 0.30f and flags orientation conflict.
+        val maleCues = FacialStructureCues(
+            faceAspectRatio = 1.25f,
+            jawToFaceWidthRatio = 0.90f,
+            chinSharpnessRatio = 0.55f,
+            browToEyeSpacingRatio = 0.060f,
+            landmarksAvailable = true,
+            browArchRatio = 0.04f,
+            browRidgeProminenceHint = 0.70f,
+            cheekFullnessRatio = 1.08f,
+            noseToFaceRatio = 0.30f,
+            shoulderToHipRatio = 1.28f
+        )
+        val report = FacialAppearanceAnalyzer.analyze(
+            modelFemaleProbability = 0.85f,
+            hasModelScore = true,
+            structureCues = maleCues,
+            facialHairScore = 0.55f
+        )
+        assertFalse(report.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = true))
+        assertTrue(report.orientationCheck?.inversionSuspected == true)
+    }
+
+    @Test
+    fun `PredictiveLayerABCoordinator keeps identical layer bounds and requires 3 stable frames to return to LAYER_A`() {
+        val coord = PredictiveLayerABCoordinator(
+            staleThresholdMs = 45L,
+            handoffLeadMs = 12L,
+            holdTimeoutMs = 900L,
+            stableFramesToReturnToA = 3
+        )
+        val bounds = RectF(0.20f, 0.15f, 0.45f, 0.50f)
+
+        val healthy1 = coord.step("7", bounds, confidence = 0.92f, nowMs = 1_000L, frameBudgetRemainingMs = 14L, isOverrideLingerieBody = false)!!
+        assertEquals(ActiveBlurLayer.LAYER_A, healthy1.frontLayer)
+        assertEquals(healthy1.unifiedBounds, healthy1.layerABounds)
+        assertEquals(healthy1.unifiedBounds, healthy1.layerBBounds)
+
+        // Low frame budget proactively raises LAYER_B with exact same width/height/bounds.
+        val budgetDrop = coord.step("7", bounds, confidence = 0.92f, nowMs = 1_016L, frameBudgetRemainingMs = 4L, isOverrideLingerieBody = false)!!
+        assertEquals(ActiveBlurLayer.LAYER_B, budgetDrop.frontLayer)
+        assertEquals(budgetDrop.layerABounds, budgetDrop.layerBBounds)
+        assertEquals(bounds.width(), budgetDrop.layerBBounds.width(), 0.0001f)
+        assertEquals(bounds.height(), budgetDrop.layerBBounds.height(), 0.0001f)
+
+        // First 2 healthy recovery frames stay on LAYER_B.
+        assertEquals(ActiveBlurLayer.LAYER_B, coord.step("7", bounds, 0.92f, 1_032L, 14L, false)!!.frontLayer)
+        assertEquals(ActiveBlurLayer.LAYER_B, coord.step("7", bounds, 0.92f, 1_048L, 14L, false)!!.frontLayer)
+        // 3rd consecutive healthy frame returns smoothly to LAYER_A with identical bounds.
+        val backToA = coord.step("7", bounds, 0.92f, 1_064L, 14L, false)!!
+        assertEquals(ActiveBlurLayer.LAYER_A, backToA.frontLayer)
+        assertEquals(backToA.layerABounds, backToA.layerBBounds)
+    }
+
+    @Test
+    fun `SensitiveContentDetector clamps override bounds to unit frame and rejects non-finite geometry`() {
+        val outOfRange = SensitiveContentDetector.fuseSignals(
+            labelTriggered = true,
+            nsfwModelScore = null,
+            skinSupportRatio = 0.2f,
+            skinTextureStdDev = 2f,
+            hasValidBodyGeometry = SensitiveContentDetector.hasValidTorsoGeometry(
+                faceNormBounds = RectF(0.30f, 0.10f, 0.50f, 0.30f),
+                bodyNormBounds = RectF(-0.10f, 0.05f, 1.25f, 1.15f)
+            ),
+            bodyNormBounds = RectF(-0.10f, 0.05f, 1.25f, 1.15f)
+        )
+        assertTrue(outOfRange.isSensitive)
+        assertEquals(BlurMode.BODY, outOfRange.overrideBlurMode)
+        assertEquals(1.0f, outOfRange.requiredBlurIntensity, 0.0001f)
+        assertEquals(0f, outOfRange.sensitiveNormBounds!!.left, 0.0001f)
+        assertEquals(1f, outOfRange.sensitiveNormBounds!!.right, 0.0001f)
+        assertEquals(1f, outOfRange.sensitiveNormBounds!!.bottom, 0.0001f)
+
+        assertFalse(
+            SensitiveContentDetector.hasValidTorsoGeometry(
+                faceNormBounds = RectF(0.30f, 0.10f, 0.50f, 0.30f),
+                bodyNormBounds = RectF(Float.NaN, 0.10f, 0.60f, 0.80f)
+            )
+        )
     }
 }
