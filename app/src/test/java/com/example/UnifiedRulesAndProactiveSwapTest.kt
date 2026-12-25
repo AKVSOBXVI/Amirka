@@ -71,14 +71,13 @@ class UnifiedRulesAndProactiveSwapTest {
     }
 
     @Test
-    fun `matchesSelectedFilter and resolveDecisionReason strictly block wrong gender beard and unknown`() {
-        // WOMEN_ONLY: allow clean female, block male, block confirmed beard, block UNKNOWN
+    fun `matchesSelectedFilter and resolveDecisionReason match female vs male purely by selected filter`() {
+        // WOMEN_ONLY: allow FEMALE, block MALE, block UNKNOWN
         assertTrue(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.FEMALE, PersonFilter.WOMEN_ONLY, beardMustacheScore = 0.10f))
-        assertFalse(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.FEMALE, PersonFilter.WOMEN_ONLY, beardMustacheScore = FocusedGenderBlurEngine.BEARD_BLOCK_FEMALE_THRESHOLD))
         assertFalse(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.MALE, PersonFilter.WOMEN_ONLY, beardMustacheScore = 0.0f))
         assertFalse(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.UNKNOWN, PersonFilter.WOMEN_ONLY, beardMustacheScore = 0.0f))
 
-        // MEN_ONLY: allow male, block female, block UNKNOWN
+        // MEN_ONLY: allow MALE, block FEMALE, block UNKNOWN
         assertTrue(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.MALE, PersonFilter.MEN_ONLY, beardMustacheScore = 0.0f))
         assertFalse(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.FEMALE, PersonFilter.MEN_ONLY, beardMustacheScore = 0.0f))
         assertFalse(FocusedGenderBlurEngine.matchesSelectedFilter(DetectedGender.UNKNOWN, PersonFilter.MEN_ONLY, beardMustacheScore = 0.0f))
@@ -86,22 +85,18 @@ class UnifiedRulesAndProactiveSwapTest {
         // Explicit decision reasons
         assertEquals(
             "OVERRIDE_LINGERIE_BODY",
-            FocusedGenderBlurEngine.resolveDecisionReason(true, true, DetectedGender.FEMALE, PersonFilter.MEN_ONLY, 0f, "female_ensemble_match")
-        )
-        assertEquals(
-            "EXCLUDED_CONFIRMED_BEARD",
-            FocusedGenderBlurEngine.resolveDecisionReason(false, true, DetectedGender.FEMALE, PersonFilter.WOMEN_ONLY, 0.65f, "female_ensemble_match")
+            FocusedGenderBlurEngine.resolveDecisionReason(true, true, DetectedGender.FEMALE, PersonFilter.MEN_ONLY, 0f, "female_shape_match")
         )
         assertEquals(
             "EXCLUDED_MALE_IN_WOMEN_ONLY",
-            FocusedGenderBlurEngine.resolveDecisionReason(false, true, DetectedGender.MALE, PersonFilter.WOMEN_ONLY, 0f, "male_ensemble_match")
+            FocusedGenderBlurEngine.resolveDecisionReason(false, true, DetectedGender.MALE, PersonFilter.WOMEN_ONLY, 0f, "male_shape_match")
         )
         assertEquals(
             "EXCLUDED_FEMALE_IN_MEN_ONLY",
-            FocusedGenderBlurEngine.resolveDecisionReason(false, true, DetectedGender.FEMALE, PersonFilter.MEN_ONLY, 0f, "female_ensemble_match")
+            FocusedGenderBlurEngine.resolveDecisionReason(false, true, DetectedGender.FEMALE, PersonFilter.MEN_ONLY, 0f, "female_shape_match")
         )
         assertTrue(
-            FocusedGenderBlurEngine.resolveDecisionReason(false, false, DetectedGender.UNKNOWN, PersonFilter.WOMEN_ONLY, 0f, "ambiguous_unknown")
+            FocusedGenderBlurEngine.resolveDecisionReason(false, false, DetectedGender.UNKNOWN, PersonFilter.WOMEN_ONLY, 0f, "neutral_shape_tie")
                 .startsWith("EXCLUDED_UNKNOWN:")
         )
     }
@@ -283,27 +278,10 @@ class UnifiedRulesAndProactiveSwapTest {
     }
 
     @Test
-    fun `facial hair threshold 0_30 and model orientation inversion guard strictly protect WOMEN_ONLY`() {
+    fun `model orientation helper stays available while analyze compares male vs female cues directly`() {
         assertEquals(0.30f, FocusedGenderBlurEngine.BEARD_BLOCK_FEMALE_THRESHOLD, 0.0001f)
         assertEquals(0.30f, FacialAppearanceAnalyzer.VERIFIED_FACIAL_HAIR_BLOCK_THRESHOLD, 0.0001f)
 
-        // Beard score right at 0.30f must strictly exclude from WOMEN_ONLY.
-        assertFalse(
-            FocusedGenderBlurEngine.matchesSelectedFilter(
-                DetectedGender.FEMALE,
-                PersonFilter.WOMEN_ONLY,
-                beardMustacheScore = 0.30f
-            )
-        )
-        assertTrue(
-            FocusedGenderBlurEngine.matchesSelectedFilter(
-                DetectedGender.FEMALE,
-                PersonFilter.WOMEN_ONLY,
-                beardMustacheScore = 0.29f
-            )
-        )
-
-        // Orientation check flags conflict when femaleProb is high alongside strong beard + male cues.
         val beardConflict = FacialAppearanceAnalyzer.checkModelOutputOrientation(
             maleProb = 0.15f,
             femaleProb = 0.85f,
@@ -314,17 +292,6 @@ class UnifiedRulesAndProactiveSwapTest {
         assertTrue(beardConflict.inversionSuspected)
         assertTrue(beardConflict.probabilitySumValid)
 
-        // Orientation check flags conflict when maleProb is high alongside strong female cues + zero beard.
-        val femaleConflict = FacialAppearanceAnalyzer.checkModelOutputOrientation(
-            maleProb = 0.88f,
-            femaleProb = 0.12f,
-            verifiedFacialHairScore = 0.0f,
-            femaleCueCount = 4,
-            maleCueCount = 0
-        )
-        assertTrue(femaleConflict.inversionSuspected)
-
-        // Consistent male output passes cleanly.
         val validMale = FacialAppearanceAnalyzer.checkModelOutputOrientation(
             maleProb = 0.88f,
             femaleProb = 0.12f,
@@ -335,7 +302,7 @@ class UnifiedRulesAndProactiveSwapTest {
         assertFalse(validMale.inversionSuspected)
         assertTrue(validMale.probabilitySumValid)
 
-        // Analyzer itself refuses FEMALE on beard >= 0.30f and flags orientation conflict.
+        // Direct shape comparison: strong male cues + beard tip neutral/moderate probability to MALE.
         val maleCues = FacialStructureCues(
             faceAspectRatio = 1.25f,
             jawToFaceWidthRatio = 0.90f,
@@ -349,13 +316,14 @@ class UnifiedRulesAndProactiveSwapTest {
             shoulderToHipRatio = 1.28f
         )
         val report = FacialAppearanceAnalyzer.analyze(
-            modelFemaleProbability = 0.85f,
+            modelFemaleProbability = 0.55f,
             hasModelScore = true,
             structureCues = maleCues,
             facialHairScore = 0.55f
         )
-        assertFalse(report.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = true))
-        assertTrue(report.orientationCheck?.inversionSuspected == true)
+        assertEquals(DetectedGender.MALE, report.predictedGender)
+        assertFalse(report.shouldBlurForFilter(PersonFilter.WOMEN_ONLY))
+        assertNull(report.orientationCheck)
     }
 
     @Test

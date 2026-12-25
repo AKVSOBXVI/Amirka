@@ -96,14 +96,16 @@ class FailoverAndFocusedMultiFaceTest {
         assertTrue(engine.refineAndFilterMasks(emptyList(), PersonFilter.WOMEN_ONLY).isEmpty())
         assertTrue(engine.refineAndFilterMasks(emptyList(), PersonFilter.MEN_ONLY).isEmpty())
 
-        // Sub-minimum micro noise box in empty background must be rejected.
-        val microNoise = DetectedFaceRegion(
+        // Empty zero-area boxes produce zero masks; small valid faces are not blocked by extra size gates.
+        val emptyBox = DetectedFaceRegion(
             trackingId = 99,
-            bounds = RectF(0.40f, 0.40f, 0.408f, 0.409f),
+            bounds = RectF(0.40f, 0.40f, 0.40f, 0.40f),
             gender = DetectedGender.FEMALE,
             femaleConfidence = 0.95f
         )
-        assertTrue(engine.refineAndFilterMasks(listOf(microNoise), PersonFilter.WOMEN_ONLY).isEmpty())
+        assertTrue(engine.refineAndFilterMasks(listOf(emptyBox), PersonFilter.WOMEN_ONLY).isEmpty())
+        val smallValid = emptyBox.copy(trackingId = 100, bounds = RectF(0.40f, 0.40f, 0.408f, 0.409f))
+        assertEquals(1, engine.refineAndFilterMasks(listOf(smallValid), PersonFilter.WOMEN_ONLY).size)
     }
 
     @Test

@@ -155,9 +155,9 @@ class FocusedGenderBlurEngine(
     ),
     private val ownsSensitiveDetector: Boolean = true,
     private val accurateMode: Boolean = true,
-    private val baseEmaAlpha: Float = 0.28f,
-    private val requiredConfirmFrames: Int = 2,
-    private val flipConfirmFrames: Int = 4,
+    private val baseEmaAlpha: Float = 1.0f,
+    private val requiredConfirmFrames: Int = 1,
+    private val flipConfirmFrames: Int = 1,
     private val trackExpiryMs: Long = SESSION_LOCK_RETENTION_MS
 ) : AutoCloseable {
 
@@ -199,7 +199,7 @@ class FocusedGenderBlurEngine(
                 .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
                 .setContourMode(FaceDetectorOptions.CONTOUR_MODE_ALL)
                 .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
-                .setMinFaceSize(MIN_FACE_SIZE_RATIO)
+                .setMinFaceSize(0.01f)
                 .enableTracking()
                 .build()
             val client = FaceDetection.getClient(options)
@@ -243,9 +243,9 @@ class FocusedGenderBlurEngine(
         for ((index, face) in faces.withIndex()) {
             val rawTid = face.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
             val boundsPx = RectF(face.boundingBox)
-            // Single-pass pixel -> normalized conversion (NO double division).
+            // Single-pass pixel -> normalized conversion (no small-face gate).
             val rawFullFaceNorm = normalizeBoundsOnce(boundsPx, sourceW, sourceH)
-            if (rawFullFaceNorm.width() < MIN_NORM_FACE_DIM || rawFullFaceNorm.height() < MIN_NORM_FACE_DIM) {
+            if (rawFullFaceNorm.width() <= 0f || rawFullFaceNorm.height() <= 0f) {
                 continue
             }
 
@@ -271,24 +271,15 @@ class FocusedGenderBlurEngine(
             var modelFemaleProb: Float? = null
             var hasModelScore = false
             var beardScore = 0f
-            var skewedLighting = false
-            var shadowLikely = false
-            var sharpnessScore = 12f
             if (alignedCrop != null) {
                 try {
-                    val detail = analyzeBeardCue(alignedCrop)
-                    beardScore = detail.first
-                    skewedLighting = detail.second
                     if (classifier != null) {
                         val pred = classifier.classifyFace(alignedCrop, highScrutiny = true)
                         if (pred.hasModelScore) {
                             modelFemaleProb = pred.femaleConfidence.coerceIn(0f, 1f)
                             hasModelScore = true
                         }
-                        beardScore = max(beardScore, pred.lowerFaceMaleCueScore)
-                        skewedLighting = skewedLighting || pred.lightingSkewed
-                        shadowLikely = pred.lightingSkewed
-                        sharpnessScore = if (!pred.detailQualityOk) 2.5f else 12f
+                        beardScore = pred.lowerFaceMaleCueScore
                     }
                 } finally {
                     if (!alignedCrop.isRecycled) alignedCrop.recycle()
@@ -333,17 +324,12 @@ class FocusedGenderBlurEngine(
                 modelFemaleProbability = modelFemaleProb,
                 hasModelScore = hasModelScore,
                 structureCues = structureCues,
-                facialHairScore = beardScore,
-                sharpnessScore = sharpnessScore,
-                lightingSkewed = skewedLighting,
-                shadowLikely = shadowLikely,
-                faceNormWidth = rawFullFaceNorm.width(),
-                yawDeg = yawDeg
+                facialHairScore = beardScore
             )
             val rawFemaleProb = appearanceReport.femaleProbability
             val verifiedBeardScore = appearanceReport.facialHairScore
 
-            // Multi-cue sensitive-content check (NEVER relies on skin color alone!).
+            // Independent sensitive-content override check (semantic labels + optional NSFW model).
             val bodyNormBounds = estimateBodyNormBoundsFromFace(rawFullFaceNorm)
             val bodyPx = RectF(
                 (bodyNormBounds.left * sourceW).coerceIn(0f, sourceW.toFloat()),
@@ -357,9 +343,6 @@ class FocusedGenderBlurEngine(
                 if (bodyCrop != null) {
                     try {
                         val bodyAnalysis = speciesFilter.analyzeBodySubjectCrop(bodyCrop)
-                        if (bodyAnalysis.isNonHuman) {
-                            continue
-                        }
                         isRevealingByLabels = bodyAnalysis.isRevealingClothing
                     } finally {
                         if (!bodyCrop.isRecycled) bodyCrop.recycle()
@@ -390,7 +373,7 @@ class FocusedGenderBlurEngine(
                 beardMustacheScore = verifiedBeardScore,
                 faceNormWidth = motion.faceBounds.width(),
                 yawDeg = yawDeg,
-                lightingSkewed = skewedLighting,
+                lightingSkewed = false,
                 nowMs = nowMs,
                 isRevealingOverride = overrideActive,
                 trackedFaceNormBounds = motion.faceBounds,
@@ -402,25 +385,17 @@ class FocusedGenderBlurEngine(
                 alreadyEnsembleAdjusted = true
             )
 
-            val orient = appearanceReport.orientationCheck
-            val blockedByInversion = personFilter == PersonFilter.WOMEN_ONLY &&
-                orient?.inversionSuspected == true
-            val blockedByMaleProfile = personFilter == PersonFilter.WOMEN_ONLY &&
-                appearanceReport.maleProfileMatched
             val shouldEmit = if (classified.isOverrideLingerieBody) {
-                // Absolute highest priority: OVERRIDE_LINGERIE_BODY bypasses MEN_ONLY, MALE_PROFILE, and all filters.
+                // Absolute highest priority: OVERRIDE_LINGERIE_BODY bypasses all filters.
                 true
             } else {
-                !blockedByInversion &&
-                    !blockedByMaleProfile &&
-                    classified.isConfirmed &&
+                classified.isConfirmed &&
                     matchesSelectedFilter(classified.gender, personFilter, verifiedBeardScore)
             }
-            val decisionReason = when {
-                classified.isOverrideLingerieBody -> "OVERRIDE_LINGERIE_BODY"
-                blockedByInversion -> "EXCLUDED_MODEL_ORIENTATION_CONFLICT:${orient?.warningReason}"
-                blockedByMaleProfile -> "EXCLUDED_MALE_PROFILE_IN_WOMEN_ONLY"
-                else -> resolveDecisionReason(
+            val decisionReason = if (classified.isOverrideLingerieBody) {
+                "OVERRIDE_LINGERIE_BODY"
+            } else {
+                resolveDecisionReason(
                     isOverride = false,
                     isConfirmed = classified.isConfirmed,
                     gender = classified.gender,
@@ -433,7 +408,7 @@ class FocusedGenderBlurEngine(
             val emaM = (1f - classified.emaFemaleProbability).coerceIn(0f, 1f)
             UnifiedAuditEngine.logAudit(
                 "FocusedGenderBlurEngine",
-                "DECISION trackId=$trackingId filter=$personFilter emit=$shouldEmit gender=${classified.gender} profile=${appearanceReport.profileMatch} rawF=${"%.2f".format(rawFemaleProb)} rawM=${"%.2f".format(rawM)} emaF=${"%.2f".format(classified.emaFemaleProbability)} emaM=${"%.2f".format(emaM)} beard=${"%.2f".format(verifiedBeardScore)} orientInversion=${orient?.inversionSuspected ?: false} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
+                "DECISION trackId=$trackingId filter=$personFilter emit=$shouldEmit gender=${classified.gender} profile=${appearanceReport.profileMatch} rawF=${"%.2f".format(rawFemaleProb)} rawM=${"%.2f".format(rawM)} emaF=${"%.2f".format(classified.emaFemaleProbability)} emaM=${"%.2f".format(emaM)} beard=${"%.2f".format(verifiedBeardScore)} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
             )
             if (!shouldEmit) continue
 
@@ -536,11 +511,6 @@ class FocusedGenderBlurEngine(
                 sourceHeightPx = if (sourceHeightPx > 0) sourceHeightPx else 1
             )
             if (fullNorm.width() <= 0f || fullNorm.height() <= 0f) continue
-            if (!region.isRevealingBodyOverride && !region.isFullBodyFallback &&
-                (fullNorm.width() < MIN_NORM_FACE_DIM || fullNorm.height() < MIN_NORM_FACE_DIM)
-            ) {
-                continue
-            }
 
             val tid = resolvePersistentTrackId(
                 incomingId = rawTid,
@@ -596,19 +566,10 @@ class FocusedGenderBlurEngine(
             )
             val ensemble = FacialAppearanceAnalyzer.evaluateEnsembleCues(
                 cues = regionCues,
-                facialHairScore = region.beardMustacheScore.coerceIn(0f, 1f),
-                yawDeg = region.headEulerAngleY,
-                childScore = region.childScore
+                facialHairScore = region.beardMustacheScore.coerceIn(0f, 1f)
             )
             val safeRawFemale = if (region.femaleConfidence.isFinite()) region.femaleConfidence.coerceIn(0f, 1f) else 0.5f
             val safeRawMale = (1f - safeRawFemale).coerceIn(0f, 1f)
-            val orientationCheck = FacialAppearanceAnalyzer.checkModelOutputOrientation(
-                maleProb = safeRawMale,
-                femaleProb = safeRawFemale,
-                verifiedFacialHairScore = ensemble.verifiedFacialHairScore,
-                femaleCueCount = ensemble.femaleCueCount,
-                maleCueCount = ensemble.maleCueCount
-            )
             val adjustedProb = (safeRawFemale + ensemble.netProbabilityDelta).coerceIn(0f, 1f)
             val classified = updateTrackGender(
                 trackingId = tid,
@@ -625,38 +586,32 @@ class FocusedGenderBlurEngine(
                 velocityY = motion.vy,
                 isStaticFrozen = motion.isStaticFrozen,
                 requestedMode = defaultMode,
-                childScore = region.childScore,
                 alreadyEnsembleAdjusted = true
             )
 
-            val blockedByInversion = personFilter == PersonFilter.WOMEN_ONLY && orientationCheck.inversionSuspected
-            val blockedByMaleProfile = personFilter == PersonFilter.WOMEN_ONLY && ensemble.maleProfileMatched
             val shouldEmit = if (classified.isOverrideLingerieBody) {
-                // Supreme priority: always emit OVERRIDE_LINGERIE_BODY even under MEN_ONLY and MALE_PROFILE!
+                // Supreme priority: always emit OVERRIDE_LINGERIE_BODY even under MEN_ONLY.
                 true
             } else {
-                !blockedByInversion &&
-                    !blockedByMaleProfile &&
-                    classified.isConfirmed &&
+                classified.isConfirmed &&
                     matchesSelectedFilter(classified.gender, personFilter, ensemble.verifiedFacialHairScore)
             }
-            val decisionReason = when {
-                classified.isOverrideLingerieBody -> "OVERRIDE_LINGERIE_BODY"
-                blockedByInversion -> "EXCLUDED_MODEL_ORIENTATION_CONFLICT:${orientationCheck.warningReason}"
-                blockedByMaleProfile -> "EXCLUDED_MALE_PROFILE_IN_WOMEN_ONLY"
-                else -> resolveDecisionReason(
+            val decisionReason = if (classified.isOverrideLingerieBody) {
+                "OVERRIDE_LINGERIE_BODY"
+            } else {
+                resolveDecisionReason(
                     isOverride = false,
                     isConfirmed = classified.isConfirmed,
                     gender = classified.gender,
                     personFilter = personFilter,
                     beardScore = ensemble.verifiedFacialHairScore,
-                    appearanceReason = if (ensemble.isJuvenileCautious) "juvenile_caution" else "ema_track_filter"
+                    appearanceReason = "shape_comparison"
                 )
             }
             val emaM = (1f - classified.emaFemaleProbability).coerceIn(0f, 1f)
             UnifiedAuditEngine.logAudit(
                 "FocusedGenderBlurEngine",
-                "DECISION trackId=$tid filter=$personFilter emit=$shouldEmit gender=${classified.gender} profile=${ensemble.profileMatch} rawF=${"%.2f".format(safeRawFemale)} rawM=${"%.2f".format(safeRawMale)} emaF=${"%.2f".format(classified.emaFemaleProbability)} emaM=${"%.2f".format(emaM)} beard=${"%.2f".format(ensemble.verifiedFacialHairScore)} orientInversion=${orientationCheck.inversionSuspected} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
+                "DECISION trackId=$tid filter=$personFilter emit=$shouldEmit gender=${classified.gender} profile=${ensemble.profileMatch} rawF=${"%.2f".format(safeRawFemale)} rawM=${"%.2f".format(safeRawMale)} emaF=${"%.2f".format(classified.emaFemaleProbability)} emaM=${"%.2f".format(emaM)} beard=${"%.2f".format(ensemble.verifiedFacialHairScore)} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
             )
             if (!shouldEmit) continue
 
@@ -745,31 +700,18 @@ class FocusedGenderBlurEngine(
         alreadyEnsembleAdjusted: Boolean = false
     ): FocusedClassificationResult {
         val clampedRaw = rawFemaleProb.coerceIn(0f, 1f)
-        // Exclude side-lighting shadows from facial hair cue completely.
-        val clampedBeard = if (lightingSkewed) 0f else beardMustacheScore.coerceIn(0f, 1f)
-        val isJuvenileCautious = childScore >= FacialAppearanceAnalyzer.JUVENILE_CAUTION_SCORE
+        val clampedBeard = beardMustacheScore.coerceIn(0f, 1f)
         val effectiveAlpha = resolveAdaptiveEmaAlpha(
             baseAlpha = baseEmaAlpha,
             faceNormWidth = faceNormWidth,
             yawDeg = yawDeg,
-            lightingSkewed = lightingSkewed,
-            isJuvenile = isJuvenileCautious
+            lightingSkewed = false,
+            isJuvenile = false
         )
 
         val prev = trackStates[trackingId]?.takeIf { (nowMs - it.lastSeenMs) <= trackExpiryMs }
-        val blendedBeard = if (prev != null) {
-            prev.lastBeardScore * 0.65f + clampedBeard * 0.35f
-        } else {
-            clampedBeard
-        }
-
-        // Real non-shadow facial hair acts only as a bounded supporting male cue; zero beard adds ZERO female bias.
-        // Avoid double-subtracting when caller already ran FacialAppearanceAnalyzer.evaluateEnsembleCues.
-        val beardAdjustedProb = if (!alreadyEnsembleAdjusted && !isJuvenileCautious && blendedBeard >= BEARD_CUE_MIN_SUPPORT) {
-            (clampedRaw - (blendedBeard * 0.16f).coerceAtMost(0.16f)).coerceIn(0f, 1f)
-        } else {
-            clampedRaw
-        }
+        val blendedBeard = clampedBeard
+        val decisionProb = clampedRaw
 
         val overrideLatched = isRevealingOverride || (prev?.isOverrideLingerieBody == true)
         val safeFaceBounds = trackedFaceNormBounds?.let { RectF(it) }
@@ -780,19 +722,11 @@ class FocusedGenderBlurEngine(
             ?: estimateBodyNormBoundsFromFace(safeFaceBounds)
 
         if (prev == null) {
-            val frameVote = if (isJuvenileCautious && !overrideLatched && abs(beardAdjustedProb - 0.5f) < 0.40f) {
-                DetectedGender.UNKNOWN
-            } else {
-                classifyRawFrameVote(beardAdjustedProb, blendedBeard)
-            }
-            val strongInstant = !isJuvenileCautious && (
-                (frameVote == DetectedGender.FEMALE && beardAdjustedProb >= STRONG_FEMALE_INSTANT_THRESHOLD && blendedBeard < BEARD_BLOCK_FEMALE_THRESHOLD) ||
-                    (frameVote == DetectedGender.MALE && (beardAdjustedProb <= STRONG_MALE_INSTANT_THRESHOLD || blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD))
-                )
-            val confirmed = if (strongInstant || (requiredConfirmFrames <= 1 && !isJuvenileCautious)) frameVote else DetectedGender.UNKNOWN
+            val frameVote = classifyRawFrameVote(decisionProb, blendedBeard)
+            val confirmed = if (requiredConfirmFrames <= 1) frameVote else DetectedGender.UNKNOWN
             val lockedNow = overrideLatched || confirmed != DetectedGender.UNKNOWN
             val nextState = FocusedTrackState(
-                emaFemaleProb = beardAdjustedProb,
+                emaFemaleProb = decisionProb,
                 confirmedGender = confirmed,
                 observationCount = 1,
                 pendingOppositeGender = DetectedGender.UNKNOWN,
@@ -821,15 +755,15 @@ class FocusedGenderBlurEngine(
             )
         }
 
-        val newEma = (prev.emaFemaleProb * (1f - effectiveAlpha) + beardAdjustedProb * effectiveAlpha).coerceIn(0f, 1f)
+        val newEma = (prev.emaFemaleProb * (1f - effectiveAlpha) + decisionProb * effectiveAlpha).coerceIn(0f, 1f)
         val newObs = prev.observationCount + 1
         var nextConfirmed = prev.confirmedGender
         var nextOppGender = DetectedGender.UNKNOWN
         var nextOppCount = 0
         var flipBlocked = false
 
-        if (prev.confirmedGender == DetectedGender.UNKNOWN) {
-            val vote = classifyRawFrameVote(newEma, blendedBeard)
+        val vote = classifyRawFrameVote(newEma, blendedBeard)
+        if (flipConfirmFrames <= 1 || prev.confirmedGender == DetectedGender.UNKNOWN) {
             if (vote != DetectedGender.UNKNOWN) {
                 if (newObs >= requiredConfirmFrames) {
                     nextConfirmed = vote
@@ -838,45 +772,14 @@ class FocusedGenderBlurEngine(
                     nextOppCount = 1
                 }
             }
-        } else {
-            // Anti-flip hysteresis: block single-frame noise and require repeated strong opposing evidence.
-            val wantsMaleFlip = prev.confirmedGender == DetectedGender.FEMALE &&
-                (beardAdjustedProb <= HYSTERESIS_FLIP_TO_MALE_MAX || blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD)
-            val wantsFemaleFlip = prev.confirmedGender == DetectedGender.MALE &&
-                beardAdjustedProb >= HYSTERESIS_FLIP_TO_FEMALE_MIN &&
-                blendedBeard < BEARD_BLOCK_FEMALE_THRESHOLD
-
-            when {
-                wantsMaleFlip -> {
-                    val count = if (prev.pendingOppositeGender == DetectedGender.MALE) prev.pendingOppositeCount + 1 else 1
-                    val strongBeardConfirmed = blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD && beardAdjustedProb < 0.72f
-                    if (count >= flipConfirmFrames || (strongBeardConfirmed && count >= 2)) {
-                        nextConfirmed = DetectedGender.MALE
-                    } else {
-                        nextOppGender = DetectedGender.MALE
-                        nextOppCount = count
-                        flipBlocked = true
-                    }
-                }
-                wantsFemaleFlip -> {
-                    val count = if (prev.pendingOppositeGender == DetectedGender.FEMALE) prev.pendingOppositeCount + 1 else 1
-                    if (count >= flipConfirmFrames && newEma >= HYSTERESIS_FLIP_TO_FEMALE_MIN) {
-                        nextConfirmed = DetectedGender.FEMALE
-                    } else {
-                        nextOppGender = DetectedGender.FEMALE
-                        nextOppCount = count
-                        flipBlocked = true
-                    }
-                }
-                else -> {
-                    val oppositeRaw = classifyRawFrameVote(beardAdjustedProb, blendedBeard)
-                    val rawOpposesConfirmed =
-                        (prev.confirmedGender == DetectedGender.MALE && clampedRaw >= FEMALE_THRESHOLD) ||
-                            (prev.confirmedGender == DetectedGender.FEMALE && clampedRaw <= MALE_THRESHOLD)
-                    if ((oppositeRaw != DetectedGender.UNKNOWN && oppositeRaw != prev.confirmedGender) || rawOpposesConfirmed) {
-                        flipBlocked = true
-                    }
-                }
+        } else if (vote != DetectedGender.UNKNOWN && vote != prev.confirmedGender) {
+            val count = if (prev.pendingOppositeGender == vote) prev.pendingOppositeCount + 1 else 1
+            if (count >= flipConfirmFrames) {
+                nextConfirmed = vote
+            } else {
+                nextOppGender = vote
+                nextOppCount = count
+                flipBlocked = true
             }
         }
 
@@ -1507,27 +1410,19 @@ class FocusedGenderBlurEngine(
             yawDeg: Float,
             lightingSkewed: Boolean,
             isJuvenile: Boolean = false
-        ): Float {
-            var alpha = baseAlpha.coerceIn(0.15f, 0.70f)
-            if (faceNormWidth < 0.08f) alpha *= 0.80f // Dampen jitter on distant small faces.
-            if (abs(yawDeg) >= 24f) alpha *= 0.78f    // Dampen noisy side-angle predictions.
-            if (lightingSkewed) alpha *= 0.72f        // Dampen skewed lighting/shadow swings.
-            if (isJuvenile) alpha *= 0.65f            // Extra caution & stability for children.
-            return alpha.coerceIn(0.12f, 0.70f)
-        }
+        ): Float = baseAlpha.coerceIn(0.15f, 1.0f)
 
         fun classifyRawFrameVote(femaleProb: Float, beardScore: Float): DetectedGender = when {
-            beardScore >= BEARD_BLOCK_FEMALE_THRESHOLD && femaleProb < 0.78f -> DetectedGender.MALE
-            femaleProb >= FEMALE_THRESHOLD -> DetectedGender.FEMALE
-            femaleProb <= MALE_THRESHOLD -> DetectedGender.MALE
+            femaleProb > 0.5f -> DetectedGender.FEMALE
+            femaleProb < 0.5f -> DetectedGender.MALE
             else -> DetectedGender.UNKNOWN
         }
 
         /**
-         * Strictly matches the requested filter:
-         * - `WOMEN_ONLY`: ONLY confirmed `FEMALE` without confirmed beard/mustache (never `MALE`, never `UNKNOWN`).
-         * - `MEN_ONLY`: ONLY confirmed `MALE` (never `FEMALE`, never `UNKNOWN`).
-         * - `WOMEN_AND_MEN`: confirmed `FEMALE` or `MALE`.
+         * Direct filter match based purely on the female-vs-male decision:
+         * - `WOMEN_ONLY`: `FEMALE`.
+         * - `MEN_ONLY`: `MALE`.
+         * - `WOMEN_AND_MEN`: `FEMALE` or `MALE`.
          * Note: `OVERRIDE_LINGERIE_BODY` bypasses this filter at the call site with absolute priority.
          */
         fun matchesSelectedFilter(
@@ -1535,8 +1430,7 @@ class FocusedGenderBlurEngine(
             personFilter: PersonFilter,
             beardMustacheScore: Float = 0f
         ): Boolean = when (personFilter) {
-            PersonFilter.WOMEN_ONLY ->
-                gender == DetectedGender.FEMALE && beardMustacheScore < BEARD_BLOCK_FEMALE_THRESHOLD
+            PersonFilter.WOMEN_ONLY -> gender == DetectedGender.FEMALE
             PersonFilter.MEN_ONLY -> gender == DetectedGender.MALE
             PersonFilter.WOMEN_AND_MEN -> gender == DetectedGender.FEMALE || gender == DetectedGender.MALE
         }
@@ -1551,7 +1445,6 @@ class FocusedGenderBlurEngine(
         ): String = when {
             isOverride -> "OVERRIDE_LINGERIE_BODY"
             !isConfirmed || gender == DetectedGender.UNKNOWN -> "EXCLUDED_UNKNOWN:$appearanceReason"
-            personFilter == PersonFilter.WOMEN_ONLY && beardScore >= BEARD_BLOCK_FEMALE_THRESHOLD -> "EXCLUDED_CONFIRMED_BEARD"
             personFilter == PersonFilter.WOMEN_ONLY && gender == DetectedGender.MALE -> "EXCLUDED_MALE_IN_WOMEN_ONLY"
             personFilter == PersonFilter.WOMEN_ONLY && gender == DetectedGender.FEMALE -> "WOMEN_ONLY_FEMALE_MATCH:$appearanceReason"
             personFilter == PersonFilter.MEN_ONLY && gender == DetectedGender.FEMALE -> "EXCLUDED_FEMALE_IN_MEN_ONLY"

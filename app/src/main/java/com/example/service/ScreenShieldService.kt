@@ -813,26 +813,7 @@ class ScreenShieldService : Service() {
                             return
                         }
 
-                        val (minFemConf, maxFemForMale) = StrictPersonFilterEngine.resolveThresholdsForSettings(
-                            personFilter = activeSettings.personFilter,
-                            observationLevel = activeSettings.aiObservationLevel,
-                            confidenceThreshold = activeSettings.confidenceThreshold
-                        )
-
-                        val stabilizedRegions = rawDetection.faceRegions.mapIndexed { idx, region ->
-                            val stabilized = genderStabilizer.stabilize(region, idx)
-                            if (stabilized.gender != region.gender && stabilized.gender != com.example.domain.model.DetectedGender.UNKNOWN) {
-                                when (stabilized.gender) {
-                                    com.example.domain.model.DetectedGender.FEMALE ->
-                                        stabilized.copy(femaleConfidence = maxOf(stabilized.femaleConfidence, minFemConf))
-                                    com.example.domain.model.DetectedGender.MALE ->
-                                        stabilized.copy(femaleConfidence = minOf(stabilized.femaleConfidence, maxFemForMale))
-                                    com.example.domain.model.DetectedGender.UNKNOWN -> stabilized
-                                }
-                            } else {
-                                stabilized
-                            }
-                        }
+                        val stabilizedRegions = rawDetection.faceRegions
                         val focusedMasks = focusedGenderBlurEngine.refineAndFilterMasks(
                             regions = stabilizedRegions,
                             personFilter = activeSettings.personFilter,
@@ -891,22 +872,34 @@ class ScreenShieldService : Service() {
                         }
                         val hasRevealingBodyOverride = overrideTrackIds.isNotEmpty() ||
                             promotedStabilized.any { it.isRevealingBodyOverride }
-                        val filterSelection = StrictPersonFilterEngine.filterRegions(
-                            regions = promotedStabilized,
-                            personFilter = activeSettings.personFilter,
-                            minFemaleConfidence = minFemConf,
-                            maxFemaleConfidenceForMale = maxFemForMale,
-                            blurUnknownFallback = (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN)
-                        )
-                        val baseFiltered = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
-                            promotedStabilized
-                        } else {
-                            filterSelection.acceptedRegions
-                        }
-                        val lockedFiltered = StrictPersonFilterEngine.filterStrictlyLockedEligible(baseFiltered)
-                        val overrideOnly = promotedStabilized.filter { it.isRevealingBodyOverride }
-                        val filteredRegions = (lockedFiltered + overrideOnly).distinctBy {
+                        val focusedMaskByTrackId = focusedMasks.associateBy { it.trackingId }
+                        val filteredRegions = promotedStabilized.mapIndexedNotNull { idx, region ->
+                            val tid = region.trackingId ?: (900_000 + idx)
+                            val mask = focusedMaskByTrackId[tid]
+                            when {
+                                region.isRevealingBodyOverride -> region.copy(
+                                    matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+                                    isEligibleMatch = true
+                                )
+                                activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN -> region.copy(
+                                    matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+                                    isEligibleMatch = true
+                                )
+                                mask != null -> region.copy(
+                                    gender = mask.gender,
+                                    femaleConfidence = mask.emaFemaleProbability,
+                                    matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
+                                    isEligibleMatch = true
+                                )
+                                else -> null
+                            }
+                        }.distinctBy {
                             it.trackingId ?: it.hashCode()
+                        }
+                        val acceptedTrackIds = filteredRegions.mapNotNull { it.trackingId }.toSet()
+                        val directRejectedBounds = promotedStabilized.mapIndexedNotNull { idx, region ->
+                            val tid = region.trackingId ?: (900_000 + idx)
+                            if (tid in acceptedTrackIds || region.isRevealingBodyOverride) null else region.bounds
                         }
                         if (!isProvisional) {
                             val selectedKeys = filteredRegions.asSequence()
@@ -948,7 +941,7 @@ class ScreenShieldService : Service() {
                         val allRejected = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             rawDetection.rejectedFaceBounds
                         } else {
-                            (rawDetection.rejectedFaceBounds + filterSelection.rejectedBounds).distinct()
+                            (rawDetection.rejectedFaceBounds + directRejectedBounds).distinct()
                         }
 
                         val result = rawDetection.copy(

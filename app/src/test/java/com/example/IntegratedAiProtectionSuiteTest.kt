@@ -141,17 +141,17 @@ class IntegratedAiProtectionSuiteTest {
         assertFalse("Skin color alone must NEVER trigger sensitive blur", skinOnly.isSensitive)
         assertNull(skinOnly.sensitiveNormBounds)
 
-        // Borderline NSFW model score WITH skin exposure + geometry -> corroborated positive!
-        val corroborated = SensitiveContentDetector.fuseSignals(
+        // Borderline NSFW score alone (no semantic label) stays false; strong NSFW model triggers override without pixel gating.
+        val strongModel = SensitiveContentDetector.fuseSignals(
             labelTriggered = false,
-            nsfwModelScore = 0.58f,
-            skinSupportRatio = 0.72f,
-            skinTextureStdDev = 12.0f,
+            nsfwModelScore = SensitiveContentDetector.NSFW_MODEL_THRESHOLD,
+            skinSupportRatio = 0f,
+            skinTextureStdDev = 0f,
             hasValidBodyGeometry = true,
             bodyNormBounds = body
         )
-        assertTrue(corroborated.isSensitive)
-        assertNotNull(corroborated.sensitiveNormBounds)
+        assertTrue(strongModel.isSensitive)
+        assertNotNull(strongModel.sensitiveNormBounds)
 
         // Semantic label under MEN_ONLY AND WOMEN_ONLY -> ALWAYS blurs full body at 1.0f!
         val bmp = Bitmap.createBitmap(120, 240, Bitmap.Config.ARGB_8888)
@@ -269,7 +269,7 @@ class IntegratedAiProtectionSuiteTest {
             rightEye = PointF(0.34f, 0.29f)
         )
 
-        // Blurry/too-distant face MUST return UNKNOWN with isUncertain = true and apply fallback policy.
+        // Blurry/small/distant faces are NOT rejected; decision compares female vs male directly.
         val distant = FacialAppearanceAnalyzer.analyze(
             modelFemaleProbability = 0.72f,
             hasModelScore = true,
@@ -278,12 +278,10 @@ class IntegratedAiProtectionSuiteTest {
             sharpnessScore = 2.0f,
             faceNormWidth = 0.04f
         )
-        assertTrue(distant.isUncertain)
-        assertEquals(DetectedGender.UNKNOWN, distant.predictedGender)
-        assertTrue(distant.confidence < 0.50f)
-        assertFalse(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = true))
-        assertFalse(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY, blurUnknownFallback = false))
-        assertFalse(distant.shouldBlurForFilter(PersonFilter.MEN_ONLY, blurUnknownFallback = true))
+        assertFalse(distant.isUncertain)
+        assertEquals(DetectedGender.FEMALE, distant.predictedGender)
+        assertTrue(distant.shouldBlurForFilter(PersonFilter.WOMEN_ONLY))
+        assertFalse(distant.shouldBlurForFilter(PersonFilter.MEN_ONLY))
 
         // Clean-shaven man (beard = 0f) still classifies MALE without female bias.
         val cleanShavenMale = FacialAppearanceAnalyzer.analyze(
@@ -298,9 +296,9 @@ class IntegratedAiProtectionSuiteTest {
         assertFalse(cleanShavenMale.isUncertain)
         assertEquals(FacialAppearanceAnalyzer.MODEL_ASSET_LABEL, cleanShavenMale.modelSourceLabel)
 
-        // Shadow on jaw suppresses facial-hair penalty completely.
-        val shadowed = FacialAppearanceAnalyzer.analyze(
-            modelFemaleProbability = 0.68f,
+        // Shadow flag does NOT alter or suppress facial hair cue anymore.
+        val withHair = FacialAppearanceAnalyzer.analyze(
+            modelFemaleProbability = 0.58f,
             hasModelScore = true,
             structureCues = neutralCues,
             facialHairScore = 0.65f,
@@ -308,7 +306,7 @@ class IntegratedAiProtectionSuiteTest {
             sharpnessScore = 14f,
             faceNormWidth = 0.20f
         )
-        assertEquals(0f, shadowed.facialHairScore, 0.001f)
-        assertEquals(DetectedGender.FEMALE, shadowed.predictedGender)
+        assertEquals(0.65f, withHair.facialHairScore, 0.001f)
+        assertEquals(DetectedGender.MALE, withHair.predictedGender)
     }
 }

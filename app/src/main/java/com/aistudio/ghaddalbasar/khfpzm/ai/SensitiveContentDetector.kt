@@ -227,34 +227,12 @@ class SensitiveContentDetector(
             }
         }
 
-        val skinSupport = if (!frameBitmap.isRecycled && frameBitmap.width >= 32 && frameBitmap.height >= 32) {
-            val fw = frameBitmap.width.toFloat()
-            val fh = frameBitmap.height.toFloat()
-            FocusedGenderBlurEngine.estimateTorsoSkinExposure(
-                source = frameBitmap,
-                faceBoundsPx = RectF(
-                    faceNormBounds.left * fw,
-                    faceNormBounds.top * fh,
-                    faceNormBounds.right * fw,
-                    faceNormBounds.bottom * fh
-                ),
-                bodyBoundsPx = RectF(
-                    bodyNormBounds.left * fw,
-                    bodyNormBounds.top * fh,
-                    bodyNormBounds.right * fw,
-                    bodyNormBounds.bottom * fh
-                )
-            )
-        } else {
-            TorsoExposureAssessment(0f, 0f, false)
-        }
-
         val hasGeometry = hasValidTorsoGeometry(faceNormBounds, bodyNormBounds)
         return fuseSignals(
             labelTriggered = labelTriggered,
             nsfwModelScore = nsfwScore,
-            skinSupportRatio = skinSupport.skinExposureRatio,
-            skinTextureStdDev = skinSupport.varianceScore,
+            skinSupportRatio = 0f,
+            skinTextureStdDev = 0f,
             hasValidBodyGeometry = hasGeometry,
             bodyNormBounds = bodyNormBounds,
             initialReasons = reasons
@@ -308,30 +286,16 @@ class SensitiveContentDetector(
         ): SensitiveContentAssessment {
             val reasons = initialReasons.toMutableList()
             val clampedSkin = skinSupportRatio.coerceIn(0f, 1f)
-            val skinSupports = clampedSkin >= CORROBORATING_SKIN_RATIO_MIN &&
-                skinTextureStdDev >= CORROBORATING_TEXTURE_MIN &&
-                hasValidBodyGeometry
-
             val strongModel = nsfwModelScore != null && nsfwModelScore >= NSFW_MODEL_THRESHOLD
-            val corroboratedBorderlineModel = nsfwModelScore != null && nsfwModelScore >= 0.52f && skinSupports
-            if (corroboratedBorderlineModel && "corroborated_model_plus_exposure" !in reasons) {
-                reasons.add("corroborated_model_plus_exposure")
-            }
 
-            // CRITICAL GUARANTEE: skin color / ratio alone NEVER sets isSensitive = true.
-            val isSensitive = hasValidBodyGeometry && (
-                labelTriggered ||
-                    strongModel ||
-                    corroboratedBorderlineModel
-                )
+            // Pure override decision: semantic revealing-attire label OR strong NSFW model score (no pixel/body-ratio gates).
+            val isSensitive = hasValidBodyGeometry && (labelTriggered || strongModel)
 
             val modelScoreVal = (nsfwModelScore ?: 0f).coerceIn(0f, 1f)
             val confidence = when {
                 strongModel && labelTriggered -> max(modelScoreVal, 0.96f)
                 strongModel -> modelScoreVal
-                labelTriggered && skinSupports -> 0.92f
-                labelTriggered -> 0.85f
-                corroboratedBorderlineModel -> (modelScoreVal * 0.75f + clampedSkin * 0.25f).coerceIn(0f, 0.95f)
+                labelTriggered -> 0.90f
                 else -> modelScoreVal.coerceIn(0f, 0.50f)
             }
 
@@ -368,15 +332,7 @@ class SensitiveContentDetector(
             ) {
                 return false
             }
-            if (bodyNormBounds.width() < 0.04f || bodyNormBounds.height() < 0.08f) return false
-            if (!faceNormBounds.left.isFinite() || !faceNormBounds.top.isFinite() ||
-                !faceNormBounds.right.isFinite() || !faceNormBounds.bottom.isFinite()
-            ) {
-                return false
-            }
-            if (faceNormBounds.width() <= 0f || faceNormBounds.height() <= 0f) return true
-            return bodyNormBounds.height() >= faceNormBounds.height() * 1.4f &&
-                bodyNormBounds.width() >= faceNormBounds.width() * 0.8f
+            return bodyNormBounds.width() > 0f && bodyNormBounds.height() > 0f
         }
     }
 }

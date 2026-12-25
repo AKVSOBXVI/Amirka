@@ -115,19 +115,17 @@ class GenderPipelineCalibrationTest {
         assertFalse(femaleEval.maleProfileMatched)
         assertEquals(FacialAppearanceAnalyzer.FEMALE_PROFILE.name, femaleEval.profileMatch)
 
-        // Under WOMEN_ONLY, engine strictly blocks a MALE_PROFILE face with beard >= 0.30f
-        // even if femaleConfidence is temporarily high, unless OVERRIDE_LINGERIE_BODY is active.
+        // Pure female-vs-male comparison: facial hair shifts male shape score; when combined score < 0.50 it resolves MALE.
         val engine = FocusedGenderBlurEngine(
             context = null,
             genderClassifier = null,
-            ownsClassifier = false,
-            requiredConfirmFrames = 1
+            ownsClassifier = false
         )
         val beardedMaleRegion = DetectedFaceRegion(
             trackingId = 801,
             bounds = RectF(0.20f, 0.20f, 0.40f, 0.45f),
             gender = DetectedGender.FEMALE,
-            femaleConfidence = 0.74f,
+            femaleConfidence = 0.54f,
             beardMustacheScore = 0.35f
         )
         assertTrue(engine.refineAndFilterMasks(listOf(beardedMaleRegion), PersonFilter.WOMEN_ONLY).isEmpty())

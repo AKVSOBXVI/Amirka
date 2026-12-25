@@ -93,14 +93,14 @@ class MultiCueGenderEnsembleTest {
     }
 
     @Test
-    fun `single trait alone never decides and clean-shaven neutral face adds zero female bias`() {
+    fun `single trait contributes directly and clean-shaven neutral face adds zero female bias`() {
         val singleBodyOnly = neutralCues().copy(shoulderToHipRatio = 0.98f)
         val singleEval = FacialAppearanceAnalyzer.evaluateEnsembleCues(
             cues = singleBodyOnly,
             facialHairScore = 0f
         )
-        assertFalse(singleEval.coOccurrenceConfirmed)
-        assertTrue("Single cue must be heavily damped", abs(singleEval.netProbabilityDelta) < 0.01f)
+        assertTrue(singleEval.coOccurrenceConfirmed)
+        assertTrue(singleEval.netProbabilityDelta > 0f)
 
         val cleanShavenNeutral = FacialAppearanceAnalyzer.evaluateEnsembleCues(
             cues = neutralCues(),
@@ -110,29 +110,28 @@ class MultiCueGenderEnsembleTest {
     }
 
     @Test
-    fun `side-lighting shadow completely suppresses facial hair cue and damps brow ridge`() {
+    fun `lighting and shadow flags do not suppress facial hair or shape cues`() {
         val shadowed = FacialAppearanceAnalyzer.evaluateEnsembleCues(
             cues = maleEnsembleCues(),
             facialHairScore = 0.78f,
             lightingSkewed = true,
             shadowLikely = true
         )
-        assertEquals(0f, shadowed.verifiedFacialHairScore, 0.0001f)
-
         val clean = FacialAppearanceAnalyzer.evaluateEnsembleCues(
             cues = maleEnsembleCues(),
             facialHairScore = 0.78f,
             lightingSkewed = false,
             shadowLikely = false
         )
-        assertTrue(abs(shadowed.netProbabilityDelta) < abs(clean.netProbabilityDelta))
+        assertEquals(clean.verifiedFacialHairScore, shadowed.verifiedFacialHairScore, 0.0001f)
+        assertEquals(clean.netProbabilityDelta, shadowed.netProbabilityDelta, 0.0001f)
     }
 
     @Test
-    fun `sharp side angles damp ensemble weight and extreme yaw refuses decisive guess`() {
+    fun `side angles do not damp ensemble weight or block female vs male decision`() {
         val frontal = FacialAppearanceAnalyzer.evaluateEnsembleCues(femaleEnsembleCues(), facialHairScore = 0f, yawDeg = 0f)
         val angled = FacialAppearanceAnalyzer.evaluateEnsembleCues(femaleEnsembleCues(), facialHairScore = 0f, yawDeg = 32f)
-        assertTrue(angled.netProbabilityDelta < frontal.netProbabilityDelta)
+        assertEquals(frontal.netProbabilityDelta, angled.netProbabilityDelta, 0.0001f)
 
         val extremeReport = FacialAppearanceAnalyzer.analyze(
             modelFemaleProbability = 0.85f,
@@ -141,16 +140,16 @@ class MultiCueGenderEnsembleTest {
             facialHairScore = 0f,
             yawDeg = 42f
         )
-        assertEquals(DetectedGender.UNKNOWN, extremeReport.predictedGender)
-        assertTrue(extremeReport.isUncertain)
+        assertEquals(DetectedGender.FEMALE, extremeReport.predictedGender)
+        assertFalse(extremeReport.isUncertain)
     }
 
     @Test
-    fun `children trigger juvenile caution damping ensemble EMA alpha and brittle decisions`() {
+    fun `child score does not damp ensemble EMA alpha or block female vs male decision`() {
         val adultEval = FacialAppearanceAnalyzer.evaluateEnsembleCues(femaleEnsembleCues(), facialHairScore = 0f, childScore = 0f)
         val childEval = FacialAppearanceAnalyzer.evaluateEnsembleCues(femaleEnsembleCues(), facialHairScore = 0f, childScore = 0.85f)
-        assertTrue(childEval.isJuvenileCautious)
-        assertTrue(abs(childEval.netProbabilityDelta) < abs(adultEval.netProbabilityDelta) * 0.30f)
+        assertFalse(childEval.isJuvenileCautious)
+        assertEquals(adultEval.netProbabilityDelta, childEval.netProbabilityDelta, 0.0001f)
 
         val childReport = FacialAppearanceAnalyzer.analyze(
             modelFemaleProbability = 0.72f,
@@ -159,14 +158,14 @@ class MultiCueGenderEnsembleTest {
             facialHairScore = 0f,
             childScore = 0.85f
         )
-        assertTrue(childReport.isJuvenileCautious)
-        assertEquals(DetectedGender.UNKNOWN, childReport.predictedGender)
+        assertFalse(childReport.isJuvenileCautious)
+        assertEquals(DetectedGender.FEMALE, childReport.predictedGender)
 
         val adultAlpha = FocusedGenderBlurEngine.resolveAdaptiveEmaAlpha(0.38f, 0.16f, 0f, false, isJuvenile = false)
         val childAlpha = FocusedGenderBlurEngine.resolveAdaptiveEmaAlpha(0.38f, 0.16f, 0f, false, isJuvenile = true)
-        assertTrue(childAlpha < adultAlpha)
+        assertEquals(adultAlpha, childAlpha, 0.0001f)
 
-        val engine = FocusedGenderBlurEngine(context = null, genderClassifier = null, ownsClassifier = false, requiredConfirmFrames = 1)
+        val engine = FocusedGenderBlurEngine(context = null, genderClassifier = null, ownsClassifier = false)
         val juvenileVote = engine.updateTrackGender(
             trackingId = 55,
             rawFemaleProb = 0.70f,
@@ -174,7 +173,7 @@ class MultiCueGenderEnsembleTest {
             childScore = 0.85f,
             nowMs = 1_000L
         )
-        assertFalse(juvenileVote.isConfirmed)
-        assertEquals(DetectedGender.UNKNOWN, juvenileVote.gender)
+        assertTrue(juvenileVote.isConfirmed)
+        assertEquals(DetectedGender.FEMALE, juvenileVote.gender)
     }
 }

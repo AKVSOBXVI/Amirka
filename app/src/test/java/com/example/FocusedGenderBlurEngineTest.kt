@@ -94,35 +94,28 @@ class FocusedGenderBlurEngineTest {
     }
 
     @Test
-    fun `EMA stability and anti-flip hysteresis prevent single-frame reversal while respecting beard cue`() {
+    fun `default engine decides female vs male immediately without stabilization delay`() {
         val engine = FocusedGenderBlurEngine(
             context = null,
             genderClassifier = null,
-            ownsClassifier = false,
-            requiredConfirmFrames = 2,
-            flipConfirmFrames = 3
+            ownsClassifier = false
         )
 
         val f1 = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.70f, beardMustacheScore = 0f, nowMs = 1_000L)
-        assertFalse(f1.isConfirmed)
-        val f2 = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.72f, beardMustacheScore = 0f, nowMs = 1_030L)
-        assertTrue(f2.isConfirmed)
-        assertEquals(DetectedGender.FEMALE, f2.gender)
+        assertTrue(f1.isConfirmed)
+        assertEquals(DetectedGender.FEMALE, f1.gender)
 
-        val noisy = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.22f, beardMustacheScore = 0f, nowMs = 1_060L)
-        assertTrue(noisy.flipBlockedByHysteresis)
-        assertEquals(DetectedGender.FEMALE, noisy.gender)
+        val mFlip = engine.updateTrackGender(trackingId = 10, rawFemaleProb = 0.22f, beardMustacheScore = 0f, nowMs = 1_030L)
+        assertFalse(mFlip.flipBlockedByHysteresis)
+        assertEquals(DetectedGender.MALE, mFlip.gender)
 
         val m1 = engine.updateTrackGender(trackingId = 20, rawFemaleProb = 0.16f, beardMustacheScore = 0f, nowMs = 1_000L)
         assertTrue(m1.isConfirmed)
         assertEquals(DetectedGender.MALE, m1.gender)
 
-        val bm = engine.updateTrackGender(trackingId = 30, rawFemaleProb = 0.58f, beardMustacheScore = 0.55f, nowMs = 1_000L)
+        val bm = engine.updateTrackGender(trackingId = 30, rawFemaleProb = 0.48f, beardMustacheScore = 0.55f, nowMs = 1_000L)
         assertTrue(bm.isConfirmed)
         assertEquals(DetectedGender.MALE, bm.gender)
-        val bmFlicker = engine.updateTrackGender(trackingId = 30, rawFemaleProb = 0.70f, beardMustacheScore = 0.55f, nowMs = 1_030L)
-        assertEquals(DetectedGender.MALE, bmFlicker.gender)
-        assertTrue(bmFlicker.flipBlockedByHysteresis)
     }
 
     @Test
