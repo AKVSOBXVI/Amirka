@@ -10,10 +10,6 @@ import kotlin.math.max
 /**
  * Probabilistic structural facial & body-proportion cues extracted from ML Kit landmarks,
  * contours, and optional pose measurements.
- *
- * CRITICAL: NO single trait in this structure is ever decisive on its own.
- * [FacialAppearanceAnalyzer] combines co-occurring proportional cues with strict per-cue caps,
- * child caution, sharp-angle damping, and side-shadow suppression.
  */
 data class FacialStructureCues(
     val faceAspectRatio: Float?,
@@ -30,9 +26,6 @@ data class FacialStructureCues(
     val waistToHipRatio: Float? = null
 )
 
-/**
- * Result of scoring the co-occurring female vs male proportional ensemble.
- */
 data class EnsembleCueEvaluation(
     val femaleCueCount: Int,
     val maleCueCount: Int,
@@ -44,9 +37,6 @@ data class EnsembleCueEvaluation(
     val coOccurrenceConfirmed: Boolean
 )
 
-/**
- * Honest probabilistic result from [FacialAppearanceAnalyzer].
- */
 data class FacialAppearanceReport(
     val predictedGender: DetectedGender,
     val femaleProbability: Float,
@@ -82,36 +72,109 @@ data class FacialAppearanceReport(
     }
 }
 
+enum class ActiveBlurLayer {
+    LAYER_A,
+    LAYER_B
+}
+
+data class DualLayerFrame(
+    val trackId: String,
+    val unifiedBounds: RectF,
+    val layerAAlpha: Float,
+    val layerBAlpha: Float,
+    val frontLayer: ActiveBlurLayer,
+    val isOverrideLingerieBody: Boolean = false
+)
+
 /**
- * On-device probabilistic multi-cue facial & body appearance analyzer.
- *
- * Principles:
- * - Combines the trained quantized LiteRT model (`assets/model_gender_q.tflite`) with
- *   a **co-occurring ensemble** of normalized facial and optional body proportions.
- * - Female-leaning ensemble requires co-occurrence of narrower/curved jaw & chin,
- *   higher/thinner/more arched eyebrows with lighter brow ridge, fuller upper cheeks,
- *   absence of dense facial hair (never decisive alone), and optional narrower shoulders / defined waist.
- * - Male-leaning ensemble requires co-occurrence of wider/squarer jaw & chin,
- *   closer/straighter eyebrows with stronger brow ridge, relatively larger nose/bone frame,
- *   non-shadow verified beard/mustache (excluding side lighting), and optional broader shoulders/chest.
- * - Cautious on children/juveniles, sharp side angles, and harsh/skewed lighting.
+ * Predictive A/B layer coordinator using identical unified bounds for both layers
+ * so Layer B rises just before a drop/frame-budget overrun without visible resize or flicker.
  */
+class PredictiveLayerABCoordinator(
+    private val staleThresholdMs: Long = 45L,
+    private val handoffLeadMs: Long = 12L,
+    private val holdTimeoutMs: Long = 900L
+) {
+    private val lastBounds = RectF()
+    private var hasInitializedBounds = false
+    private var lastGoodTimestampMs = 0L
+    private var lastConfidence = 0f
+    private var frontLayer = ActiveBlurLayer.LAYER_A
+
+    fun step(
+        trackId: String,
+        detectedBounds: RectF?,
+        confidence: Float,
+        nowMs: Long,
+        frameBudgetRemainingMs: Long,
+        isOverrideLingerieBody: Boolean
+    ): DualLayerFrame? {
+        val freshBounds = detectedBounds
+        val hasFreshTarget = freshBounds != null && !freshBounds.isEmpty && confidence >= 0.35f
+
+        if (hasFreshTarget) {
+            lastBounds.set(freshBounds)
+            hasInitializedBounds = true
+            lastGoodTimestampMs = nowMs
+            lastConfidence = confidence
+        } else {
+            if (!hasInitializedBounds) return null
+            val expired = (nowMs - lastGoodTimestampMs) > holdTimeoutMs
+            if (expired && !isOverrideLingerieBody) return null
+        }
+
+        val ageMs = (nowMs - lastGoodTimestampMs).coerceAtLeast(0L)
+        val aboutToStall = !hasFreshTarget ||
+            ageMs >= (staleThresholdMs - handoffLeadMs).coerceAtLeast(0L) ||
+            frameBudgetRemainingMs <= handoffLeadMs ||
+            lastConfidence < 0.52f
+
+        frontLayer = if (aboutToStall) ActiveBlurLayer.LAYER_B else ActiveBlurLayer.LAYER_A
+
+        val unified = RectF(lastBounds)
+        return if (frontLayer == ActiveBlurLayer.LAYER_B) {
+            DualLayerFrame(
+                trackId = trackId,
+                unifiedBounds = unified,
+                layerAAlpha = if (hasFreshTarget) 0.35f else 0f,
+                layerBAlpha = 1f,
+                frontLayer = ActiveBlurLayer.LAYER_B,
+                isOverrideLingerieBody = isOverrideLingerieBody
+            )
+        } else {
+            DualLayerFrame(
+                trackId = trackId,
+                unifiedBounds = unified,
+                layerAAlpha = 1f,
+                layerBAlpha = 0.25f,
+                frontLayer = ActiveBlurLayer.LAYER_A,
+                isOverrideLingerieBody = isOverrideLingerieBody
+            )
+        }
+    }
+
+    fun reset() {
+        lastBounds.setEmpty()
+        hasInitializedBounds = false
+        lastGoodTimestampMs = 0L
+        lastConfidence = 0f
+        frontLayer = ActiveBlurLayer.LAYER_A
+    }
+}
+
 object FacialAppearanceAnalyzer {
 
     const val MODEL_ASSET_LABEL = "litert:model_gender_q.tflite"
     const val MIN_SHARPNESS_FOR_DECISION = 3.5f
-    const val MIN_NORM_FACE_WIDTH_FOR_CERTAINTY = 0.055f
-    const val MAX_YAW_DEG_FOR_DECISION = 36f
+    const val MIN_NORM_FACE_WIDTH_FOR_CERTAINTY = 0.050f
+    const val MAX_YAW_DEG_FOR_DECISION = 38f
     const val SHARP_YAW_DAMP_DEG = 28f
     const val JUVENILE_CAUTION_SCORE = 0.55f
-    const val DECISIVE_FEMALE_THRESHOLD = 0.62f
-    const val DECISIVE_MALE_THRESHOLD = 0.38f
-    const val MAX_STRUCTURE_WEIGHT_ADJUSTMENT = 0.11f
-    const val MAX_FACIAL_HAIR_ADJUSTMENT = 0.14f
+    const val DECISIVE_FEMALE_THRESHOLD = 0.60f
+    const val DECISIVE_MALE_THRESHOLD = 0.40f
+    const val MAX_STRUCTURE_WEIGHT_ADJUSTMENT = 0.18f
+    const val MAX_FACIAL_HAIR_ADJUSTMENT = 0.22f
 
-    /**
-     * Scale-invariant structural ratios extracted from normalized or pixel landmarks & contours.
-     */
     fun extractStructureCues(
         faceBounds: RectF,
         faceContour: List<PointF>,
@@ -204,10 +267,6 @@ object FacialAppearanceAnalyzer {
         )
     }
 
-    /**
-     * Evaluates the combined proportional cue ensemble so NO single trait can flip classification.
-     * Enforces side-lighting shadow exclusion, sharp-angle damping, and juvenile caution.
-     */
     fun evaluateEnsembleCues(
         cues: FacialStructureCues,
         facialHairScore: Float,
@@ -220,34 +279,33 @@ object FacialAppearanceAnalyzer {
         val sharpAngle = abs(yawDeg) >= SHARP_YAW_DAMP_DEG
         val isJuvenile = childScore >= JUVENILE_CAUTION_SCORE
 
-        // Explicitly exclude side-lighting shadows from facial hair cue!
         val verifiedHair = if (harshLight) 0f else facialHairScore.coerceIn(0f, 1f)
-        val lightDamp = if (harshLight) 0.30f else 1.0f
-        val angleDamp = if (sharpAngle) 0.35f else 1.0f
+        val lightDamp = if (harshLight) 0.25f else 1.0f
+        val angleDamp = if (sharpAngle) 0.40f else 1.0f
 
         var femaleCount = 0
         var maleCount = 0
         var femaleSum = 0f
         var maleSum = 0f
 
-        // 1. Jaw & chin proportions (narrower/curved vs wider/straighter/squarer)
         val jaw = cues.jawToFaceWidthRatio
         val chin = cues.chinSharpnessRatio
-        if ((jaw != null && jaw <= 0.75f) || (chin != null && chin <= 0.36f)) {
+        val femaleJaw = (jaw != null && jaw <= 0.75f) || (chin != null && chin <= 0.36f)
+        val maleJaw = (jaw != null && jaw >= 0.86f) || (chin != null && chin >= 0.50f)
+        if (femaleJaw && !maleJaw) {
             femaleCount++
             var w = 0f
-            if (jaw != null && jaw <= 0.75f) w += 0.020f
-            if (chin != null && chin <= 0.36f) w += 0.015f
+            if (jaw != null && jaw <= 0.75f) w += 0.032f
+            if (chin != null && chin <= 0.36f) w += 0.024f
             femaleSum += w * angleDamp
-        } else if ((jaw != null && jaw >= 0.86f) || (chin != null && chin >= 0.50f)) {
+        } else if (maleJaw && !femaleJaw) {
             maleCount++
             var w = 0f
-            if (jaw != null && jaw >= 0.86f) w += 0.020f
-            if (chin != null && chin >= 0.50f) w += 0.015f
+            if (jaw != null && jaw >= 0.86f) w += 0.032f
+            if (chin != null && chin >= 0.50f) w += 0.024f
             maleSum += w * angleDamp
         }
 
-        // 2. Eyebrows + brow-ridge prominence
         val browSpacing = cues.browToEyeSpacingRatio
         val browArch = cues.browArchRatio
         val browThick = cues.browThicknessRatio
@@ -264,76 +322,77 @@ object FacialAppearanceAnalyzer {
             )
         if (femaleBrowMatch && !maleBrowMatch) {
             femaleCount++
-            femaleSum += 0.030f * angleDamp * lightDamp
-        } else if (maleBrowMatch) {
+            femaleSum += 0.045f * angleDamp * lightDamp
+        } else if (maleBrowMatch && !femaleBrowMatch) {
             maleCount++
-            maleSum += 0.030f * angleDamp * lightDamp
+            maleSum += 0.045f * angleDamp * lightDamp
         }
 
-        // 3. Upper cheek fullness vs jaw taper (female) vs larger nose/bone frame (male)
         val cheekFullness = cues.cheekFullnessRatio
         if (cheekFullness != null && cheekFullness >= 1.24f) {
             femaleCount++
-            femaleSum += 0.025f * angleDamp
+            femaleSum += 0.038f * angleDamp
         }
         val noseToFace = cues.noseToFaceRatio
         if (noseToFace != null && noseToFace >= 0.28f) {
             maleCount++
-            maleSum += 0.025f * angleDamp
+            maleSum += 0.038f * angleDamp
         }
 
-        // 4. Body proportions (shoulder-to-hip & waist definition — optional, never decisive alone!)
         val shr = cues.shoulderToHipRatio
         val wth = cues.waistToHipRatio
-        if ((shr != null && shr <= 1.06f) || (wth != null && wth <= 0.78f)) {
+        val femaleBody = (shr != null && shr <= 1.06f) || (wth != null && wth <= 0.78f)
+        val maleBody = shr != null && shr >= 1.22f
+        if (femaleBody && !maleBody) {
             femaleCount++
             var w = 0f
-            if (shr != null && shr <= 1.06f) w += 0.018f
-            if (wth != null && wth <= 0.78f) w += 0.012f
+            if (shr != null && shr <= 1.06f) w += 0.030f
+            if (wth != null && wth <= 0.78f) w += 0.020f
             femaleSum += w
-        } else if (shr != null && shr >= 1.22f) {
+        } else if (maleBody && !femaleBody) {
             maleCount++
-            maleSum += 0.030f
+            maleSum += 0.048f
         }
 
-        // 5. Facial hair (verified NOT shadow).
-        // Absence of dense facial hair ONLY contributes as a small supporting female cue when >= 2
-        // OTHER independent female cues already co-occur (zero female bias on clean-shaven men!).
         val preHairFemaleCount = femaleCount
-        if (verifiedHair >= 0.24f) {
+        val hairWeight = if (verifiedHair >= 0.24f) {
             maleCount++
-            maleSum += (verifiedHair * MAX_FACIAL_HAIR_ADJUSTMENT).coerceIn(0f, MAX_FACIAL_HAIR_ADJUSTMENT)
-        } else if (verifiedHair < 0.16f && preHairFemaleCount >= 2 && maleCount == 0) {
-            femaleCount++
-            femaleSum += 0.015f
+            (verifiedHair * MAX_FACIAL_HAIR_ADJUSTMENT).coerceIn(0f, MAX_FACIAL_HAIR_ADJUSTMENT)
+        } else {
+            if (verifiedHair < 0.16f && preHairFemaleCount >= 2 && maleCount == 0) {
+                femaleCount++
+                femaleSum += 0.022f
+            }
+            0f
         }
 
-        // Strict co-occurrence gate: require >= 2 agreeing cues before applying full ensemble weight!
         val femaleEffective = when {
             preHairFemaleCount >= 2 -> femaleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
-            femaleCount == 1 -> femaleSum * 0.20f
+            femaleCount == 1 -> femaleSum * 0.25f
             else -> 0f
         }
-        val maleNonHairCap = MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FACIAL_HAIR_ADJUSTMENT
-        val maleEffective = when {
-            maleCount >= 2 -> maleSum.coerceAtMost(maleNonHairCap)
-            verifiedHair >= 0.34f -> maleSum.coerceAtMost(MAX_FACIAL_HAIR_ADJUSTMENT)
-            maleCount == 1 -> maleSum * 0.20f
+        val maleStructureEffective = when {
+            maleCount >= 2 -> maleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
+            maleCount == 1 -> maleSum * 0.25f
             else -> 0f
         }
+        val maleEffective = (maleStructureEffective + hairWeight)
+            .coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FACIAL_HAIR_ADJUSTMENT)
 
         var netDelta = femaleEffective - maleEffective
-        // Juvenile caution: drastically damp gendered structural/body deltas on children.
         if (isJuvenile) {
             netDelta *= 0.15f
         }
-        netDelta = netDelta.coerceIn(-maleNonHairCap, MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
+        netDelta = netDelta.coerceIn(
+            -(MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FACIAL_HAIR_ADJUSTMENT),
+            MAX_STRUCTURE_WEIGHT_ADJUSTMENT
+        )
 
         return EnsembleCueEvaluation(
             femaleCueCount = femaleCount,
             maleCueCount = maleCount,
             femaleWeightSum = femaleSum,
-            maleWeightSum = maleSum,
+            maleWeightSum = maleSum + hairWeight,
             netProbabilityDelta = netDelta,
             verifiedFacialHairScore = verifiedHair,
             isJuvenileCautious = isJuvenile,
@@ -341,10 +400,6 @@ object FacialAppearanceAnalyzer {
         )
     }
 
-    /**
-     * Fuses the trained LiteRT model probability with the co-occurring multi-cue ensemble
-     * while enforcing caution on children, sharp side angles, harsh lighting, and tiny/blurry faces.
-     */
     fun analyze(
         modelFemaleProbability: Float?,
         hasModelScore: Boolean,
@@ -368,26 +423,13 @@ object FacialAppearanceAnalyzer {
         )
         val clampedHair = ensemble.verifiedFacialHairScore
 
-        if (!hasModelScore || modelFemaleProbability == null) {
-            reasons.add("model_score_unavailable")
-        }
-        if (sharpnessScore < MIN_SHARPNESS_FOR_DECISION) {
-            reasons.add("image_blurry_or_low_detail")
-        }
-        if (faceNormWidth < MIN_NORM_FACE_WIDTH_FOR_CERTAINTY) {
-            reasons.add("face_too_distant_or_small")
-        }
-        if (abs(yawDeg) > MAX_YAW_DEG_FOR_DECISION) {
-            reasons.add("extreme_head_yaw")
-        }
-        if (lightingSkewed || shadowLikely) {
-            reasons.add("skewed_lighting")
-        }
-        if (ensemble.isJuvenileCautious) {
-            reasons.add("juvenile_caution")
-        }
+        if (!hasModelScore || modelFemaleProbability == null) reasons.add("model_score_unavailable")
+        if (sharpnessScore < MIN_SHARPNESS_FOR_DECISION) reasons.add("image_blurry_or_low_detail")
+        if (faceNormWidth < MIN_NORM_FACE_WIDTH_FOR_CERTAINTY) reasons.add("face_too_distant_or_small")
+        if (abs(yawDeg) > MAX_YAW_DEG_FOR_DECISION) reasons.add("extreme_head_yaw")
+        if (lightingSkewed || shadowLikely) reasons.add("skewed_lighting")
+        if (ensemble.isJuvenileCautious) reasons.add("juvenile_caution")
 
-        // Start from real trained model probability (neutral 0.50 if unavailable — zero bias).
         val baseFemale = if (hasModelScore && modelFemaleProbability != null) {
             modelFemaleProbability.coerceIn(0f, 1f)
         } else {
