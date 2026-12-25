@@ -34,7 +34,41 @@ data class EnsembleCueEvaluation(
     val netProbabilityDelta: Float,
     val verifiedFacialHairScore: Float,
     val isJuvenileCautious: Boolean,
-    val coOccurrenceConfirmed: Boolean
+    val coOccurrenceConfirmed: Boolean,
+    val maleProfileMatched: Boolean = false,
+    val femaleProfileMatched: Boolean = false,
+    val profileMatch: String = "NEUTRAL_PROFILE"
+)
+
+data class MaleStructuralProfile(
+    val name: String = "MALE_PROFILE",
+    val jawMinWidthRatio: Float = 0.86f,
+    val chinMinBroadnessRatio: Float = 0.50f,
+    val browMaxEyeSpacingRatio: Float = 0.068f,
+    val browMaxArchRatio: Float = 0.06f,
+    val browRidgeMinProminence: Float = 0.58f,
+    val cheekMaxFullnessRatio: Float = 1.11f,
+    val noseMinFaceRatio: Float = 0.27f,
+    val shoulderToHipMinRatio: Float = 1.22f,
+    val verifiedFacialHairMinScore: Float = 0.22f,
+    val verifiedFacialHairHardBlockScore: Float = 0.30f,
+    val minCoOccurringCues: Int = 2
+)
+
+data class FemaleStructuralProfile(
+    val name: String = "FEMALE_PROFILE",
+    val jawMaxWidthRatio: Float = 0.75f,
+    val chinMaxSharpnessRatio: Float = 0.36f,
+    val browMinEyeSpacingRatio: Float = 0.100f,
+    val browMinArchRatio: Float = 0.11f,
+    val browMaxThicknessRatio: Float = 0.045f,
+    val browRidgeMaxProminence: Float = 0.45f,
+    val cheekMinFullnessRatio: Float = 1.22f,
+    val noseMaxFaceRatio: Float = 0.21f,
+    val shoulderToHipMaxRatio: Float = 1.06f,
+    val waistToHipMaxRatio: Float = 0.78f,
+    val absentFacialHairMaxScore: Float = 0.14f,
+    val minCoOccurringCues: Int = 2
 )
 
 data class ModelOutputOrientationCheck(
@@ -62,7 +96,10 @@ data class FacialAppearanceReport(
     val isJuvenileCautious: Boolean = false,
     val ensembleAdjustment: Float = 0f,
     val decisionReason: String = "ensemble_undetermined",
-    val orientationCheck: ModelOutputOrientationCheck? = null
+    val orientationCheck: ModelOutputOrientationCheck? = null,
+    val profileMatch: String = "NEUTRAL_PROFILE",
+    val maleProfileMatched: Boolean = false,
+    val femaleProfileMatched: Boolean = false
 ) {
     /**
      * Strict filter policy:
@@ -212,6 +249,9 @@ class PredictiveLayerABCoordinator(
 }
 
 object FacialAppearanceAnalyzer {
+
+    val MALE_PROFILE = MaleStructuralProfile()
+    val FEMALE_PROFILE = FemaleStructuralProfile()
 
     const val MODEL_ASSET_LABEL = "litert:model_gender_q.tflite"
     const val MIN_SHARPNESS_FOR_DECISION = 3.5f
@@ -377,19 +417,21 @@ object FacialAppearanceAnalyzer {
 
         val jaw = cues.jawToFaceWidthRatio
         val chin = cues.chinSharpnessRatio
-        val femaleJaw = (jaw != null && jaw <= 0.75f) || (chin != null && chin <= 0.36f)
-        val maleJaw = (jaw != null && jaw >= 0.86f) || (chin != null && chin >= 0.50f)
+        val femaleJaw = (jaw != null && jaw <= FEMALE_PROFILE.jawMaxWidthRatio) ||
+            (chin != null && chin <= FEMALE_PROFILE.chinMaxSharpnessRatio)
+        val maleJaw = (jaw != null && jaw >= MALE_PROFILE.jawMinWidthRatio) ||
+            (chin != null && chin >= MALE_PROFILE.chinMinBroadnessRatio)
         if (femaleJaw && !maleJaw) {
             femaleCount++
             var w = 0f
-            if (jaw != null && jaw <= 0.75f) w += 0.032f
-            if (chin != null && chin <= 0.36f) w += 0.024f
+            if (jaw != null && jaw <= FEMALE_PROFILE.jawMaxWidthRatio) w += 0.032f
+            if (chin != null && chin <= FEMALE_PROFILE.chinMaxSharpnessRatio) w += 0.024f
             femaleSum += w * angleDamp
         } else if (maleJaw && !femaleJaw) {
             maleCount++
             var w = 0f
-            if (jaw != null && jaw >= 0.86f) w += 0.032f
-            if (chin != null && chin >= 0.50f) w += 0.024f
+            if (jaw != null && jaw >= MALE_PROFILE.jawMinWidthRatio) w += 0.032f
+            if (chin != null && chin >= MALE_PROFILE.chinMinBroadnessRatio) w += 0.024f
             maleSum += w * angleDamp
         }
 
@@ -398,14 +440,14 @@ object FacialAppearanceAnalyzer {
         val browThick = cues.browThicknessRatio
         val browRidge = cues.browRidgeProminenceHint
         val femaleBrowMatch = (
-            (browSpacing != null && browSpacing >= 0.100f) ||
-                (browArch != null && browArch >= 0.11f) ||
-                (browThick != null && browThick <= 0.045f)
-            ) && (browRidge == null || browRidge < 0.45f)
+            (browSpacing != null && browSpacing >= FEMALE_PROFILE.browMinEyeSpacingRatio) ||
+                (browArch != null && browArch >= FEMALE_PROFILE.browMinArchRatio) ||
+                (browThick != null && browThick <= FEMALE_PROFILE.browMaxThicknessRatio)
+            ) && (browRidge == null || browRidge < FEMALE_PROFILE.browRidgeMaxProminence)
         val maleBrowMatch = (
-            (browSpacing != null && browSpacing <= 0.068f) ||
-                (browArch != null && browArch <= 0.06f) ||
-                (browRidge != null && browRidge >= 0.58f)
+            (browSpacing != null && browSpacing <= MALE_PROFILE.browMaxEyeSpacingRatio) ||
+                (browArch != null && browArch <= MALE_PROFILE.browMaxArchRatio) ||
+                (browRidge != null && browRidge >= MALE_PROFILE.browRidgeMinProminence && !harshLight)
             )
         if (femaleBrowMatch && !maleBrowMatch) {
             femaleCount++
@@ -416,32 +458,33 @@ object FacialAppearanceAnalyzer {
         }
 
         val cheekFullness = cues.cheekFullnessRatio
-        if (cheekFullness != null && cheekFullness >= 1.22f) {
+        if (cheekFullness != null && cheekFullness >= FEMALE_PROFILE.cheekMinFullnessRatio) {
             femaleCount++
             femaleSum += 0.040f * angleDamp
-        } else if (cheekFullness != null && cheekFullness <= 1.11f) {
+        } else if (cheekFullness != null && cheekFullness <= MALE_PROFILE.cheekMaxFullnessRatio) {
             maleCount++
             maleSum += 0.036f * angleDamp
         }
 
         val noseToFace = cues.noseToFaceRatio
-        if (noseToFace != null && noseToFace >= 0.27f) {
+        if (noseToFace != null && noseToFace >= MALE_PROFILE.noseMinFaceRatio) {
             maleCount++
             maleSum += 0.040f * angleDamp
-        } else if (noseToFace != null && noseToFace <= 0.21f) {
+        } else if (noseToFace != null && noseToFace <= FEMALE_PROFILE.noseMaxFaceRatio) {
             femaleCount++
             femaleSum += 0.032f * angleDamp
         }
 
         val shr = cues.shoulderToHipRatio
         val wth = cues.waistToHipRatio
-        val femaleBody = (shr != null && shr <= 1.06f) || (wth != null && wth <= 0.78f)
-        val maleBody = shr != null && shr >= 1.22f
+        val femaleBody = (shr != null && shr <= FEMALE_PROFILE.shoulderToHipMaxRatio) ||
+            (wth != null && wth <= FEMALE_PROFILE.waistToHipMaxRatio)
+        val maleBody = shr != null && shr >= MALE_PROFILE.shoulderToHipMinRatio
         if (femaleBody && !maleBody) {
             femaleCount++
             var w = 0f
-            if (shr != null && shr <= 1.06f) w += 0.034f
-            if (wth != null && wth <= 0.78f) w += 0.022f
+            if (shr != null && shr <= FEMALE_PROFILE.shoulderToHipMaxRatio) w += 0.034f
+            if (wth != null && wth <= FEMALE_PROFILE.waistToHipMaxRatio) w += 0.022f
             femaleSum += w
         } else if (maleBody && !femaleBody) {
             maleCount++
@@ -449,11 +492,14 @@ object FacialAppearanceAnalyzer {
         }
 
         val preHairFemaleCount = femaleCount
-        val hairWeight = if (verifiedHair >= 0.22f) {
+        val hairWeight = if (verifiedHair >= MALE_PROFILE.verifiedFacialHairMinScore) {
             maleCount++
             (verifiedHair * MAX_FACIAL_HAIR_ADJUSTMENT).coerceIn(0f, MAX_FACIAL_HAIR_ADJUSTMENT)
         } else {
-            if (verifiedHair < 0.14f && preHairFemaleCount >= 2 && maleCount == 0) {
+            if (verifiedHair < FEMALE_PROFILE.absentFacialHairMaxScore &&
+                preHairFemaleCount >= FEMALE_PROFILE.minCoOccurringCues &&
+                maleCount == 0
+            ) {
                 femaleCount++
                 femaleSum += 0.022f
             }
@@ -461,12 +507,12 @@ object FacialAppearanceAnalyzer {
         }
 
         val femaleEffective = when {
-            preHairFemaleCount >= 2 -> femaleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
+            preHairFemaleCount >= FEMALE_PROFILE.minCoOccurringCues -> femaleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
             femaleCount == 1 -> femaleSum * 0.20f
             else -> 0f
         }
         val maleStructureEffective = when {
-            maleCount >= 2 -> maleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
+            maleCount >= MALE_PROFILE.minCoOccurringCues -> maleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
             maleCount == 1 -> maleSum * 0.20f
             else -> 0f
         }
@@ -482,6 +528,22 @@ object FacialAppearanceAnalyzer {
             MAX_STRUCTURE_WEIGHT_ADJUSTMENT
         )
 
+        val maleProfileMatched = !isJuvenile && (
+            verifiedHair >= MALE_PROFILE.verifiedFacialHairHardBlockScore ||
+                (maleCount >= MALE_PROFILE.minCoOccurringCues && maleCount > preHairFemaleCount)
+            )
+        val femaleProfileMatched = !isJuvenile &&
+            !maleProfileMatched &&
+            verifiedHair < MALE_PROFILE.verifiedFacialHairHardBlockScore &&
+            preHairFemaleCount >= FEMALE_PROFILE.minCoOccurringCues &&
+            femaleCount > maleCount
+
+        val profileLabel = when {
+            maleProfileMatched -> MALE_PROFILE.name
+            femaleProfileMatched -> FEMALE_PROFILE.name
+            else -> "NEUTRAL_PROFILE"
+        }
+
         return EnsembleCueEvaluation(
             femaleCueCount = femaleCount,
             maleCueCount = maleCount,
@@ -490,7 +552,11 @@ object FacialAppearanceAnalyzer {
             netProbabilityDelta = netDelta,
             verifiedFacialHairScore = verifiedHair,
             isJuvenileCautious = isJuvenile,
-            coOccurrenceConfirmed = preHairFemaleCount >= 2 || maleCount >= 2
+            coOccurrenceConfirmed = preHairFemaleCount >= FEMALE_PROFILE.minCoOccurringCues ||
+                maleCount >= MALE_PROFILE.minCoOccurringCues,
+            maleProfileMatched = maleProfileMatched,
+            femaleProfileMatched = femaleProfileMatched,
+            profileMatch = profileLabel
         )
     }
 
@@ -600,7 +666,10 @@ object FacialAppearanceAnalyzer {
             isJuvenileCautious = ensemble.isJuvenileCautious,
             ensembleAdjustment = ensemble.netProbabilityDelta,
             decisionReason = reason,
-            orientationCheck = orientationCheck
+            orientationCheck = orientationCheck,
+            profileMatch = ensemble.profileMatch,
+            maleProfileMatched = ensemble.maleProfileMatched,
+            femaleProfileMatched = ensemble.femaleProfileMatched
         )
     }
 

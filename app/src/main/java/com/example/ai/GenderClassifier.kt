@@ -20,6 +20,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -265,6 +266,21 @@ data class GenderPrediction(
         )
 }
 
+enum class InputNormalizationMode {
+    ZERO_TO_ONE,
+    MINUS_ONE_TO_ONE
+}
+
+data class GenderModelCalibration(
+    val inputSize: Int = 128,
+    val normalization: InputNormalizationMode = InputNormalizationMode.ZERO_TO_ONE,
+    val temperature: Float = 1.0f,
+    val maleIndex: Int = LiteRtGenderClassifier.MALE_OUTPUT_INDEX,
+    val femaleIndex: Int = LiteRtGenderClassifier.FEMALE_OUTPUT_INDEX,
+    val femaleDecisionThreshold: Float = 0.56f,
+    val channelOrder: String = "RGB"
+)
+
 interface GenderClassifier : AutoCloseable {
     override fun close() {}
     suspend fun warmUp() {}
@@ -288,13 +304,24 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     @Volatile
     var activeAcceleratorName: String = "UNINITIALIZED"
         private set
+    @Volatile
+    var activeCalibration: GenderModelCalibration = GenderModelCalibration()
+        private set
 
-    private val pixelBuffer = IntArray(INPUT_WIDTH * INPUT_HEIGHT)
-    private val floatInput = FloatArray(INPUT_ELEMS)
-    private val reusableInputBitmap = Bitmap.createBitmap(INPUT_WIDTH, INPUT_HEIGHT, Bitmap.Config.ARGB_8888)
-    private val reusableCanvas = Canvas(reusableInputBitmap)
+    private var activeInputSize: Int = DEFAULT_INPUT_SIZE
+    private var pixelBuffer = IntArray(DEFAULT_INPUT_SIZE * DEFAULT_INPUT_SIZE)
+    private var floatInput = FloatArray(DEFAULT_INPUT_SIZE * DEFAULT_INPUT_SIZE * 3)
+    private var reusableInputBitmap = Bitmap.createBitmap(DEFAULT_INPUT_SIZE, DEFAULT_INPUT_SIZE, Bitmap.Config.ARGB_8888)
+    private var reusableCanvas = Canvas(reusableInputBitmap)
     private val resizePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val dstRect = Rect(0, 0, INPUT_WIDTH, INPUT_HEIGHT)
+    private var dstRect = Rect(0, 0, DEFAULT_INPUT_SIZE, DEFAULT_INPUT_SIZE)
+    private var activeNormLut: FloatArray = BYTE_TO_NORM_0_1
+    private val detail128Buffer = IntArray(DETAIL_ANALYSIS_SIZE * DETAIL_ANALYSIS_SIZE)
+    private val detail128Bitmap by lazy {
+        Bitmap.createBitmap(DETAIL_ANALYSIS_SIZE, DETAIL_ANALYSIS_SIZE, Bitmap.Config.ARGB_8888)
+    }
+    private val detail128Canvas by lazy { Canvas(detail128Bitmap) }
+    private val detail128Rect = Rect(0, 0, DETAIL_ANALYSIS_SIZE, DETAIL_ANALYSIS_SIZE)
 
     override suspend fun warmUp() {
         withContext(litertDispatcher) {
@@ -319,7 +346,23 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
             try {
                 preprocessFaceBitmap(faceCrop, floatInput)
-                val detailReport = FacialDetailAnalyzer.analyze128x128Pixels(pixelBuffer)
+                val detailPixels = if (activeInputSize == DETAIL_ANALYSIS_SIZE) {
+                    pixelBuffer
+                } else {
+                    detail128Canvas.drawColor(Color.rgb(128, 128, 128))
+                    detail128Canvas.drawBitmap(faceCrop, null, detail128Rect, resizePaint)
+                    detail128Bitmap.getPixels(
+                        detail128Buffer,
+                        0,
+                        DETAIL_ANALYSIS_SIZE,
+                        0,
+                        0,
+                        DETAIL_ANALYSIS_SIZE,
+                        DETAIL_ANALYSIS_SIZE
+                    )
+                    detail128Buffer
+                }
+                val detailReport = FacialDetailAnalyzer.analyze128x128Pixels(detailPixels)
                 var femaleProb = runInferenceForProb(model, floatInput) ?: return@withContext GenderPrediction(
                     DetectedGender.UNKNOWN,
                     0.5f,
@@ -392,12 +435,19 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         inputs[0].writeFloat(inputData)
         model.run(inputs, outputs)
         val rawScores = outputs[0].readFloat()
-        return normalizeTwoClassOutput(rawScores)?.second
+        val cal = activeCalibration
+        return applyTemperatureScaling(
+            rawScores = rawScores,
+            temperature = cal.temperature,
+            maleIndex = cal.maleIndex,
+            femaleIndex = cal.femaleIndex
+        )?.second
     }
 
     private fun initModelOnExecutor() {
         initAttempted = true
         try {
+            loadOptionalCalibrationAsset()
             val modelFile = stageModelAsset(appContext, MODEL_ASSET_NAME, MODEL_VERSION)
             val env = sharedEnvironment ?: Environment.create().also { sharedEnvironment = it }
 
@@ -455,7 +505,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
             inputs += model.createInputBuffers()
             outputs += model.createOutputBuffers()
             if (inputs.isNotEmpty() && outputs.isNotEmpty()) {
-                inputs[0].writeFloat(FloatArray(INPUT_ELEMS))
+                inputs[0].writeFloat(FloatArray(activeInputSize * activeInputSize * 3))
                 model.run(inputs, outputs)
                 outputs[0].readFloat()
             }
@@ -466,64 +516,92 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         }
     }
 
+    private fun loadOptionalCalibrationAsset() {
+        val parsed = runCatching {
+            appContext.assets.open(CALIBRATION_ASSET_NAME).bufferedReader().use { it.readText() }
+        }.getOrNull()?.let { parseCalibrationJson(it) } ?: return
+        activeCalibration = parsed
+        activeNormLut = when (parsed.normalization) {
+            InputNormalizationMode.ZERO_TO_ONE -> BYTE_TO_NORM_0_1
+            InputNormalizationMode.MINUS_ONE_TO_ONE -> BYTE_TO_NORM_M1_1
+        }
+        if (parsed.inputSize != activeInputSize) {
+            val prev = reusableInputBitmap
+            activeInputSize = parsed.inputSize
+            pixelBuffer = IntArray(activeInputSize * activeInputSize)
+            floatInput = FloatArray(activeInputSize * activeInputSize * 3)
+            reusableInputBitmap = Bitmap.createBitmap(activeInputSize, activeInputSize, Bitmap.Config.ARGB_8888)
+            reusableCanvas = Canvas(reusableInputBitmap)
+            dstRect = Rect(0, 0, activeInputSize, activeInputSize)
+            if (!prev.isRecycled) prev.recycle()
+        }
+    }
+
     private fun preprocessFaceBitmap(source: Bitmap, out: FloatArray) {
         reusableCanvas.drawColor(Color.rgb(128, 128, 128))
         reusableCanvas.drawBitmap(source, null, dstRect, resizePaint)
-        reusableInputBitmap.getPixels(pixelBuffer, 0, INPUT_WIDTH, 0, 0, INPUT_WIDTH, INPUT_HEIGHT)
+        reusableInputBitmap.getPixels(pixelBuffer, 0, activeInputSize, 0, 0, activeInputSize, activeInputSize)
+        val lut = activeNormLut
         var outIdx = 0
         for (i in pixelBuffer.indices) {
             val p = pixelBuffer[i]
-            out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-            out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-            out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+            out[outIdx++] = lut[(p ushr 16) and 0xFF]
+            out[outIdx++] = lut[(p ushr 8) and 0xFF]
+            out[outIdx++] = lut[p and 0xFF]
         }
     }
 
     private fun fillMirroredFromPixelBuffer(out: FloatArray) {
+        val lut = activeNormLut
+        val size = activeInputSize
         var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val rowStart = y * INPUT_WIDTH
-            for (x in INPUT_WIDTH - 1 downTo 0) {
+        for (y in 0 until size) {
+            val rowStart = y * size
+            for (x in size - 1 downTo 0) {
                 val p = pixelBuffer[rowStart + x]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+                out[outIdx++] = lut[(p ushr 16) and 0xFF]
+                out[outIdx++] = lut[(p ushr 8) and 0xFF]
+                out[outIdx++] = lut[p and 0xFF]
             }
         }
     }
 
     private fun fillCenterZoomFromPixelBuffer(out: FloatArray) {
-        val minCoord = 0.13f * (INPUT_WIDTH - 1)
-        val span = 0.74f * (INPUT_WIDTH - 1)
-        val step = span / (INPUT_WIDTH - 1)
+        val lut = activeNormLut
+        val size = activeInputSize
+        val minCoord = 0.13f * (size - 1)
+        val span = 0.74f * (size - 1)
+        val step = span / (size - 1)
         var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
-            val rowStart = srcY * INPUT_WIDTH
-            for (x in 0 until INPUT_WIDTH) {
-                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
+        for (y in 0 until size) {
+            val srcY = (minCoord + y * step).toInt().coerceIn(0, size - 1)
+            val rowStart = srcY * size
+            for (x in 0 until size) {
+                val srcX = (minCoord + x * step).toInt().coerceIn(0, size - 1)
                 val p = pixelBuffer[rowStart + srcX]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+                out[outIdx++] = lut[(p ushr 16) and 0xFF]
+                out[outIdx++] = lut[(p ushr 8) and 0xFF]
+                out[outIdx++] = lut[p and 0xFF]
             }
         }
     }
 
     private fun fillMirroredCenterZoomFromPixelBuffer(out: FloatArray) {
-        val minCoord = 0.13f * (INPUT_WIDTH - 1)
-        val span = 0.74f * (INPUT_WIDTH - 1)
-        val step = span / (INPUT_WIDTH - 1)
+        val lut = activeNormLut
+        val size = activeInputSize
+        val minCoord = 0.13f * (size - 1)
+        val span = 0.74f * (size - 1)
+        val step = span / (size - 1)
         var outIdx = 0
-        for (y in 0 until INPUT_HEIGHT) {
-            val srcY = (minCoord + y * step).toInt().coerceIn(0, INPUT_HEIGHT - 1)
-            val rowStart = srcY * INPUT_WIDTH
-            for (x in INPUT_WIDTH - 1 downTo 0) {
-                val srcX = (minCoord + x * step).toInt().coerceIn(0, INPUT_WIDTH - 1)
+        for (y in 0 until size) {
+            val srcY = (minCoord + y * step).toInt().coerceIn(0, size - 1)
+            val rowStart = srcY * size
+            for (x in size - 1 downTo 0) {
+                val srcX = (minCoord + x * step).toInt().coerceIn(0, size - 1)
                 val p = pixelBuffer[rowStart + srcX]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 16) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[(p ushr 8) and 0xFF]
-                out[outIdx++] = BYTE_TO_NORM[p and 0xFF]
+                out[outIdx++] = lut[(p ushr 16) and 0xFF]
+                out[outIdx++] = lut[(p ushr 8) and 0xFF]
+                out[outIdx++] = lut[p and 0xFF]
             }
         }
     }
@@ -570,34 +648,81 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
 
     companion object {
         private const val MODEL_ASSET_NAME = "model_gender_q.tflite"
+        private const val CALIBRATION_ASSET_NAME = "model_gender_calibration.json"
         private const val MODEL_VERSION = "v1"
+        private const val DEFAULT_INPUT_SIZE = 128
+        private const val DETAIL_ANALYSIS_SIZE = 128
         const val MALE_OUTPUT_INDEX = 0
         const val FEMALE_OUTPUT_INDEX = 1
+
+        fun normalizeChannel(value: Int, mode: InputNormalizationMode): Float {
+            val v = value.coerceIn(0, 255)
+            return when (mode) {
+                InputNormalizationMode.ZERO_TO_ONE -> v / 255f
+                InputNormalizationMode.MINUS_ONE_TO_ONE -> (v / 127.5f) - 1f
+            }
+        }
 
         /**
          * Normalizes raw 2-class output logits/probabilities from `model_gender_q.tflite`
          * (`index 0 = male`, `index 1 = female`). Returns `(maleProb, femaleProb)` guaranteed
          * to sum to `1.0f` without inverting indices.
          */
-        fun normalizeTwoClassOutput(rawScores: FloatArray): Pair<Float, Float>? {
-            if (rawScores.size < 2) return null
-            val rawMale = rawScores[MALE_OUTPUT_INDEX]
-            val rawFemale = rawScores[FEMALE_OUTPUT_INDEX]
-            if (!rawMale.isFinite() || !rawFemale.isFinite()) return null
+        fun normalizeTwoClassOutput(rawScores: FloatArray): Pair<Float, Float>? =
+            applyTemperatureScaling(
+                rawScores = rawScores,
+                temperature = 1.0f,
+                maleIndex = MALE_OUTPUT_INDEX,
+                femaleIndex = FEMALE_OUTPUT_INDEX
+            )
+
+        /**
+         * Applies temperature scaling (`z / T`) to raw 2-class logits/probabilities and returns
+         * normalized `(maleProb, femaleProb)` guaranteed finite and summing to `1.0f`.
+         * For already-normalized probabilities when `T != 1.0f`, transforms via log-probability
+         * before scaling so calibration remains mathematically consistent.
+         */
+        fun applyTemperatureScaling(
+            rawScores: FloatArray,
+            temperature: Float = 1.0f,
+            maleIndex: Int = MALE_OUTPUT_INDEX,
+            femaleIndex: Int = FEMALE_OUTPUT_INDEX
+        ): Pair<Float, Float>? {
+            if (maleIndex == femaleIndex || maleIndex < 0 || femaleIndex < 0) return null
+            val maxIdx = max(maleIndex, femaleIndex)
+            if (rawScores.size <= maxIdx) return null
+            val rawMale = rawScores[maleIndex]
+            val rawFemale = rawScores[femaleIndex]
+            if (!rawMale.isFinite() || !rawFemale.isFinite() || !temperature.isFinite() || temperature <= 0f) {
+                return null
+            }
+            val safeT = temperature.coerceIn(0.1f, 10.0f)
             val rawSum = rawMale + rawFemale
-            return if (
-                rawMale in 0f..1.05f &&
+            val looksLikeProb = rawMale in 0f..1.05f &&
                 rawFemale in 0f..1.05f &&
                 abs(rawSum - 1f) < 0.15f &&
                 rawSum > 1e-5f
-            ) {
+
+            return if (looksLikeProb && abs(safeT - 1.0f) < 0.001f) {
                 val maleProb = (rawMale / rawSum).coerceIn(0f, 1f)
                 val femaleProb = (1f - maleProb).coerceIn(0f, 1f)
                 maleProb to femaleProb
             } else {
-                val m = max(rawMale, rawFemale)
-                val expMale = exp((rawMale - m).toDouble()).toFloat()
-                val expFemale = exp((rawFemale - m).toDouble()).toFloat()
+                val logitMale = if (looksLikeProb) {
+                    kotlin.math.ln((rawMale / rawSum).coerceIn(1e-6f, 1f - 1e-6f))
+                } else {
+                    rawMale
+                }
+                val logitFemale = if (looksLikeProb) {
+                    kotlin.math.ln((rawFemale / rawSum).coerceIn(1e-6f, 1f - 1e-6f))
+                } else {
+                    rawFemale
+                }
+                val scaledMale = logitMale / safeT
+                val scaledFemale = logitFemale / safeT
+                val m = max(scaledMale, scaledFemale)
+                val expMale = exp((scaledMale - m).toDouble()).toFloat()
+                val expFemale = exp((scaledFemale - m).toDouble()).toFloat()
                 val expSum = expMale + expFemale
                 if (expSum > 1e-6f) {
                     val femaleProb = (expFemale / expSum).coerceIn(0f, 1f)
@@ -608,12 +733,44 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
                 }
             }
         }
-        private const val INPUT_WIDTH = 128
-        private const val INPUT_HEIGHT = 128
-        private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3
+
+        /**
+         * Parses optional `assets/model_gender_calibration.json` emitted by `ml/train_gender_litert.py`.
+         * Returns `null` if JSON is malformed or violates RGB / 2-class / dimension contracts.
+         */
+        fun parseCalibrationJson(jsonText: String): GenderModelCalibration? = runCatching {
+            val obj = JSONObject(jsonText)
+            val channelOrder = obj.optString("channelOrder", "RGB").uppercase()
+            if (channelOrder != "RGB") return null
+            val inputSize = obj.optInt("inputSize", DEFAULT_INPUT_SIZE)
+            if (inputSize !in setOf(112, 128, 224)) return null
+            val normRaw = obj.optString("normalization", "zero_to_one").lowercase()
+            val norm = when (normRaw) {
+                "zero_to_one", "0..1" -> InputNormalizationMode.ZERO_TO_ONE
+                "minus_one_to_one", "-1..1" -> InputNormalizationMode.MINUS_ONE_TO_ONE
+                else -> return null
+            }
+            val temperature = obj.optDouble("temperature", 1.0).toFloat()
+            if (!temperature.isFinite() || temperature !in 0.1f..10.0f) return null
+            val maleIndex = obj.optInt("maleIndex", MALE_OUTPUT_INDEX)
+            val femaleIndex = obj.optInt("femaleIndex", FEMALE_OUTPUT_INDEX)
+            if (maleIndex < 0 || femaleIndex < 0 || maleIndex == femaleIndex) return null
+            val threshold = obj.optDouble("femaleDecisionThreshold", 0.56).toFloat().coerceIn(0.45f, 0.85f)
+            GenderModelCalibration(
+                inputSize = inputSize,
+                normalization = norm,
+                temperature = temperature,
+                maleIndex = maleIndex,
+                femaleIndex = femaleIndex,
+                femaleDecisionThreshold = threshold,
+                channelOrder = channelOrder
+            )
+        }.getOrNull()
+
         private const val BORDERLINE_LOW = 0.14f
         private const val BORDERLINE_HIGH = 0.90f
-        private val BYTE_TO_NORM = FloatArray(256) { it / 255f }
+        private val BYTE_TO_NORM_0_1 = FloatArray(256) { it / 255f }
+        private val BYTE_TO_NORM_M1_1 = FloatArray(256) { (it / 127.5f) - 1f }
 
         @Volatile
         private var sharedEnvironment: Environment? = null

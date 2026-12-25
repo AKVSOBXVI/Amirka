@@ -2436,14 +2436,14 @@ object ShieldOverlayRenderer {
         }
 
         val minor = min(safeHw, safeHh)
-        val cr = (minor * 0.44f).coerceAtLeast(2f)
-        val feather = (minor * 0.20f).coerceAtMost(cr * 0.82f).coerceAtLeast(1f)
+        val cr = (minor * 0.50f).coerceAtLeast(2f)
+        val feather = (minor * 0.28f).coerceAtMost(cr * 0.88f).coerceAtLeast(1f)
         val innerW = (safeHw - cr).coerceAtLeast(0f)
         val innerH = (safeHh - cr).coerceAtLeast(0f)
 
-        val solidRatio = ((cr - feather) / cr).coerceIn(0.15f, 0.88f)
-        val mid1 = solidRatio + (1f - solidRatio) * 0.45f
-        val mid2 = solidRatio + (1f - solidRatio) * 0.78f
+        val solidRatio = ((cr - feather) / cr).coerceIn(0.12f, 0.78f)
+        val mid1 = solidRatio + (1f - solidRatio) * 0.42f
+        val mid2 = solidRatio + (1f - solidRatio) * 0.76f
 
         val rad = Math.toRadians(effectiveAngle.toDouble())
         val cosA = abs(cos(rad)).toFloat()
