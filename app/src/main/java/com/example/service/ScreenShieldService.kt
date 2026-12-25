@@ -203,7 +203,7 @@ class ScreenShieldService : Service() {
         maxBlindFollowMs = maxOf(PersonMotionTracker.VIDEO_ANTI_FLICKER_GRACE_MS, currentSettings.effectiveStaleBoxTtlMs)
     )
     private val genderStabilizer = TemporalGenderStabilizer(historySize = 5)
-    private val focusedGenderBlurEngine = FocusedGenderBlurEngine(context = null, genderClassifier = null, ownsClassifier = false)
+    private lateinit var focusedGenderBlurEngine: FocusedGenderBlurEngine
     private val unifiedAuditEngine = UnifiedAuditEngine(
         gracePeriodMs = 2600L,
         motionAlpha = 0.88f,
@@ -371,6 +371,7 @@ class ScreenShieldService : Service() {
         adaptiveController = AdaptiveResolutionController(deviceTier, batterySaverActive = false)
         PersonDetectorEngine.ensureMlKitAccelerationStoreReady(applicationContext)
         detector = PersonDetectorEngine(applicationContext)
+        focusedGenderBlurEngine = detector.focusedGenderBlurEngine
         settingsRepo = SettingsRepository(applicationContext)
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         isScreenInteractive = ForegroundAppWatchdog.isScreenInteractive(applicationContext)
@@ -1723,7 +1724,9 @@ class ScreenShieldService : Service() {
         motionTracker.reset()
         haloTracker.reset()
         genderStabilizer.clear()
-        focusedGenderBlurEngine.reset()
+        if (::focusedGenderBlurEngine.isInitialized) {
+            focusedGenderBlurEngine.reset()
+        }
         blurQualityAuditor.stop()
         aiFaceGuard.stop()
         lastFaceGuardObservations = emptyList()
@@ -3135,7 +3138,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 evicted.recycle()
             }
         }
-        if (activeRectCount == 0 && readySwaps.isEmpty()) return
+        // Zero-void bidirectional A <-> B failover: if an active layer goes stale/fades/recedes,
+        // immediately promote standby or restore last valid backup into the opposite slot.
+        val failoverSwaps = perFaceBuffers.failoverAllDegraded(now)
+        if (activeRectCount == 0 && readySwaps.isEmpty() && failoverSwaps.isEmpty()) return
         val keepAnimating = stepLerpTowardTargets(now, frameTimeNanos)
         invalidate()
         if (keepAnimating || perFaceBuffers.hasAnyPendingReady()) {
@@ -3405,6 +3411,11 @@ private class ShieldOverlayView(context: Context) : View(context) {
                     evicted.recycle()
                 }
                 invalidate()
+            } else {
+                val recovered = perFaceBuffers.failoverFaceIfDegraded(trackId, now, forceDegraded = false)
+                if (recovered?.swapped == true) {
+                    invalidate()
+                }
             }
         } else {
             val swapped = perFaceBuffers.swapAllReady(now)
@@ -3414,7 +3425,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
                     evicted.recycle()
                 }
             }
-            if (swapped.isNotEmpty()) invalidate()
+            val recovered = perFaceBuffers.failoverAllDegraded(now)
+            if (swapped.isNotEmpty() || recovered.isNotEmpty()) invalidate()
         }
     }
 
@@ -3432,7 +3444,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
             bounds.right.coerceIn(0f, 1f),
             bounds.bottom.coerceIn(0f, 1f)
         )
-        if (rect.width() <= 0.005f || rect.height() <= 0.005f) return
+        if (rect.width() < 0.015f || rect.height() < 0.015f) return
 
         val existingIdx = (0 until activeRectCount).firstOrNull { idx ->
             trackIdPool.getOrNull(idx) == tid

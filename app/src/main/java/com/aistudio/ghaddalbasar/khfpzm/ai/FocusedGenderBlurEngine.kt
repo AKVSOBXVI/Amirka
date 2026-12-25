@@ -284,16 +284,21 @@ class FocusedGenderBlurEngine(
             val normContour = extractNormalizedContour(face, sourceW, sourceH)
             val leftEyeNorm = leftEyePx?.let { PointF((it.x / sourceW).coerceIn(0f, 1f), (it.y / sourceH).coerceIn(0f, 1f)) }
             val rightEyeNorm = rightEyePx?.let { PointF((it.x / sourceW).coerceIn(0f, 1f), (it.y / sourceH).coerceIn(0f, 1f)) }
-            val leftBrowNorm = face.getContour(FaceContour.LEFT_EYEBROW_TOP)?.points?.takeIf { it.isNotEmpty() }?.let { pts ->
+            val leftBrowTopNorm = extractNormalizedContourPoints(face, FaceContour.LEFT_EYEBROW_TOP, sourceW, sourceH)
+            val rightBrowTopNorm = extractNormalizedContourPoints(face, FaceContour.RIGHT_EYEBROW_TOP, sourceW, sourceH)
+            val leftBrowBotNorm = extractNormalizedContourPoints(face, FaceContour.LEFT_EYEBROW_BOTTOM, sourceW, sourceH)
+            val rightBrowBotNorm = extractNormalizedContourPoints(face, FaceContour.RIGHT_EYEBROW_BOTTOM, sourceW, sourceH)
+            val noseBottomNorm = extractNormalizedContourPoints(face, FaceContour.NOSE_BOTTOM, sourceW, sourceH)
+            val leftBrowNorm = leftBrowTopNorm.takeIf { it.isNotEmpty() }?.let { pts ->
                 PointF(
-                    (pts.map { it.x }.average().toFloat() / sourceW).coerceIn(0f, 1f),
-                    (pts.map { it.y }.average().toFloat() / sourceH).coerceIn(0f, 1f)
+                    pts.map { it.x }.average().toFloat(),
+                    pts.map { it.y }.average().toFloat()
                 )
             }
-            val rightBrowNorm = face.getContour(FaceContour.RIGHT_EYEBROW_TOP)?.points?.takeIf { it.isNotEmpty() }?.let { pts ->
+            val rightBrowNorm = rightBrowTopNorm.takeIf { it.isNotEmpty() }?.let { pts ->
                 PointF(
-                    (pts.map { it.x }.average().toFloat() / sourceW).coerceIn(0f, 1f),
-                    (pts.map { it.y }.average().toFloat() / sourceH).coerceIn(0f, 1f)
+                    pts.map { it.x }.average().toFloat(),
+                    pts.map { it.y }.average().toFloat()
                 )
             }
             val structureCues = FacialAppearanceAnalyzer.extractStructureCues(
@@ -302,7 +307,12 @@ class FocusedGenderBlurEngine(
                 leftEye = leftEyeNorm,
                 rightEye = rightEyeNorm,
                 leftEyebrowCenter = leftBrowNorm,
-                rightEyebrowCenter = rightBrowNorm
+                rightEyebrowCenter = rightBrowNorm,
+                leftEyebrowTopContour = leftBrowTopNorm,
+                rightEyebrowTopContour = rightBrowTopNorm,
+                leftEyebrowBottomContour = leftBrowBotNorm,
+                rightEyebrowBottomContour = rightBrowBotNorm,
+                noseBottomContour = noseBottomNorm
             )
             val appearanceReport = FacialAppearanceAnalyzer.analyze(
                 modelFemaleProbability = modelFemaleProb,
@@ -316,6 +326,7 @@ class FocusedGenderBlurEngine(
                 yawDeg = yawDeg
             )
             val rawFemaleProb = appearanceReport.femaleProbability
+            val verifiedBeardScore = appearanceReport.facialHairScore
 
             // Multi-cue sensitive-content check (NEVER relies on skin color alone!).
             val bodyNormBounds = estimateBodyNormBoundsFromFace(rawFullFaceNorm)
@@ -361,7 +372,7 @@ class FocusedGenderBlurEngine(
             val classified = updateTrackGender(
                 trackingId = trackingId,
                 rawFemaleProb = rawFemaleProb,
-                beardMustacheScore = beardScore,
+                beardMustacheScore = verifiedBeardScore,
                 faceNormWidth = motion.faceBounds.width(),
                 yawDeg = yawDeg,
                 lightingSkewed = skewedLighting,
@@ -372,7 +383,8 @@ class FocusedGenderBlurEngine(
                 velocityX = motion.vx,
                 velocityY = motion.vy,
                 isStaticFrozen = motion.isStaticFrozen,
-                requestedMode = toBlurMode(blurTarget)
+                requestedMode = toBlurMode(blurTarget),
+                alreadyEnsembleAdjusted = true
             )
 
             val shouldEmit = if (classified.isOverrideLingerieBody) {
@@ -476,6 +488,11 @@ class FocusedGenderBlurEngine(
                 sourceHeightPx = if (sourceHeightPx > 0) sourceHeightPx else 1
             )
             if (fullNorm.width() <= 0f || fullNorm.height() <= 0f) continue
+            if (!region.isRevealingBodyOverride && !region.isFullBodyFallback &&
+                (fullNorm.width() < MIN_NORM_FACE_DIM || fullNorm.height() < MIN_NORM_FACE_DIM)
+            ) {
+                continue
+            }
 
             val tid = resolvePersistentTrackId(
                 incomingId = rawTid,
@@ -506,10 +523,40 @@ class FocusedGenderBlurEngine(
             )
 
             val rollDeg = resolveEyeRollAngleDeg(region.leftEyeCenter, region.rightEyeCenter, region.headEulerAngleZ)
+            val normContourForCues = if (region.faceContour.isNotEmpty() && !alreadyNormalized && sourceWidthPx > 0 && sourceHeightPx > 0) {
+                region.faceContour.map { pt ->
+                    PointF((pt.x / sourceWidthPx.toFloat()).coerceIn(0f, 1f), (pt.y / sourceHeightPx.toFloat()).coerceIn(0f, 1f))
+                }
+            } else {
+                region.faceContour
+            }
+            val cueSourceLeftEye = region.leftEyeCenter?.let { pt ->
+                if (!alreadyNormalized && sourceWidthPx > 0 && sourceHeightPx > 0) {
+                    PointF((pt.x / sourceWidthPx.toFloat()).coerceIn(0f, 1f), (pt.y / sourceHeightPx.toFloat()).coerceIn(0f, 1f))
+                } else pt
+            }
+            val cueSourceRightEye = region.rightEyeCenter?.let { pt ->
+                if (!alreadyNormalized && sourceWidthPx > 0 && sourceHeightPx > 0) {
+                    PointF((pt.x / sourceWidthPx.toFloat()).coerceIn(0f, 1f), (pt.y / sourceHeightPx.toFloat()).coerceIn(0f, 1f))
+                } else pt
+            }
+            val regionCues = FacialAppearanceAnalyzer.extractStructureCues(
+                faceBounds = motion.faceBounds,
+                faceContour = normContourForCues,
+                leftEye = cueSourceLeftEye,
+                rightEye = cueSourceRightEye
+            )
+            val ensemble = FacialAppearanceAnalyzer.evaluateEnsembleCues(
+                cues = regionCues,
+                facialHairScore = region.beardMustacheScore.coerceIn(0f, 1f),
+                yawDeg = region.headEulerAngleY,
+                childScore = region.childScore
+            )
+            val adjustedProb = (region.femaleConfidence.coerceIn(0f, 1f) + ensemble.netProbabilityDelta).coerceIn(0f, 1f)
             val classified = updateTrackGender(
                 trackingId = tid,
-                rawFemaleProb = region.femaleConfidence.coerceIn(0f, 1f),
-                beardMustacheScore = region.beardMustacheScore.coerceIn(0f, 1f),
+                rawFemaleProb = adjustedProb,
+                beardMustacheScore = ensemble.verifiedFacialHairScore,
                 faceNormWidth = motion.faceBounds.width(),
                 yawDeg = region.headEulerAngleY,
                 lightingSkewed = false,
@@ -520,7 +567,9 @@ class FocusedGenderBlurEngine(
                 velocityX = motion.vx,
                 velocityY = motion.vy,
                 isStaticFrozen = motion.isStaticFrozen,
-                requestedMode = defaultMode
+                requestedMode = defaultMode,
+                childScore = region.childScore,
+                alreadyEnsembleAdjusted = true
             )
 
             val shouldEmit = if (classified.isOverrideLingerieBody) {
@@ -605,15 +654,20 @@ class FocusedGenderBlurEngine(
         velocityX: Float = 0f,
         velocityY: Float = 0f,
         isStaticFrozen: Boolean = false,
-        requestedMode: BlurMode = BlurMode.FACE
+        requestedMode: BlurMode = BlurMode.FACE,
+        childScore: Float = 0f,
+        alreadyEnsembleAdjusted: Boolean = false
     ): FocusedClassificationResult {
         val clampedRaw = rawFemaleProb.coerceIn(0f, 1f)
-        val clampedBeard = beardMustacheScore.coerceIn(0f, 1f)
+        // Exclude side-lighting shadows from facial hair cue completely.
+        val clampedBeard = if (lightingSkewed) 0f else beardMustacheScore.coerceIn(0f, 1f)
+        val isJuvenileCautious = childScore >= FacialAppearanceAnalyzer.JUVENILE_CAUTION_SCORE
         val effectiveAlpha = resolveAdaptiveEmaAlpha(
             baseAlpha = baseEmaAlpha,
             faceNormWidth = faceNormWidth,
             yawDeg = yawDeg,
-            lightingSkewed = lightingSkewed
+            lightingSkewed = lightingSkewed,
+            isJuvenile = isJuvenileCautious
         )
 
         val prev = trackStates[trackingId]?.takeIf { (nowMs - it.lastSeenMs) <= trackExpiryMs }
@@ -623,8 +677,9 @@ class FocusedGenderBlurEngine(
             clampedBeard
         }
 
-        // Real facial hair acts only as a bounded supporting male cue; zero beard adds ZERO female bias.
-        val beardAdjustedProb = if (blendedBeard >= BEARD_CUE_MIN_SUPPORT) {
+        // Real non-shadow facial hair acts only as a bounded supporting male cue; zero beard adds ZERO female bias.
+        // Avoid double-subtracting when caller already ran FacialAppearanceAnalyzer.evaluateEnsembleCues.
+        val beardAdjustedProb = if (!alreadyEnsembleAdjusted && !isJuvenileCautious && blendedBeard >= BEARD_CUE_MIN_SUPPORT) {
             (clampedRaw - (blendedBeard * 0.16f).coerceAtMost(0.16f)).coerceIn(0f, 1f)
         } else {
             clampedRaw
@@ -639,10 +694,16 @@ class FocusedGenderBlurEngine(
             ?: estimateBodyNormBoundsFromFace(safeFaceBounds)
 
         if (prev == null) {
-            val frameVote = classifyRawFrameVote(beardAdjustedProb, blendedBeard)
-            val strongInstant = (frameVote == DetectedGender.FEMALE && beardAdjustedProb >= STRONG_FEMALE_INSTANT_THRESHOLD && blendedBeard < BEARD_BLOCK_FEMALE_THRESHOLD) ||
-                (frameVote == DetectedGender.MALE && (beardAdjustedProb <= STRONG_MALE_INSTANT_THRESHOLD || blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD))
-            val confirmed = if (strongInstant || requiredConfirmFrames <= 1) frameVote else DetectedGender.UNKNOWN
+            val frameVote = if (isJuvenileCautious && !overrideLatched && abs(beardAdjustedProb - 0.5f) < 0.40f) {
+                DetectedGender.UNKNOWN
+            } else {
+                classifyRawFrameVote(beardAdjustedProb, blendedBeard)
+            }
+            val strongInstant = !isJuvenileCautious && (
+                (frameVote == DetectedGender.FEMALE && beardAdjustedProb >= STRONG_FEMALE_INSTANT_THRESHOLD && blendedBeard < BEARD_BLOCK_FEMALE_THRESHOLD) ||
+                    (frameVote == DetectedGender.MALE && (beardAdjustedProb <= STRONG_MALE_INSTANT_THRESHOLD || blendedBeard >= BEARD_BLOCK_FEMALE_THRESHOLD))
+                )
+            val confirmed = if (strongInstant || (requiredConfirmFrames <= 1 && !isJuvenileCautious)) frameVote else DetectedGender.UNKNOWN
             val lockedNow = overrideLatched || confirmed != DetectedGender.UNKNOWN
             val nextState = FocusedTrackState(
                 emaFemaleProb = beardAdjustedProb,
@@ -967,12 +1028,20 @@ class FocusedGenderBlurEngine(
         }
     }
 
-    private fun extractNormalizedContour(face: Face, sourceW: Int, sourceH: Int): List<PointF> {
-        val oval = face.getContour(FaceContour.FACE)?.points ?: return emptyList()
-        if (oval.size < 6 || sourceW <= 0 || sourceH <= 0) return emptyList()
+    private fun extractNormalizedContour(face: Face, sourceW: Int, sourceH: Int): List<PointF> =
+        extractNormalizedContourPoints(face, FaceContour.FACE, sourceW, sourceH)
+
+    private fun extractNormalizedContourPoints(
+        face: Face,
+        contourType: Int,
+        sourceW: Int,
+        sourceH: Int
+    ): List<PointF> {
+        val pts = face.getContour(contourType)?.points ?: return emptyList()
+        if (pts.isEmpty() || sourceW <= 0 || sourceH <= 0) return emptyList()
         val invW = 1f / sourceW.toFloat()
         val invH = 1f / sourceH.toFloat()
-        return oval.map { pt ->
+        return pts.map { pt ->
             PointF((pt.x * invW).coerceIn(0f, 1f), (pt.y * invH).coerceIn(0f, 1f))
         }
     }
@@ -1298,13 +1367,15 @@ class FocusedGenderBlurEngine(
             baseAlpha: Float,
             faceNormWidth: Float,
             yawDeg: Float,
-            lightingSkewed: Boolean
+            lightingSkewed: Boolean,
+            isJuvenile: Boolean = false
         ): Float {
             var alpha = baseAlpha.coerceIn(0.15f, 0.70f)
             if (faceNormWidth < 0.08f) alpha *= 0.80f // Dampen jitter on distant small faces.
             if (abs(yawDeg) >= 24f) alpha *= 0.78f    // Dampen noisy side-angle predictions.
             if (lightingSkewed) alpha *= 0.72f        // Dampen skewed lighting/shadow swings.
-            return alpha.coerceIn(0.14f, 0.70f)
+            if (isJuvenile) alpha *= 0.65f            // Extra caution & stability for children.
+            return alpha.coerceIn(0.12f, 0.70f)
         }
 
         fun classifyRawFrameVote(femaleProb: Float, beardScore: Float): DetectedGender = when {

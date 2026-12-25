@@ -301,6 +301,9 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     private val lastSeenAtMs = AtomicLong(0L)
     private val missedUpdates = AtomicInteger(0)
     private val standbyReady = AtomicBoolean(false)
+    private val failoverCounter = AtomicLong(0L)
+    /** Geometry-only snapshot of the last guaranteed-valid layer (never retains evicted Bitmaps). */
+    private val lastValidBackupRef = AtomicReference<FaceBlurLayerState<T>?>(null)
 
     private fun refFor(slot: FaceLayerSlot): AtomicReference<FaceBlurLayerState<T>> =
         if (slot == FaceLayerSlot.LAYER_A) layerARef else layerBRef
@@ -314,6 +317,10 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     fun layerSnapshot(slot: FaceLayerSlot): FaceBlurLayerState<T> = refFor(slot).get()
 
     fun swapCount(): Long = totalSwaps.get()
+
+    fun failoverCount(): Long = failoverCounter.get()
+
+    fun hasValidBackup(): Boolean = lastValidBackupRef.get()?.region != null
 
     fun lastSeenMs(): Long = lastSeenAtMs.get()
 
@@ -428,6 +435,10 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
                 preservedActiveDuringUpdate = true
             )
         }
+        // Preserve geometry-only backup of the outgoing active layer (or incoming on first activation)
+        // so bidirectional A <-> B failover can always cover any stutter/fade/recede with zero blank gap.
+        val backupSource = if (oldActive.region != null) oldActive else newlyActive
+        lastValidBackupRef.set(backupSource.copy(payload = null, phase = FaceLayerPhase.READY))
         oldActiveRef.set(handoffSlot)
         standbyReady.set(false)
         totalSwaps.incrementAndGet()
@@ -503,6 +514,120 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     }
 
     /**
+     * Zero-void bidirectional A <-> B failover:
+     * - If the currently active layer (A or B) starts stuttering, fading, receding, or goes stale:
+     *   1) Immediately promotes the opposite slot if it is [FaceLayerPhase.READY] with a valid region.
+     *   2) Otherwise restores the preserved geometry-only backup from [lastValidBackupRef] into the
+     *      opposite slot (so A covers B when B retreats, and B covers A when A stutters) BEFORE
+     *      releasing the old active slot.
+     * Strictly keeps ONE active layer per face (zero double-blur stacking and zero blank gap).
+     */
+    fun failoverToBackupIfDegraded(
+        nowMs: Long,
+        maxActiveAgeMs: Long = PerFaceDoubleBufferManager.DEFAULT_FAILOVER_STALE_MS,
+        forceDegraded: Boolean = false
+    ): PerFaceSwapResult<T> {
+        val oldActiveSlot = activeSlotRef.get()
+        val oldActiveRef = refFor(oldActiveSlot)
+        val oldActive = oldActiveRef.get()
+        val activeAgeMs = if (oldActive.updatedAtMs > 0L && nowMs > 0L) {
+            (nowMs - oldActive.updatedAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val isDegraded = forceDegraded ||
+            !oldActive.isDisplayable ||
+            oldActive.region == null ||
+            (maxActiveAgeMs > 0L && activeAgeMs >= maxActiveAgeMs)
+
+        if (!isDegraded) {
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = oldActiveSlot,
+                activeLayer = oldActive,
+                evictedPayload = null,
+                preservedActiveDuringUpdate = true
+            )
+        }
+
+        val standbySlot = oldActiveSlot.other()
+        val standbyRef = refFor(standbySlot)
+        val standby = standbyRef.get()
+        if (standby.phase == FaceLayerPhase.READY && standby.region != null) {
+            val promoted = swapIfReady(nowMs = nowMs)
+            if (promoted.swapped) {
+                failoverCounter.incrementAndGet()
+            }
+            return promoted
+        }
+
+        val backup = lastValidBackupRef.get()
+        val backupRegion = backup?.region ?: oldActive.region
+        if (backupRegion == null) {
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = oldActiveSlot,
+                activeLayer = oldActive,
+                evictedPayload = null,
+                preservedActiveDuringUpdate = oldActive.isDisplayable
+            )
+        }
+
+        val restored = FaceBlurLayerState<T>(
+            trackId = trackId,
+            slot = standbySlot,
+            phase = FaceLayerPhase.ACTIVE,
+            generation = generationCounter.getAndIncrement(),
+            region = backupRegion,
+            payload = oldActive.payload,
+            payloadNormBounds = oldActive.payloadNormBounds ?: backup?.payloadNormBounds ?: backupRegion.bounds,
+            isHorizontalBand = backup?.isHorizontalBand ?: oldActive.isHorizontalBand,
+            styleName = backup?.styleName?.ifEmpty { oldActive.styleName } ?: oldActive.styleName,
+            intensity = backup?.intensity ?: oldActive.intensity,
+            grayscale = backup?.grayscale ?: oldActive.grayscale,
+            showTrackingIndicator = backup?.showTrackingIndicator ?: oldActive.showTrackingIndicator,
+            updatedAtMs = if (nowMs > 0L) nowMs else (oldActive.updatedAtMs.takeIf { it > 0L } ?: 0L)
+        )
+        val handoffSlot = FaceBlurLayerState<T>(
+            trackId = trackId,
+            slot = oldActiveSlot,
+            phase = FaceLayerPhase.EMPTY
+        )
+
+        // Publish opposite slot ACTIVE FIRST, then flip activeSlotRef atomically (zero visual void).
+        standbyRef.set(restored)
+        if (!activeSlotRef.compareAndSet(oldActiveSlot, standbySlot)) {
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = activeSlotRef.get(),
+                activeLayer = activeLayer(),
+                evictedPayload = null,
+                preservedActiveDuringUpdate = true
+            )
+        }
+        val nextBackupSource = if (oldActive.region != null) oldActive else restored
+        lastValidBackupRef.set(nextBackupSource.copy(payload = null, phase = FaceLayerPhase.READY))
+        oldActiveRef.set(handoffSlot)
+        standbyReady.set(false)
+        totalSwaps.incrementAndGet()
+        failoverCounter.incrementAndGet()
+        missedUpdates.incrementAndGet()
+        if (nowMs > 0L) lastSeenAtMs.compareAndSet(0L, nowMs)
+
+        return PerFaceSwapResult(
+            trackId = trackId,
+            swapped = true,
+            activeSlot = standbySlot,
+            activeLayer = restored,
+            evictedPayload = null,
+            preservedActiveDuringUpdate = false
+        )
+    }
+
+    /**
      * Clears both Layer A and Layer B for this face and returns distinct payloads for one-time recycling.
      */
     fun clearBoth(): List<T> {
@@ -515,6 +640,7 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
         activeSlotRef.set(FaceLayerSlot.LAYER_A)
         standbyReady.set(false)
         missedUpdates.set(0)
+        lastValidBackupRef.set(null)
         val payloads = mutableListOf<T>()
         prevA.payload?.let { payloads.add(it) }
         prevB.payload?.let { bp ->
@@ -576,6 +702,45 @@ class PerFaceDoubleBufferManager<T>(
         }
         return swapped
     }
+
+    /**
+     * Triggers zero-void bidirectional A <-> B failover for ONE face if its active layer
+     * is stuttering, receding, missing, or stale (or when [forceDegraded] is true).
+     */
+    fun failoverFaceIfDegraded(
+        trackId: Int,
+        nowMs: Long,
+        maxActiveAgeMs: Long = DEFAULT_FAILOVER_STALE_MS,
+        forceDegraded: Boolean = false
+    ): PerFaceSwapResult<T>? =
+        pairs[trackId]?.failoverToBackupIfDegraded(
+            nowMs = nowMs,
+            maxActiveAgeMs = maxActiveAgeMs,
+            forceDegraded = forceDegraded
+        )
+
+    /**
+     * Runs zero-void A <-> B failover across all tracked faces whose active layer is degraded or stale.
+     */
+    fun failoverAllDegraded(
+        nowMs: Long,
+        maxActiveAgeMs: Long = DEFAULT_FAILOVER_STALE_MS
+    ): List<PerFaceSwapResult<T>> {
+        val recovered = ArrayList<PerFaceSwapResult<T>>()
+        for (pair in pairs.values) {
+            val res = pair.failoverToBackupIfDegraded(
+                nowMs = nowMs,
+                maxActiveAgeMs = maxActiveAgeMs,
+                forceDegraded = false
+            )
+            if (res.swapped) {
+                recovered.add(res)
+            }
+        }
+        return recovered
+    }
+
+    fun totalFailoverCount(): Long = pairs.values.sumOf { it.failoverCount() }
 
     /**
      * Prepares standby layer for ONE face only without swapping or touching any other face.
@@ -857,6 +1022,8 @@ class PerFaceDoubleBufferManager<T>(
     }
 
     companion object {
+        const val DEFAULT_FAILOVER_STALE_MS = 220L
+
         /**
          * Collapses duplicate regions covering the SAME face (high IoU or center containment)
          * while preserving distinct side-by-side faces.
