@@ -69,6 +69,11 @@ import com.aistudio.ghaddalbasar.khfpzm.audit.AuditRepairAction
 import com.aistudio.ghaddalbasar.khfpzm.audit.AuditRepairCommand
 import com.aistudio.ghaddalbasar.khfpzm.audit.BlurQualityAuditAgent
 import com.aistudio.ghaddalbasar.khfpzm.audit.MlKitIndependentFaceSpotter
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuard
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardAction
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardCommand
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardSnapshot
+import com.aistudio.ghaddalbasar.khfpzm.guard.FaceGuardObservation
 import com.example.ai.SceneChangeType
 import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
@@ -207,6 +212,11 @@ class ScreenShieldService : Service() {
     private val blurQualityAuditor = BlurQualityAuditAgent(
         onRepairCommands = { commands -> handleAuditRepairCommands(commands) }
     )
+    private val aiFaceGuard = AiFaceGuard(
+        onRepairCommands = { commands -> handleAiFaceGuardCommands(commands) }
+    )
+    @Volatile
+    private var lastFaceGuardObservations: List<FaceGuardObservation> = emptyList()
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
@@ -760,6 +770,7 @@ class ScreenShieldService : Service() {
         val initSettings = currentSettings
         reconfigureTrackersForSettings(initSettings)
         blurQualityAuditor.start()
+        aiFaceGuard.start()
         _telemetry.value = pipelineTelemetry.snapshot()
 
         mlWorkerJob = serviceScope.launch(Dispatchers.Default) {
@@ -888,6 +899,26 @@ class ScreenShieldService : Service() {
                         val overrideOnly = promotedStabilized.filter { it.isRevealingBodyOverride }
                         val filteredRegions = (lockedFiltered + overrideOnly).distinctBy {
                             it.trackingId ?: it.hashCode()
+                        }
+                        if (!isProvisional) {
+                            val selectedKeys = filteredRegions.asSequence()
+                                .map { it.trackingId ?: it.hashCode() }
+                                .toSet()
+                            lastFaceGuardObservations = promotedStabilized.mapIndexed { idx, reg ->
+                                val key = reg.trackingId ?: reg.hashCode()
+                                val tid = reg.trackingId ?: (900_000 + idx)
+                                val nl = (reg.bounds.left / fwPx).coerceIn(0f, 1f)
+                                val nt = (reg.bounds.top / fhPx).coerceIn(0f, 1f)
+                                val nr = (reg.bounds.right / fwPx).coerceIn(nl, 1f)
+                                val nb = (reg.bounds.bottom / fhPx).coerceIn(nt, 1f)
+                                FaceGuardObservation(
+                                    rawTrackId = tid,
+                                    normBounds = NormRect(nl, nt, nr, nb),
+                                    gender = reg.gender,
+                                    isSelectedByPipeline = key in selectedKeys,
+                                    isOverrideLingerieBody = reg.isRevealingBodyOverride
+                                )
+                            }
                         }
                         val oppositeShieldGender = when (activeSettings.personFilter) {
                             PersonFilter.WOMEN_ONLY -> com.example.domain.model.DetectedGender.MALE
@@ -1231,12 +1262,20 @@ class ScreenShieldService : Service() {
                         }
                     )
                     processShieldDetection(rawDetection, isProvisional = false)
+                    val auditNowMs = SystemClock.elapsedRealtime()
                     submitFrameToQualityAuditor(
                         frameBitmap = frameBitmap,
                         activeSettings = activeSettings,
                         primaryDetectedCount = rawDetection.detectedFacesCount,
                         isStaticScene = pending.sceneChange == SceneChangeType.STATIC,
-                        nowMs = SystemClock.elapsedRealtime()
+                        nowMs = auditNowMs
+                    )
+                    submitFrameToAiFaceGuard(
+                        frameBitmap = frameBitmap,
+                        activeSettings = activeSettings,
+                        observations = lastFaceGuardObservations,
+                        isStaticScene = pending.sceneChange == SceneChangeType.STATIC,
+                        nowMs = auditNowMs
                     )
                     val detectDoneMs = SystemClock.elapsedRealtime()
                     val detectLatencyMs = (detectDoneMs - detectStartMs).coerceAtLeast(1L)
@@ -1686,6 +1725,8 @@ class ScreenShieldService : Service() {
         genderStabilizer.clear()
         focusedGenderBlurEngine.reset()
         blurQualityAuditor.stop()
+        aiFaceGuard.stop()
+        lastFaceGuardObservations = emptyList()
         sceneAnalyzer.reset()
         passiveOutsideAnalyzer.reset()
 
@@ -1801,6 +1842,92 @@ class ScreenShieldService : Service() {
         }
     }
 
+    private fun submitFrameToAiFaceGuard(
+        frameBitmap: Bitmap,
+        activeSettings: AppSettings,
+        observations: List<FaceGuardObservation>,
+        isStaticScene: Boolean,
+        nowMs: Long
+    ) {
+        if (isPaused || frameBitmap.isRecycled) return
+        if (!aiFaceGuard.shouldAcceptSnapshot(nowMs, isStaticScene)) return
+        val bufferHealth = overlayView?.auditBufferSnapshot().orEmpty()
+        val masksByTrack = LinkedHashMap<Int, NormRect>(bufferHealth.size)
+        for (h in bufferHealth) {
+            if (h.activeDisplayable && h.activeBounds != null) {
+                masksByTrack[h.trackId] = h.activeBounds
+            }
+        }
+        val scaled = MlKitIndependentFaceSpotter.downscaleForAudit(
+            source = frameBitmap,
+            maxSide = MlKitIndependentFaceSpotter.MAX_AUDIT_INPUT_SIDE_PX
+        )
+        val ownedCopy = if (scaled !== frameBitmap) {
+            scaled
+        } else {
+            runCatching { frameBitmap.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        }
+        aiFaceGuard.submitSnapshot(
+            AiFaceGuardSnapshot(
+                timestampMs = nowMs,
+                frameBitmap = ownedCopy,
+                ownsBitmap = ownedCopy != null,
+                personFilter = activeSettings.personFilter,
+                blurUnknownFallback = activeSettings.blurUnknownFallback ||
+                    activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
+                observations = observations,
+                activeMasksByTrackId = masksByTrack,
+                bufferHealth = bufferHealth,
+                isStaticScene = isStaticScene
+            )
+        )
+    }
+
+    private fun handleAiFaceGuardCommands(commands: List<AiFaceGuardCommand>) {
+        if (isPaused || commands.isEmpty()) return
+        val ordered = commands.sortedByDescending { it.action.priority }
+        val needsSweep = ordered.any {
+            it.action == AiFaceGuardAction.TRIGGER_REACQUISITION ||
+                it.action == AiFaceGuardAction.REBLUR_SELECTED_FACE ||
+                it.action == AiFaceGuardAction.UPDATE_MASK_POSITION ||
+                it.action == AiFaceGuardAction.RESIZE_MASK_TO_FACE ||
+                it.action == AiFaceGuardAction.REASSIGN_TRACK_MASK
+        }
+        if (needsSweep) {
+            runCatching { detector.triggerReacquisitionSweep(SystemClock.elapsedRealtime()) }
+        }
+        mainHandler.post {
+            val view = overlayView ?: return@post
+            for (cmd in ordered) {
+                when (cmd.action) {
+                    AiFaceGuardAction.HOLD_ACTIVE_LAYER,
+                    AiFaceGuardAction.TRIGGER_REACQUISITION -> {
+                        view.extendWatchdogForAudit()
+                    }
+                    AiFaceGuardAction.FORCE_SAFE_AB_SWAP -> {
+                        view.triggerAuditSafeSwap(cmd.trackId)
+                    }
+                    AiFaceGuardAction.REBLUR_SELECTED_FACE,
+                    AiFaceGuardAction.UPDATE_MASK_POSITION,
+                    AiFaceGuardAction.RESIZE_MASK_TO_FACE,
+                    AiFaceGuardAction.REASSIGN_TRACK_MASK -> {
+                        view.applyAuditEmergencyMask(
+                            trackId = cmd.trackId,
+                            bounds = cmd.targetBounds,
+                            preserveExisting = cmd.preserveCurrentActiveLayer
+                        )
+                    }
+                    AiFaceGuardAction.REMOVE_NON_SELECTED_MASK -> {
+                        view.removeAuditNonSelectedMask(cmd.trackId)
+                    }
+                    AiFaceGuardAction.FREEZE_STATIC_MASK -> {
+                        view.freezeAuditStaticMask(cmd.trackId, cmd.targetBounds)
+                    }
+                }
+            }
+        }
+    }
+
     override fun onDestroy() {
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenStateReceiver) }
@@ -1820,6 +1947,7 @@ class ScreenShieldService : Service() {
         }
         serviceScope.cancel()
         runCatching { blurQualityAuditor.close() }
+        runCatching { aiFaceGuard.close() }
         runCatching { detector.close() }
         super.onDestroy()
     }
@@ -3371,6 +3499,38 @@ private class ShieldOverlayView(context: Context) : View(context) {
         velocityPerSecYPool[idx] = 0f
         accelPerSecXPool[idx] = 0f
         accelPerSecYPool[idx] = 0f
+        invalidate()
+    }
+
+    /**
+     * Safely removes a single stray blur mask belonging strictly to a NON_SELECTED face
+     * without disturbing any selected face's Layer A/B pair or clearing the screen.
+     */
+    fun removeAuditNonSelectedMask(trackId: Int?) {
+        if (trackId == null) return
+        val evicted = perFaceBuffers.removeTrack(trackId)
+        for (bmp in evicted) {
+            if (!bmp.isRecycled) bmp.recycle()
+        }
+        val idx = (0 until activeRectCount).firstOrNull { trackIdPool.getOrNull(it) == trackId } ?: run {
+            invalidate()
+            return
+        }
+        val last = activeRectCount - 1
+        for (i in idx until last) {
+            baseTargetRectPool[i].set(baseTargetRectPool[i + 1])
+            displayRectPool[i].set(displayRectPool[i + 1])
+            trackIdPool[i] = trackIdPool[i + 1]
+            velocityXPool[i] = velocityXPool[i + 1]
+            velocityYPool[i] = velocityYPool[i + 1]
+            velocityPerSecXPool[i] = velocityPerSecXPool[i + 1]
+            velocityPerSecYPool[i] = velocityPerSecYPool[i + 1]
+            accelPerSecXPool[i] = accelPerSecXPool[i + 1]
+            accelPerSecYPool[i] = accelPerSecYPool[i + 1]
+            targetAnglePool[i] = targetAnglePool[i + 1]
+            displayAnglePool[i] = displayAnglePool[i + 1]
+        }
+        activeRectCount = last.coerceAtLeast(0)
         invalidate()
     }
 }
