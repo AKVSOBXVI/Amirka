@@ -13,16 +13,6 @@ import com.google.ai.edge.litert.TensorBuffer
 import java.io.File
 import kotlin.math.max
 
-/**
- * Multi-cue assessment returned by [SensitiveContentDetector].
- *
- * Guarantees:
- * - Skin-tone ratio alone NEVER triggers [isSensitive].
- * - Requires EITHER strong semantic evidence (ML Kit attire/nudity labels or optional local
- *   `model_nsfw_q.tflite` score) OR corroboration of at least TWO independent non-trivial cues.
- * - Reports a targeted [sensitiveNormBounds] covering the sensitive anatomical/body region
- *   instead of blindly blurring the entire screen.
- */
 data class SensitiveContentAssessment(
     val isSensitive: Boolean,
     val confidence: Float,
@@ -32,23 +22,17 @@ data class SensitiveContentAssessment(
     val hasCorroboratingGeometry: Boolean,
     val sensitiveNormBounds: RectF?,
     val triggeredReasons: List<String>
-)
+) {
+    val forceBodyOverride: Boolean
+        get() = isSensitive
+}
 
-/**
- * Optional local LiteRT interface for an on-device sensitive-content/NSFW classifier
- * (e.g. `assets/model_nsfw_q.tflite` when bundled). Absent model returns `null` honestly
- * instead of fabricating fake scores.
- */
 interface LocalNsfwClassifier : AutoCloseable {
     val isModelLoaded: Boolean
     fun scoreBodyCrop(crop: Bitmap): Float?
     override fun close() {}
 }
 
-/**
- * Safe loader for an optional on-device `model_nsfw_q.tflite` asset via LiteRT.
- * Does NOT crash or fake predictions when the asset is not yet bundled in `app/src/main/assets/`.
- */
 class LiteRtOptionalNsfwClassifier(
     context: Context?,
     private val assetName: String = DEFAULT_ASSET_NAME
@@ -149,12 +133,6 @@ class LiteRtOptionalNsfwClassifier(
     }
 }
 
-/**
- * Independent multi-cue sensitive content detector (nudity / lingerie / underwear / explicit content).
- *
- * Operates with an independent priority across ALL gender modes (`WOMEN_ONLY`, `MEN_ONLY`, `WOMEN_AND_MEN`).
- * Strictly NEVER relies on skin color alone to trigger a blur override.
- */
 class SensitiveContentDetector(
     context: Context? = null,
     private val speciesFilter: SubjectSpeciesFilter? = null,
@@ -166,13 +144,6 @@ class SensitiveContentDetector(
     val hasBundledNsfwModel: Boolean
         get() = nsfwClassifier?.isModelLoaded == true
 
-    /**
-     * Evaluates a person's body crop using multi-cue fusion:
-     * 1. Semantic ML Kit Image Labeling tokens (lingerie, underwear, bikini, swimsuit, nude, shirtless, etc.).
-     * 2. Optional local LiteRT `model_nsfw_q.tflite` score when present in `assets/`.
-     * 3. Supporting face-calibrated torso texture/exposure signal (NEVER triggers alone!).
-     * 4. Anatomical torso/body geometry validation (must match a coherent human body/torso region).
-     */
     suspend fun evaluateBodyCrop(
         frameBitmap: Bitmap,
         faceNormBounds: RectF,
@@ -194,28 +165,28 @@ class SensitiveContentDetector(
                 labelTriggered = true
                 reasons.add("mlkit_revealing_label")
             }
-        } else if (speciesFilter != null && !frameBitmap.isRecycled) {
-            val crop = extractNormalizedCrop(frameBitmap, bodyNormBounds)
-            if (crop != null) {
-                try {
-                    val analysis = speciesFilter.analyzeBodySubjectCrop(crop)
-                    if (!analysis.isNonHuman && analysis.isRevealingClothing) {
-                        labelTriggered = true
-                        reasons.add("mlkit_body_attire_label")
-                    }
-                } finally {
-                    if (!crop.isRecycled) crop.recycle()
-                }
-            }
         }
 
-        if (nsfwClassifier != null && !frameBitmap.isRecycled && nsfwClassifier.isModelLoaded) {
+        val needsBodyCrop = !frameBitmap.isRecycled && (
+            (semanticLabelsOverride == null && speciesFilter != null) ||
+                (nsfwClassifier != null && nsfwClassifier.isModelLoaded)
+            )
+        if (needsBodyCrop) {
             val crop = extractNormalizedCrop(frameBitmap, bodyNormBounds)
             if (crop != null) {
                 try {
-                    nsfwScore = nsfwClassifier.scoreBodyCrop(crop)
-                    if (nsfwScore != null && nsfwScore >= NSFW_MODEL_THRESHOLD) {
-                        reasons.add("litert_nsfw_model")
+                    if (semanticLabelsOverride == null && speciesFilter != null) {
+                        val analysis = speciesFilter.analyzeBodySubjectCrop(crop)
+                        if (!analysis.isNonHuman && analysis.isRevealingClothing) {
+                            labelTriggered = true
+                            reasons.add("mlkit_body_attire_label")
+                        }
+                    }
+                    if (nsfwClassifier != null && nsfwClassifier.isModelLoaded) {
+                        nsfwScore = nsfwClassifier.scoreBodyCrop(crop)
+                        if (nsfwScore != null && nsfwScore >= NSFW_MODEL_THRESHOLD) {
+                            reasons.add("litert_nsfw_model")
+                        }
                     }
                 } finally {
                     if (!crop.isRecycled) crop.recycle()
@@ -283,15 +254,6 @@ class SensitiveContentDetector(
         const val CORROBORATING_SKIN_RATIO_MIN = 0.58f
         const val CORROBORATING_TEXTURE_MIN = 6.0f
 
-        /**
-         * Pure multi-cue fusion policy:
-         * - Skin color / ratio ALONE (`labelTriggered == false && nsfwModelScore == null`)
-         *   ALWAYS returns `isSensitive = false`!
-         * - Triggered only by:
-         *   (a) semantic attire/nudity label (`ML Kit` / primary label verifier), OR
-         *   (b) local LiteRT NSFW model >= [NSFW_MODEL_THRESHOLD], OR
-         *   (c) borderline NSFW model (>= 0.52f) corroborated by high textured torso exposure + valid geometry.
-         */
         fun fuseSignals(
             labelTriggered: Boolean,
             nsfwModelScore: Float?,
@@ -301,7 +263,7 @@ class SensitiveContentDetector(
             bodyNormBounds: RectF,
             initialReasons: List<String> = emptyList()
         ): SensitiveContentAssessment {
-            val reasons = initialReasons.toMutableList()
+            val reasons = initialReasons.distinct().toMutableList()
             val clampedSkin = skinSupportRatio.coerceIn(0f, 1f)
             val skinSupports = clampedSkin >= CORROBORATING_SKIN_RATIO_MIN &&
                 skinTextureStdDev >= CORROBORATING_TEXTURE_MIN &&
@@ -313,7 +275,6 @@ class SensitiveContentDetector(
                 reasons.add("corroborated_model_plus_exposure")
             }
 
-            // CRITICAL GUARANTEE: skin color / ratio alone NEVER sets isSensitive = true.
             val isSensitive = hasValidBodyGeometry && (
                 labelTriggered ||
                     strongModel ||
