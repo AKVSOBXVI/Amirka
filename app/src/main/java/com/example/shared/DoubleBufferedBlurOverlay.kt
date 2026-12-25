@@ -302,6 +302,8 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     private val missedUpdates = AtomicInteger(0)
     private val standbyReady = AtomicBoolean(false)
     private val failoverCounter = AtomicLong(0L)
+    private val stableHealthyFrames = AtomicInteger(0)
+    private val lastConfidenceRef = AtomicReference(1.0f)
     /** Geometry-only snapshot of the last guaranteed-valid layer (never retains evicted Bitmaps). */
     private val lastValidBackupRef = AtomicReference<FaceBlurLayerState<T>?>(null)
 
@@ -327,6 +329,19 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     fun missedUpdateCount(): Int = missedUpdates.get()
 
     fun hasReadyStandby(): Boolean = standbyReady.get()
+
+    fun lastConfidence(): Float = lastConfidenceRef.get()
+
+    fun stableHealthyFrameCount(): Int = stableHealthyFrames.get()
+
+    /**
+     * Returns true iff both LAYER_A and LAYER_B hold non-null regions with EXACT identical [NormRect] bounds.
+     */
+    fun layersShareExactBounds(): Boolean {
+        val aBounds = layerARef.get().region?.bounds ?: return false
+        val bBounds = layerBRef.get().region?.bounds ?: return false
+        return aBounds == bBounds
+    }
 
     /**
      * Stages the next frame update into this face's STANDBY layer (B while A is active, or A while B is active)
@@ -628,6 +643,199 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
     }
 
     /**
+     * Proactive equal-bounds Layer A <-> Layer B handoff:
+     * - Guarantees LAYER_A and LAYER_B hold EXACT identical [NormRect] bounds for this face.
+     * - While on LAYER_A: if confidence drops, frame delivery delays (>= [maxFrameDelayMs]), or
+     *   LAYER_A becomes non-displayable, proactively promotes LAYER_B with identical bounds
+     *   BEFORE any visible stutter, fade, or blank gap.
+     * - While on LAYER_B: keeps LAYER_B covering with zero void; once healthy for
+     *   [PerFaceDoubleBufferManager.STABILITY_RETURN_TO_A_FRAMES] consecutive frames, smoothly
+     *   hands control back to LAYER_A with identical bounds.
+     * - Mirrors the inactive slot as [FaceLayerPhase.PREPARING] (with payload = null) so
+     *   [PerFaceDoubleBufferManager.hasAnyPendingReady] never spin-loops on VSync and no extra
+     *   Bitmap reference is retained.
+     */
+    fun proactiveSwitchIfNeeded(
+        nowMs: Long,
+        activeConfidence: Float = lastConfidenceRef.get(),
+        maxFrameDelayMs: Long = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS
+    ): PerFaceSwapResult<T> {
+        val oldActiveSlot = activeSlotRef.get()
+        val oldActiveRef = refFor(oldActiveSlot)
+        val oldActive = oldActiveRef.get()
+        val standbySlot = oldActiveSlot.other()
+        val standbyRef = refFor(standbySlot)
+        val standby = standbyRef.get()
+
+        val clampedConf = activeConfidence.coerceIn(0f, 1f)
+        val prevConf = lastConfidenceRef.get()
+        val confidenceDropDelta = prevConf - clampedConf
+        val confidenceDropped = clampedConf < PerFaceDoubleBufferManager.PROACTIVE_MIN_CONFIDENCE ||
+            confidenceDropDelta >= PerFaceDoubleBufferManager.PROACTIVE_CONFIDENCE_DROP_DELTA
+        lastConfidenceRef.set(clampedConf)
+
+        val anchorRegion = oldActive.region ?: lastValidBackupRef.get()?.region ?: standby.region
+        if (anchorRegion == null) {
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = oldActiveSlot,
+                activeLayer = oldActive,
+                evictedPayload = null,
+                preservedActiveDuringUpdate = false
+            )
+        }
+        val anchorNormBounds = oldActive.payloadNormBounds
+            ?: lastValidBackupRef.get()?.payloadNormBounds
+            ?: anchorRegion.bounds
+
+        val lastBeatMs = maxOf(oldActive.updatedAtMs, lastSeenAtMs.get())
+        val activeAgeMs = if (lastBeatMs > 0L && nowMs > 0L) {
+            (nowMs - lastBeatMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val frameDelayed = maxFrameDelayMs > 0L && activeAgeMs >= maxFrameDelayMs
+        val degradedOrMissing = !oldActive.isDisplayable || oldActive.region == null
+        val needsProactiveSwitch = degradedOrMissing || confidenceDropped || frameDelayed
+
+        fun mirrorStandby(targetRef: AtomicReference<FaceBlurLayerState<T>>, slot: FaceLayerSlot, ts: Long) {
+            // Preserve READY state if a background worker already staged fresh content.
+            val current = targetRef.get()
+            val nextPhase = if (current.phase == FaceLayerPhase.READY && current.payload != null) {
+                FaceLayerPhase.READY
+            } else {
+                FaceLayerPhase.PREPARING
+            }
+            targetRef.set(
+                FaceBlurLayerState(
+                    trackId = trackId,
+                    slot = slot,
+                    phase = nextPhase,
+                    generation = current.generation,
+                    region = anchorRegion,
+                    payload = if (nextPhase == FaceLayerPhase.READY) current.payload else null,
+                    payloadNormBounds = anchorNormBounds,
+                    isHorizontalBand = oldActive.isHorizontalBand,
+                    styleName = oldActive.styleName,
+                    intensity = oldActive.intensity,
+                    grayscale = oldActive.grayscale,
+                    showTrackingIndicator = oldActive.showTrackingIndicator,
+                    updatedAtMs = ts
+                )
+            )
+        }
+
+        fun promoteOpposite(newSlot: FaceLayerSlot, isFailover: Boolean): PerFaceSwapResult<T> {
+            val targetRef = refFor(newSlot)
+            val resolvedTs = if (nowMs > 0L) nowMs else (oldActive.updatedAtMs.takeIf { it > 0L } ?: 0L)
+            val promoted = FaceBlurLayerState(
+                trackId = trackId,
+                slot = newSlot,
+                phase = FaceLayerPhase.ACTIVE,
+                generation = generationCounter.getAndIncrement(),
+                region = anchorRegion,
+                payload = oldActive.payload ?: standby.payload,
+                payloadNormBounds = anchorNormBounds,
+                isHorizontalBand = oldActive.isHorizontalBand,
+                styleName = oldActive.styleName,
+                intensity = oldActive.intensity,
+                grayscale = oldActive.grayscale,
+                showTrackingIndicator = oldActive.showTrackingIndicator,
+                updatedAtMs = resolvedTs
+            )
+            // Publish new ACTIVE layer FIRST, then atomically flip activeSlotRef, then mirror old slot.
+            targetRef.set(promoted)
+            if (!activeSlotRef.compareAndSet(oldActiveSlot, newSlot)) {
+                return PerFaceSwapResult(
+                    trackId = trackId,
+                    swapped = false,
+                    activeSlot = activeSlotRef.get(),
+                    activeLayer = activeLayer(),
+                    evictedPayload = null,
+                    preservedActiveDuringUpdate = true
+                )
+            }
+            lastValidBackupRef.set(promoted.copy(payload = null, phase = FaceLayerPhase.READY))
+            oldActiveRef.set(
+                FaceBlurLayerState(
+                    trackId = trackId,
+                    slot = oldActiveSlot,
+                    phase = FaceLayerPhase.PREPARING,
+                    generation = oldActive.generation,
+                    region = anchorRegion,
+                    payload = null,
+                    payloadNormBounds = anchorNormBounds,
+                    isHorizontalBand = promoted.isHorizontalBand,
+                    styleName = promoted.styleName,
+                    intensity = promoted.intensity,
+                    grayscale = promoted.grayscale,
+                    showTrackingIndicator = promoted.showTrackingIndicator,
+                    updatedAtMs = resolvedTs
+                )
+            )
+            standbyReady.set(false)
+            totalSwaps.incrementAndGet()
+            if (isFailover) {
+                failoverCounter.incrementAndGet()
+            }
+            if (resolvedTs > 0L) {
+                lastSeenAtMs.set(resolvedTs)
+            }
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = true,
+                activeSlot = newSlot,
+                activeLayer = promoted,
+                evictedPayload = null,
+                preservedActiveDuringUpdate = false
+            )
+        }
+
+        val resolvedTs = if (nowMs > 0L) nowMs else lastBeatMs
+        if (needsProactiveSwitch) {
+            stableHealthyFrames.set(0)
+            if (oldActiveSlot == FaceLayerSlot.LAYER_A) {
+                return promoteOpposite(FaceLayerSlot.LAYER_B, isFailover = true)
+            }
+            // Already on LAYER_B: hand back to LAYER_A only if LAYER_B itself becomes non-displayable;
+            // otherwise keep LAYER_B steady with exact equal bounds mirrored on LAYER_A.
+            if (degradedOrMissing) {
+                return promoteOpposite(FaceLayerSlot.LAYER_A, isFailover = true)
+            }
+            mirrorStandby(standbyRef, standbySlot, resolvedTs)
+            return PerFaceSwapResult(
+                trackId = trackId,
+                swapped = false,
+                activeSlot = oldActiveSlot,
+                activeLayer = oldActive,
+                evictedPayload = null,
+                preservedActiveDuringUpdate = oldActive.isDisplayable
+            )
+        }
+
+        // Healthy frame: keep equal bounds mirrored and smoothly return B -> A once stabilized.
+        if (oldActiveSlot == FaceLayerSlot.LAYER_B) {
+            val count = stableHealthyFrames.incrementAndGet()
+            if (count >= PerFaceDoubleBufferManager.STABILITY_RETURN_TO_A_FRAMES) {
+                stableHealthyFrames.set(0)
+                return promoteOpposite(FaceLayerSlot.LAYER_A, isFailover = false)
+            }
+        } else {
+            stableHealthyFrames.set(0)
+        }
+        mirrorStandby(standbyRef, standbySlot, resolvedTs)
+        return PerFaceSwapResult(
+            trackId = trackId,
+            swapped = false,
+            activeSlot = oldActiveSlot,
+            activeLayer = oldActive,
+            evictedPayload = null,
+            preservedActiveDuringUpdate = oldActive.isDisplayable
+        )
+    }
+
+    /**
      * Clears both Layer A and Layer B for this face and returns distinct payloads for one-time recycling.
      */
     fun clearBoth(): List<T> {
@@ -640,6 +848,8 @@ class FaceBlurLayerPair<T>(val trackId: Int) {
         activeSlotRef.set(FaceLayerSlot.LAYER_A)
         standbyReady.set(false)
         missedUpdates.set(0)
+        stableHealthyFrames.set(0)
+        lastConfidenceRef.set(1.0f)
         lastValidBackupRef.set(null)
         val payloads = mutableListOf<T>()
         prevA.payload?.let { payloads.add(it) }
@@ -738,6 +948,31 @@ class PerFaceDoubleBufferManager<T>(
             }
         }
         return recovered
+    }
+
+    /**
+     * Runs proactive equal-bounds Layer A <-> Layer B checks across all tracked faces:
+     * promotes LAYER_B before visible stutter/delay/confidence drop and smoothly returns
+     * to LAYER_A once tracking stabilizes.
+     */
+    fun proactiveStepAll(
+        nowMs: Long,
+        confidenceByTrackId: Map<Int, Float> = emptyMap(),
+        maxFrameDelayMs: Long = DEFAULT_PROACTIVE_DELAY_MS
+    ): List<PerFaceSwapResult<T>> {
+        val swapped = ArrayList<PerFaceSwapResult<T>>()
+        for (pair in pairs.values) {
+            val conf = confidenceByTrackId[pair.trackId] ?: pair.lastConfidence()
+            val res = pair.proactiveSwitchIfNeeded(
+                nowMs = nowMs,
+                activeConfidence = conf,
+                maxFrameDelayMs = maxFrameDelayMs
+            )
+            if (res.swapped) {
+                swapped.add(res)
+            }
+        }
+        return swapped
     }
 
     fun totalFailoverCount(): Long = pairs.values.sumOf { it.failoverCount() }
@@ -1023,6 +1258,10 @@ class PerFaceDoubleBufferManager<T>(
 
     companion object {
         const val DEFAULT_FAILOVER_STALE_MS = 220L
+        const val PROACTIVE_MIN_CONFIDENCE = 0.65f
+        const val PROACTIVE_CONFIDENCE_DROP_DELTA = 0.15f
+        const val DEFAULT_PROACTIVE_DELAY_MS = 160L
+        const val STABILITY_RETURN_TO_A_FRAMES = 3
 
         /**
          * Collapses duplicate regions covering the SAME face (high IoU or center containment)

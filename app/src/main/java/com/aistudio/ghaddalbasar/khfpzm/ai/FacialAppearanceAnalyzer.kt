@@ -52,7 +52,8 @@ data class FacialAppearanceReport(
     val femaleCueCount: Int = 0,
     val maleCueCount: Int = 0,
     val isJuvenileCautious: Boolean = false,
-    val ensembleAdjustment: Float = 0f
+    val ensembleAdjustment: Float = 0f,
+    val decisionReason: String = "ensemble_undetermined"
 ) {
     fun shouldBlurForFilter(
         personFilter: PersonFilter,
@@ -448,20 +449,18 @@ object FacialAppearanceAnalyzer {
         if (ensemble.isJuvenileCautious) qualityFactor *= 0.55f
         val calibratedConfidence = (rawConfidence * qualityFactor).coerceIn(0f, 1f)
 
-        val qualityTooLow = !hasModelScore ||
-            sharpnessScore < MIN_SHARPNESS_FOR_DECISION ||
-            faceNormWidth < MIN_NORM_FACE_WIDTH_FOR_CERTAINTY ||
-            abs(yawDeg) > MAX_YAW_DEG_FOR_DECISION ||
-            (ensemble.isJuvenileCautious && rawConfidence < 0.90f)
-
-        val predicted = when {
-            qualityTooLow -> DetectedGender.UNKNOWN
-            probFemale >= DECISIVE_FEMALE_THRESHOLD && clampedHair < 0.42f -> DetectedGender.FEMALE
-            probFemale <= DECISIVE_MALE_THRESHOLD -> DetectedGender.MALE
-            clampedHair >= 0.48f && probFemale < 0.72f && ensemble.maleCueCount >= 2 -> DetectedGender.MALE
+        val (predicted, reason) = when {
+            !hasModelScore || modelFemaleProbability == null -> DetectedGender.UNKNOWN to "model_unavailable_unknown"
+            ensemble.isJuvenileCautious && rawConfidence < 0.90f -> DetectedGender.UNKNOWN to "juvenile_caution_unknown"
+            abs(yawDeg) > MAX_YAW_DEG_FOR_DECISION -> DetectedGender.UNKNOWN to "extreme_yaw_unknown"
+            sharpnessScore < MIN_SHARPNESS_FOR_DECISION -> DetectedGender.UNKNOWN to "blurry_unknown"
+            faceNormWidth < MIN_NORM_FACE_WIDTH_FOR_CERTAINTY -> DetectedGender.UNKNOWN to "distant_unknown"
+            probFemale >= DECISIVE_FEMALE_THRESHOLD && clampedHair < 0.42f -> DetectedGender.FEMALE to "female_ensemble_match"
+            probFemale <= DECISIVE_MALE_THRESHOLD -> DetectedGender.MALE to "male_ensemble_match"
+            clampedHair >= 0.48f && probFemale < 0.72f && ensemble.maleCueCount >= 2 -> DetectedGender.MALE to "male_verified_facial_hair"
             else -> {
                 reasons.add("ambiguous_probability")
-                DetectedGender.UNKNOWN
+                DetectedGender.UNKNOWN to "ambiguous_unknown"
             }
         }
 
@@ -480,7 +479,8 @@ object FacialAppearanceAnalyzer {
             femaleCueCount = ensemble.femaleCueCount,
             maleCueCount = ensemble.maleCueCount,
             isJuvenileCautious = ensemble.isJuvenileCautious,
-            ensembleAdjustment = ensemble.netProbabilityDelta
+            ensembleAdjustment = ensemble.netProbabilityDelta,
+            decisionReason = reason
         )
     }
 

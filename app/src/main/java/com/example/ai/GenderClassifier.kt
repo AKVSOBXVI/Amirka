@@ -392,24 +392,7 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
         inputs[0].writeFloat(inputData)
         model.run(inputs, outputs)
         val rawScores = outputs[0].readFloat()
-        if (rawScores.size < 2) return null
-        val rawMale = rawScores[0]
-        val rawFemale = rawScores[1]
-        val rawSum = rawMale + rawFemale
-        return if (
-            rawMale in 0f..1.05f &&
-            rawFemale in 0f..1.05f &&
-            abs(rawSum - 1f) < 0.15f &&
-            rawSum > 1e-5f
-        ) {
-            (rawFemale / rawSum).coerceIn(0f, 1f)
-        } else {
-            val m = max(rawMale, rawFemale)
-            val expMale = exp((rawMale - m).toDouble()).toFloat()
-            val expFemale = exp((rawFemale - m).toDouble()).toFloat()
-            val expSum = expMale + expFemale
-            if (expSum > 1e-6f) (expFemale / expSum).coerceIn(0f, 1f) else 0.5f
-        }
+        return normalizeTwoClassOutput(rawScores)?.second
     }
 
     private fun initModelOnExecutor() {
@@ -588,6 +571,43 @@ class LiteRtGenderClassifier(context: Context) : GenderClassifier {
     companion object {
         private const val MODEL_ASSET_NAME = "model_gender_q.tflite"
         private const val MODEL_VERSION = "v1"
+        const val MALE_OUTPUT_INDEX = 0
+        const val FEMALE_OUTPUT_INDEX = 1
+
+        /**
+         * Normalizes raw 2-class output logits/probabilities from `model_gender_q.tflite`
+         * (`index 0 = male`, `index 1 = female`). Returns `(maleProb, femaleProb)` guaranteed
+         * to sum to `1.0f` without inverting indices.
+         */
+        fun normalizeTwoClassOutput(rawScores: FloatArray): Pair<Float, Float>? {
+            if (rawScores.size < 2) return null
+            val rawMale = rawScores[MALE_OUTPUT_INDEX]
+            val rawFemale = rawScores[FEMALE_OUTPUT_INDEX]
+            if (!rawMale.isFinite() || !rawFemale.isFinite()) return null
+            val rawSum = rawMale + rawFemale
+            return if (
+                rawMale in 0f..1.05f &&
+                rawFemale in 0f..1.05f &&
+                abs(rawSum - 1f) < 0.15f &&
+                rawSum > 1e-5f
+            ) {
+                val maleProb = (rawMale / rawSum).coerceIn(0f, 1f)
+                val femaleProb = (1f - maleProb).coerceIn(0f, 1f)
+                maleProb to femaleProb
+            } else {
+                val m = max(rawMale, rawFemale)
+                val expMale = exp((rawMale - m).toDouble()).toFloat()
+                val expFemale = exp((rawFemale - m).toDouble()).toFloat()
+                val expSum = expMale + expFemale
+                if (expSum > 1e-6f) {
+                    val femaleProb = (expFemale / expSum).coerceIn(0f, 1f)
+                    val maleProb = (1f - femaleProb).coerceIn(0f, 1f)
+                    maleProb to femaleProb
+                } else {
+                    0.5f to 0.5f
+                }
+            }
+        }
         private const val INPUT_WIDTH = 128
         private const val INPUT_HEIGHT = 128
         private const val INPUT_ELEMS = INPUT_WIDTH * INPUT_HEIGHT * 3

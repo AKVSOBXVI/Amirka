@@ -217,6 +217,8 @@ class ScreenShieldService : Service() {
     )
     @Volatile
     private var lastFaceGuardObservations: List<FaceGuardObservation> = emptyList()
+    @Volatile
+    private var lastConfidenceByTrackId: Map<Int, Float> = emptyMap()
     private val sceneAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.6f, sceneCutThreshold = 42.0f)
     private val passiveOutsideAnalyzer = FrameSceneAnalyzer(staticThreshold = 1.4f, sceneCutThreshold = 42.0f)
 
@@ -841,6 +843,11 @@ class ScreenShieldService : Service() {
                             sourceHeightPx = frameBitmap.height,
                             isStaticFrame = pending.sceneChange == SceneChangeType.STATIC
                         )
+                        if (!isProvisional) {
+                            lastConfidenceByTrackId = focusedMasks.associate {
+                                it.trackingId to it.appearanceConfidence
+                            }
+                        }
                         val overrideTrackIds = focusedMasks
                             .asSequence()
                             .filter { it.isOverrideLingerieBody }
@@ -889,7 +896,7 @@ class ScreenShieldService : Service() {
                             personFilter = activeSettings.personFilter,
                             minFemaleConfidence = minFemConf,
                             maxFemaleConfidenceForMale = maxFemForMale,
-                            blurUnknownFallback = activeSettings.blurUnknownFallback || activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN
+                            blurUnknownFallback = (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN)
                         )
                         val baseFiltered = if (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN) {
                             promotedStabilized
@@ -1213,6 +1220,7 @@ class ScreenShieldService : Service() {
                                     handoffFullBitmap.recycle()
                                 }
                             } else {
+                                view.updateTrackConfidences(lastConfidenceByTrackId)
                                 view.updateTargets(
                                     normalizedRects = predictedNorm,
                                     anglesDeg = angles,
@@ -1730,6 +1738,7 @@ class ScreenShieldService : Service() {
         blurQualityAuditor.stop()
         aiFaceGuard.stop()
         lastFaceGuardObservations = emptyList()
+        lastConfidenceByTrackId = emptyMap()
         sceneAnalyzer.reset()
         passiveOutsideAnalyzer.reset()
 
@@ -1876,8 +1885,7 @@ class ScreenShieldService : Service() {
                 frameBitmap = ownedCopy,
                 ownsBitmap = ownedCopy != null,
                 personFilter = activeSettings.personFilter,
-                blurUnknownFallback = activeSettings.blurUnknownFallback ||
-                    activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN,
+                blurUnknownFallback = (activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN),
                 observations = observations,
                 activeMasksByTrackId = masksByTrack,
                 bufferHealth = bufferHealth,
@@ -2722,6 +2730,8 @@ private class ShieldOverlayView(context: Context) : View(context) {
     // EVERY detected face (trackId) owns its own dedicated Layer A & Layer B pair (e.g. 6 faces = 12 layers).
     // Swapping one face A <-> B never affects any other face, and each face draws ONLY its single active layer.
     private val perFaceBuffers = PerFaceDoubleBufferManager<Bitmap>()
+    @Volatile
+    private var trackConfidences: Map<Int, Float> = emptyMap()
     private val contoursByTrackId = mutableMapOf<Int, List<PointF>>()
 
     private val grayscaleFilter = ColorMatrixColorFilter(
@@ -3079,6 +3089,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
         lastConfirmedNanos = 0L
         lastStepUptimeNanos = 0L
         targetNormalizedContours = emptyList()
+        trackConfidences = emptyMap()
         contoursByTrackId.clear()
         for (old in perFaceBuffers.clearAll()) {
             if (!old.isRecycled) old.recycle()
@@ -3138,10 +3149,16 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 evicted.recycle()
             }
         }
+        // Proactive equal-bounds Layer A <-> B handoff before visible stutter, confidence drop, or delay.
+        val proactiveSwaps = perFaceBuffers.proactiveStepAll(
+            nowMs = now,
+            confidenceByTrackId = trackConfidences,
+            maxFrameDelayMs = PerFaceDoubleBufferManager.DEFAULT_PROACTIVE_DELAY_MS
+        )
         // Zero-void bidirectional A <-> B failover: if an active layer goes stale/fades/recedes,
         // immediately promote standby or restore last valid backup into the opposite slot.
         val failoverSwaps = perFaceBuffers.failoverAllDegraded(now)
-        if (activeRectCount == 0 && readySwaps.isEmpty() && failoverSwaps.isEmpty()) return
+        if (activeRectCount == 0 && readySwaps.isEmpty() && proactiveSwaps.isEmpty() && failoverSwaps.isEmpty()) return
         val keepAnimating = stepLerpTowardTargets(now, frameTimeNanos)
         invalidate()
         if (keepAnimating || perFaceBuffers.hasAnyPendingReady()) {
@@ -3384,6 +3401,10 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 )
             }
         }
+    }
+
+    fun updateTrackConfidences(confidences: Map<Int, Float>) {
+        trackConfidences = confidences
     }
 
     /** Lock-free read-only snapshot of every face's Layer A/B state for the independent auditor. */
