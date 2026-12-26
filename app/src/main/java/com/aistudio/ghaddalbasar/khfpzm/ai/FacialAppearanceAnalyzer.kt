@@ -9,7 +9,7 @@ import kotlin.math.max
 
 /**
  * Probabilistic structural facial & body-proportion cues extracted from ML Kit landmarks,
- * contours, and optional pose measurements.
+ * contours, optional pose measurements, hair length, and female-only voice cues.
  */
 data class FacialStructureCues(
     val faceAspectRatio: Float?,
@@ -23,7 +23,16 @@ data class FacialStructureCues(
     val cheekFullnessRatio: Float? = null,
     val noseToFaceRatio: Float? = null,
     val shoulderToHipRatio: Float? = null,
-    val waistToHipRatio: Float? = null
+    val waistToHipRatio: Float? = null,
+    val longHairScore: Float? = null,
+    val hasLongHair: Boolean = false
+)
+
+data class FemaleVoiceCue(
+    val isActive: Boolean = false,
+    val femaleVoiceProbability: Float = 0f,
+    val pitchHz: Float? = null,
+    val sourceLabel: String = "none"
 )
 
 data class EnsembleCueEvaluation(
@@ -37,7 +46,8 @@ data class EnsembleCueEvaluation(
     val coOccurrenceConfirmed: Boolean,
     val maleProfileMatched: Boolean = false,
     val femaleProfileMatched: Boolean = false,
-    val profileMatch: String = "NEUTRAL_PROFILE"
+    val profileMatch: String = "NEUTRAL_PROFILE",
+    val femaleVoiceApplied: Boolean = false
 )
 
 data class MaleStructuralProfile(
@@ -57,18 +67,24 @@ data class MaleStructuralProfile(
 
 data class FemaleStructuralProfile(
     val name: String = "FEMALE_PROFILE",
-    val jawMaxWidthRatio: Float = 0.75f,
-    val chinMaxSharpnessRatio: Float = 0.36f,
-    val browMinEyeSpacingRatio: Float = 0.100f,
-    val browMinArchRatio: Float = 0.11f,
-    val browMaxThicknessRatio: Float = 0.045f,
-    val browRidgeMaxProminence: Float = 0.45f,
-    val cheekMinFullnessRatio: Float = 1.22f,
-    val noseMaxFaceRatio: Float = 0.21f,
-    val shoulderToHipMaxRatio: Float = 1.06f,
-    val waistToHipMaxRatio: Float = 0.78f,
-    val absentFacialHairMaxScore: Float = 0.14f,
-    val minCoOccurringCues: Int = 2
+    val jawMaxWidthRatio: Float = 0.82f,
+    val chinMaxSharpnessRatio: Float = 0.44f,
+    val browMinEyeSpacingRatio: Float = 0.085f,
+    val browMinArchRatio: Float = 0.09f,
+    val browMaxThicknessRatio: Float = 0.055f,
+    val browRidgeMaxProminence: Float = 0.52f,
+    val cheekMinFullnessRatio: Float = 1.14f,
+    val noseMaxFaceRatio: Float = 0.25f,
+    val shoulderToHipMaxRatio: Float = 1.12f,
+    val waistToHipMaxRatio: Float = 0.84f,
+    val absentFacialHairMaxScore: Float = 0.08f,
+    val longHairMinScore: Float = 0.45f,
+    val requireNoMustacheOrBeard: Boolean = true,
+    val requireLongHair: Boolean = true,
+    val voiceAssistEnabled: Boolean = true,
+    val minDistanceFaceWidthRatio: Float = 0.02f,
+    val maxCloseFaceWidthRatio: Float = 0.98f,
+    val minCoOccurringCues: Int = 1
 )
 
 data class ModelOutputOrientationCheck(
@@ -101,14 +117,21 @@ data class FacialAppearanceReport(
     val maleProfileMatched: Boolean = false,
     val femaleProfileMatched: Boolean = false,
     val femaleAudit: FemaleAuditResult? = null,
-    val maleAudit: MaleAuditResult? = null
+    val maleAudit: MaleAuditResult? = null,
+    val voiceCue: FemaleVoiceCue = FemaleVoiceCue(),
+    val distanceRangeSupported: Boolean = true
 ) {
     fun shouldBlurForFilter(
         personFilter: PersonFilter,
         blurUnknownFallback: Boolean = false
     ): Boolean = when (personFilter) {
         PersonFilter.WOMEN_AND_MEN -> true
-        PersonFilter.WOMEN_ONLY -> predictedGender == DetectedGender.FEMALE
+        PersonFilter.WOMEN_ONLY -> {
+            val noFacialHair = facialHairScore <= FacialAppearanceAnalyzer.FEMALE_PROFILE.absentFacialHairMaxScore
+            val voiceSupportsFemale = voiceCue.isActive && voiceCue.femaleVoiceProbability >= 0.65f
+            (predictedGender == DetectedGender.FEMALE && noFacialHair) ||
+                (voiceSupportsFemale && noFacialHair && predictedGender != DetectedGender.MALE)
+        }
         PersonFilter.MEN_ONLY -> predictedGender == DetectedGender.MALE
     }
 
@@ -132,121 +155,150 @@ data class FacialAppearanceReport(
 }
 
 enum class ActiveBlurLayer {
-    LAYER_A,
-    LAYER_B
+    LAYER_A
 }
 
-data class DualLayerFrame(
+data class SingleLayerFrame(
     val trackId: String,
-    val unifiedBounds: RectF,
-    val layerAAlpha: Float,
-    val layerBAlpha: Float,
-    val frontLayer: ActiveBlurLayer,
-    val isOverrideLingerieBody: Boolean = false,
-    val layerABounds: RectF = RectF(unifiedBounds),
-    val layerBBounds: RectF = RectF(unifiedBounds)
+    val bounds: RectF,
+    val alpha: Float,
+    val isStaticFrozen: Boolean,
+    val isOverrideLingerieBody: Boolean = false
 )
 
-class PredictiveLayerABCoordinator(
-    private val staleThresholdMs: Long = 45L,
-    private val handoffLeadMs: Long = 12L,
+/**
+ * Single-layer (Layer A only) mask stabilizer:
+ * - Freezes bounds completely (velocity = 0) when the face is static inside the dead-zone.
+ * - Tracks smoothly frame-by-frame with short velocity prediction when moving or briefly missing.
+ */
+class SingleLayerBlurCoordinator(
+    private val staticDeadZoneNorm: Float = 0.012f,
     private val holdTimeoutMs: Long = 900L,
-    private val stableFramesToReturnToA: Int = 3
+    private val maxPredictionMs: Long = 140L
 ) {
-    private val lastBounds = RectF()
-    private var hasInitializedBounds = false
+    private val currentBounds = RectF()
+    private var hasInitialized = false
     private var lastGoodTimestampMs = 0L
-    private var lastConfidence = 1f
-    private var frontLayer = ActiveBlurLayer.LAYER_A
-    private var consecutiveStableFrames = 0
+    private var vxLeft = 0f
+    private var vyTop = 0f
+    private var vxRight = 0f
+    private var vyBottom = 0f
 
     fun step(
         trackId: String,
         detectedBounds: RectF?,
-        confidence: Float,
         nowMs: Long,
-        frameBudgetRemainingMs: Long,
         isOverrideLingerieBody: Boolean
-    ): DualLayerFrame? {
-        val freshBounds = detectedBounds
-        val validRect = freshBounds != null &&
-            !freshBounds.isEmpty &&
-            freshBounds.left.isFinite() &&
-            freshBounds.top.isFinite() &&
-            freshBounds.right.isFinite() &&
-            freshBounds.bottom.isFinite()
-        val hasFreshTarget = validRect
+    ): SingleLayerFrame? {
+        val valid = detectedBounds != null &&
+            !detectedBounds.isEmpty &&
+            detectedBounds.left.isFinite() &&
+            detectedBounds.top.isFinite() &&
+            detectedBounds.right.isFinite() &&
+            detectedBounds.bottom.isFinite()
 
-        if (hasFreshTarget) {
-            lastBounds.set(
-                freshBounds!!.left.coerceIn(0f, 1f),
-                freshBounds.top.coerceIn(0f, 1f),
-                freshBounds.right.coerceIn(0f, 1f),
-                freshBounds.bottom.coerceIn(0f, 1f)
+        if (valid) {
+            val target = RectF(
+                detectedBounds!!.left.coerceIn(0f, 1f),
+                detectedBounds.top.coerceIn(0f, 1f),
+                detectedBounds.right.coerceIn(0f, 1f),
+                detectedBounds.bottom.coerceIn(0f, 1f)
             )
-            hasInitializedBounds = true
-            lastGoodTimestampMs = nowMs
-            lastConfidence = confidence.coerceIn(0f, 1f)
-        } else {
-            if (!hasInitializedBounds) return null
-            val expired = (nowMs - lastGoodTimestampMs) > holdTimeoutMs
-            if (expired && !isOverrideLingerieBody) return null
-        }
-
-        val ageMs = (nowMs - lastGoodTimestampMs).coerceAtLeast(0L)
-        val aboutToStall = !hasFreshTarget ||
-            ageMs >= (staleThresholdMs - handoffLeadMs).coerceAtLeast(0L) ||
-            frameBudgetRemainingMs <= handoffLeadMs
-
-        frontLayer = if (aboutToStall) {
-            consecutiveStableFrames = 0
-            ActiveBlurLayer.LAYER_B
-        } else if (frontLayer == ActiveBlurLayer.LAYER_B) {
-            consecutiveStableFrames++
-            if (consecutiveStableFrames >= stableFramesToReturnToA) {
-                consecutiveStableFrames = 0
-                ActiveBlurLayer.LAYER_A
-            } else {
-                ActiveBlurLayer.LAYER_B
+            if (!hasInitialized) {
+                currentBounds.set(target)
+                hasInitialized = true
+                lastGoodTimestampMs = nowMs
+                clearVelocity()
+                return SingleLayerFrame(
+                    trackId = trackId,
+                    bounds = RectF(currentBounds),
+                    alpha = 1f,
+                    isStaticFrozen = true,
+                    isOverrideLingerieBody = isOverrideLingerieBody
+                )
             }
-        } else {
-            consecutiveStableFrames = 0
-            ActiveBlurLayer.LAYER_A
+
+            val dtSec = ((nowMs - lastGoodTimestampMs).coerceAtLeast(1L)) / 1000f
+            val deltaMax = maxOf(
+                abs(target.left - currentBounds.left),
+                abs(target.top - currentBounds.top),
+                abs(target.right - currentBounds.right),
+                abs(target.bottom - currentBounds.bottom)
+            )
+
+            // Static face: lock mask completely with zero jitter.
+            if (deltaMax <= staticDeadZoneNorm) {
+                clearVelocity()
+                lastGoodTimestampMs = nowMs
+                return SingleLayerFrame(
+                    trackId = trackId,
+                    bounds = RectF(currentBounds),
+                    alpha = 1f,
+                    isStaticFrozen = true,
+                    isOverrideLingerieBody = isOverrideLingerieBody
+                )
+            }
+
+            // Moving face: follow tightly frame-by-frame and update velocity.
+            vxLeft = ((target.left - currentBounds.left) / dtSec).coerceIn(-2.5f, 2.5f)
+            vyTop = ((target.top - currentBounds.top) / dtSec).coerceIn(-2.5f, 2.5f)
+            vxRight = ((target.right - currentBounds.right) / dtSec).coerceIn(-2.5f, 2.5f)
+            vyBottom = ((target.bottom - currentBounds.bottom) / dtSec).coerceIn(-2.5f, 2.5f)
+
+            val followAlpha = 0.72f
+            currentBounds.set(
+                (currentBounds.left + (target.left - currentBounds.left) * followAlpha).coerceIn(0f, 1f),
+                (currentBounds.top + (target.top - currentBounds.top) * followAlpha).coerceIn(0f, 1f),
+                (currentBounds.right + (target.right - currentBounds.right) * followAlpha).coerceIn(0f, 1f),
+                (currentBounds.bottom + (target.bottom - currentBounds.bottom) * followAlpha).coerceIn(0f, 1f)
+            )
+            lastGoodTimestampMs = nowMs
+            return SingleLayerFrame(
+                trackId = trackId,
+                bounds = RectF(currentBounds),
+                alpha = 1f,
+                isStaticFrozen = false,
+                isOverrideLingerieBody = isOverrideLingerieBody
+            )
         }
 
-        val unified = RectF(lastBounds)
-        return if (frontLayer == ActiveBlurLayer.LAYER_B) {
-            DualLayerFrame(
-                trackId = trackId,
-                unifiedBounds = unified,
-                layerAAlpha = if (hasFreshTarget) 0.35f else 0f,
-                layerBAlpha = 1f,
-                frontLayer = ActiveBlurLayer.LAYER_B,
-                isOverrideLingerieBody = isOverrideLingerieBody,
-                layerABounds = RectF(unified),
-                layerBBounds = RectF(unified)
+        if (!hasInitialized) return null
+        val elapsedMs = (nowMs - lastGoodTimestampMs).coerceAtLeast(0L)
+        if (elapsedMs > holdTimeoutMs && !isOverrideLingerieBody) return null
+
+        if (elapsedMs <= maxPredictionMs) {
+            val predSec = (elapsedMs / 1000f) * 0.35f
+            currentBounds.set(
+                (currentBounds.left + vxLeft * predSec).coerceIn(0f, 1f),
+                (currentBounds.top + vyTop * predSec).coerceIn(0f, 1f),
+                (currentBounds.right + vxRight * predSec).coerceIn(0f, 1f),
+                (currentBounds.bottom + vyBottom * predSec).coerceIn(0f, 1f)
             )
         } else {
-            DualLayerFrame(
-                trackId = trackId,
-                unifiedBounds = unified,
-                layerAAlpha = 1f,
-                layerBAlpha = 0.25f,
-                frontLayer = ActiveBlurLayer.LAYER_A,
-                isOverrideLingerieBody = isOverrideLingerieBody,
-                layerABounds = RectF(unified),
-                layerBBounds = RectF(unified)
-            )
+            clearVelocity()
         }
+
+        return SingleLayerFrame(
+            trackId = trackId,
+            bounds = RectF(currentBounds),
+            alpha = if (elapsedMs <= holdTimeoutMs) 1f else 0.9f,
+            isStaticFrozen = elapsedMs > maxPredictionMs,
+            isOverrideLingerieBody = isOverrideLingerieBody
+        )
     }
 
     fun reset() {
-        lastBounds.setEmpty()
-        hasInitializedBounds = false
+        currentBounds.setEmpty()
+        hasInitialized = false
         lastGoodTimestampMs = 0L
-        lastConfidence = 1f
-        frontLayer = ActiveBlurLayer.LAYER_A
-        consecutiveStableFrames = 0
+        clearVelocity()
+    }
+
+    private fun clearVelocity() {
+        vxLeft = 0f
+        vyTop = 0f
+        vxRight = 0f
+        vyBottom = 0f
     }
 }
 
@@ -257,16 +309,17 @@ object FacialAppearanceAnalyzer {
 
     const val MODEL_ASSET_LABEL = "litert:model_gender_q.tflite"
     const val MIN_SHARPNESS_FOR_DECISION = 3.5f
-    const val MIN_NORM_FACE_WIDTH_FOR_CERTAINTY = 0.050f
-    const val MAX_YAW_DEG_FOR_DECISION = 38f
+    const val MIN_NORM_FACE_WIDTH_FOR_CERTAINTY = 0.020f
+    const val MAX_YAW_DEG_FOR_DECISION = 45f
     const val SHARP_YAW_DAMP_DEG = 28f
     const val JUVENILE_CAUTION_SCORE = 0.55f
     const val DECISIVE_FEMALE_THRESHOLD = 0.62f
     const val DECISIVE_MALE_THRESHOLD = 0.40f
     const val VERIFIED_FACIAL_HAIR_BLOCK_THRESHOLD = 0.30f
-    const val MAX_STRUCTURE_WEIGHT_ADJUSTMENT = 0.20f
-    const val MAX_FACIAL_HAIR_ADJUSTMENT = 0.24f
-    private const val MIN_GENDER_MARGIN = 0.015f
+    const val MAX_STRUCTURE_WEIGHT_ADJUSTMENT = 0.22f
+    const val MAX_FACIAL_HAIR_ADJUSTMENT = 0.28f
+    const val MAX_FEMALE_VOICE_ADJUSTMENT = 0.14f
+    private const val MIN_GENDER_MARGIN = 0.012f
 
     fun checkModelOutputOrientation(
         maleProb: Float,
@@ -313,7 +366,8 @@ object FacialAppearanceAnalyzer {
         noseBottomContour: List<PointF> = emptyList(),
         shoulderToHipRatio: Float? = null,
         waistToHipRatio: Float? = null,
-        browRidgeProminenceHint: Float? = null
+        browRidgeProminenceHint: Float? = null,
+        longHairScore: Float? = null
     ): FacialStructureCues {
         val fw = faceBounds.width()
         val fh = faceBounds.height()
@@ -368,6 +422,8 @@ object FacialAppearanceAnalyzer {
             computeBrowThickness(rightEyebrowTopContour, rightEyebrowBottomContour, fh)
         )
         val noseToFace = spanX(noseBottomContour)?.let { (it / fw).coerceIn(0.08f, 0.65f) }
+        val hairScore = longHairScore?.coerceIn(0f, 1f)
+        val hasLongHair = (hairScore ?: 0f) >= FEMALE_PROFILE.longHairMinScore
 
         return FacialStructureCues(
             faceAspectRatio = aspect,
@@ -387,7 +443,9 @@ object FacialAppearanceAnalyzer {
             cheekFullnessRatio = cheekFullness,
             noseToFaceRatio = noseToFace,
             shoulderToHipRatio = shoulderToHipRatio?.coerceIn(0.55f, 2.2f),
-            waistToHipRatio = waistToHipRatio?.coerceIn(0.45f, 1.5f)
+            waistToHipRatio = waistToHipRatio?.coerceIn(0.45f, 1.5f),
+            longHairScore = hairScore,
+            hasLongHair = hasLongHair
         )
     }
 
@@ -397,9 +455,11 @@ object FacialAppearanceAnalyzer {
         lightingSkewed: Boolean = false,
         shadowLikely: Boolean = false,
         yawDeg: Float = 0f,
-        childScore: Float = 0f
+        childScore: Float = 0f,
+        femaleVoiceCue: FemaleVoiceCue = FemaleVoiceCue()
     ): EnsembleCueEvaluation {
         val facialHair = facialHairScore.coerceIn(0f, 1f)
+        val hasNoMustacheOrBeard = facialHair <= FEMALE_PROFILE.absentFacialHairMaxScore
 
         var femaleCount = 0
         var maleCount = 0
@@ -414,7 +474,7 @@ object FacialAppearanceAnalyzer {
             (chin != null && chin >= MALE_PROFILE.chinMinBroadnessRatio)
         if (femaleJaw && !maleJaw) {
             femaleCount++
-            if (jaw != null && jaw <= FEMALE_PROFILE.jawMaxWidthRatio) femaleSum += 0.040f
+            if (jaw != null && jaw <= FEMALE_PROFILE.jawMaxWidthRatio) femaleSum += 0.045f
             if (chin != null && chin <= FEMALE_PROFILE.chinMaxSharpnessRatio) femaleSum += 0.030f
         } else if (maleJaw && !femaleJaw) {
             maleCount++
@@ -476,6 +536,22 @@ object FacialAppearanceAnalyzer {
             maleSum += 0.055f
         }
 
+        val longHair = cues.longHairScore
+        if (longHair != null && longHair >= FEMALE_PROFILE.longHairMinScore && hasNoMustacheOrBeard) {
+            femaleCount++
+            femaleSum += 0.055f
+        }
+
+        val voiceApplied = FEMALE_PROFILE.voiceAssistEnabled &&
+            femaleVoiceCue.isActive &&
+            hasNoMustacheOrBeard
+        val voiceBoost = if (voiceApplied) {
+            femaleCount++
+            (femaleVoiceCue.femaleVoiceProbability.coerceIn(0f, 1f) * MAX_FEMALE_VOICE_ADJUSTMENT)
+        } else {
+            0f
+        }
+
         val hairWeight = if (facialHair >= MALE_PROFILE.verifiedFacialHairMinScore) {
             maleCount++
             (facialHair * MAX_FACIAL_HAIR_ADJUSTMENT).coerceIn(0f, MAX_FACIAL_HAIR_ADJUSTMENT)
@@ -483,20 +559,22 @@ object FacialAppearanceAnalyzer {
             0f
         }
 
-        val totalFemaleWeight = femaleSum.coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT)
+        val totalFemaleWeight = (femaleSum + voiceBoost).coerceAtMost(
+            MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FEMALE_VOICE_ADJUSTMENT
+        )
         val totalMaleWeight = (maleSum + hairWeight)
             .coerceAtMost(MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FACIAL_HAIR_ADJUSTMENT)
 
         val netDelta = (totalFemaleWeight - totalMaleWeight).coerceIn(
             -(MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FACIAL_HAIR_ADJUSTMENT),
-            MAX_STRUCTURE_WEIGHT_ADJUSTMENT
+            MAX_STRUCTURE_WEIGHT_ADJUSTMENT + MAX_FEMALE_VOICE_ADJUSTMENT
         )
 
         val maleProfileMatched = maleCount > 0 && (
             totalMaleWeight > totalFemaleWeight ||
                 (totalMaleWeight == totalFemaleWeight && maleCount > femaleCount)
             )
-        val femaleProfileMatched = femaleCount > 0 && (
+        val femaleProfileMatched = hasNoMustacheOrBeard && femaleCount > 0 && (
             totalFemaleWeight > totalMaleWeight ||
                 (totalFemaleWeight == totalMaleWeight && femaleCount > maleCount)
             )
@@ -518,7 +596,8 @@ object FacialAppearanceAnalyzer {
             coOccurrenceConfirmed = maleCount > 0 || femaleCount > 0,
             maleProfileMatched = maleProfileMatched,
             femaleProfileMatched = femaleProfileMatched,
-            profileMatch = profileLabel
+            profileMatch = profileLabel,
+            femaleVoiceApplied = voiceApplied
         )
     }
 
@@ -532,7 +611,8 @@ object FacialAppearanceAnalyzer {
         shadowLikely: Boolean = false,
         faceNormWidth: Float = 0.16f,
         yawDeg: Float = 0f,
-        childScore: Float = 0f
+        childScore: Float = 0f,
+        femaleVoiceCue: FemaleVoiceCue = FemaleVoiceCue()
     ): FacialAppearanceReport {
         val hasValidModel = hasModelScore && modelFemaleProbability != null && modelFemaleProbability.isFinite()
         val modelFemArg = if (hasValidModel) modelFemaleProbability!!.coerceIn(0f, 1f) else null
@@ -550,9 +630,11 @@ object FacialAppearanceAnalyzer {
 
         val ensemble = evaluateEnsembleCues(
             cues = structureCues,
-            facialHairScore = facialHairScore
+            facialHairScore = facialHairScore,
+            femaleVoiceCue = femaleVoiceCue
         )
         val hair = ensemble.verifiedFacialHairScore
+        val noMustacheOrBeard = hair <= FEMALE_PROFILE.absentFacialHairMaxScore
 
         val orientationCheck = if (hasValidModel) {
             checkModelOutputOrientation(
@@ -572,13 +654,21 @@ object FacialAppearanceAnalyzer {
         val rawConfidence = max(probFemale, probMale)
         val margin = abs(probFemale - probMale)
 
+        val inSupportedDistance = faceNormWidth in FEMALE_PROFILE.minDistanceFaceWidthRatio..FEMALE_PROFILE.maxCloseFaceWidthRatio
+
         val (predicted, reason) = when {
-            margin >= MIN_GENDER_MARGIN && probFemale > probMale ->
-                DetectedGender.FEMALE to if (hasValidModel) "female_shape_match" else "female_shape_cues_only"
+            !noMustacheOrBeard && (hair >= MALE_PROFILE.verifiedFacialHairHardBlockScore || probMale >= probFemale) ->
+                DetectedGender.MALE to "facial_hair_blocks_female"
+            margin >= MIN_GENDER_MARGIN && probFemale > probMale && noMustacheOrBeard ->
+                DetectedGender.FEMALE to if (ensemble.femaleVoiceApplied) "female_shape_and_voice" else "female_shape_match"
             margin >= MIN_GENDER_MARGIN && probMale > probFemale ->
                 DetectedGender.MALE to if (hasValidModel) "male_shape_match" else "male_shape_cues_only"
-            femaleAudit.isMatch && !maleAudit.isMatch -> DetectedGender.FEMALE to femaleAudit.decisionReason
-            maleAudit.isMatch && !femaleAudit.isMatch -> DetectedGender.MALE to maleAudit.decisionReason
+            femaleAudit.isMatch && !maleAudit.isMatch && noMustacheOrBeard ->
+                DetectedGender.FEMALE to femaleAudit.decisionReason
+            maleAudit.isMatch && !femaleAudit.isMatch ->
+                DetectedGender.MALE to maleAudit.decisionReason
+            ensemble.femaleVoiceApplied && noMustacheOrBeard ->
+                DetectedGender.FEMALE to "female_voice_assist_match"
             else -> DetectedGender.UNKNOWN to "neutral_shape_tie"
         }
 
@@ -606,7 +696,9 @@ object FacialAppearanceAnalyzer {
             maleProfileMatched = ensemble.maleProfileMatched,
             femaleProfileMatched = ensemble.femaleProfileMatched,
             femaleAudit = femaleAudit,
-            maleAudit = maleAudit
+            maleAudit = maleAudit,
+            voiceCue = femaleVoiceCue,
+            distanceRangeSupported = inSupportedDistance
         )
     }
 
