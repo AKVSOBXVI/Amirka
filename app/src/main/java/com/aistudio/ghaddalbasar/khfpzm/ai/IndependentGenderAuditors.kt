@@ -118,7 +118,8 @@ object FemaleAppearanceAuditor {
             cueBoost += 0.030f
         }
 
-        val hasLongHair = (cues.longHairHint == true) ||
+        val hasLongHair = cues.hasLongHair ||
+            (cues.longHairHint == true) ||
             (cues.longHairScore != null && cues.longHairScore >= REFERENCE_PROFILE.longHairMinScore)
         if (hasLongHair) {
             matched.add("long_hair")
