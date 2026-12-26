@@ -159,133 +159,7 @@ data class FacialAppearanceReport(
 }
 
 enum class ActiveBlurLayer {
-    LAYER_A,
-    LAYER_B
-}
-
-data class LayerABFrame(
-    val trackId: String,
-    val unifiedBounds: RectF,
-    val layerABounds: RectF,
-    val layerBBounds: RectF,
-    val frontLayer: ActiveBlurLayer,
-    val layerAAlpha: Float,
-    val layerBAlpha: Float,
-    val isOverrideLingerieBody: Boolean = false,
-    val isPredictedHold: Boolean = false
-)
-
-/**
- * Legacy equal-bounds Layer A/B coordinator retained for compatibility with existing A/B tests.
- * Always rejects invalid/negative TrackIDs and clears state after [holdTimeoutMs] expires
- * (zero phantom masks in empty space, even for OVERRIDE_LINGERIE_BODY).
- * Live single-layer rendering uses [SingleLayerBlurCoordinator] (`LAYER_A` only).
- */
-class PredictiveLayerABCoordinator(
-    private val staleThresholdMs: Long = 45L,
-    private val handoffLeadMs: Long = 12L,
-    private val holdTimeoutMs: Long = 900L,
-    private val stableFramesToReturnToA: Int = 3,
-    private val lowConfidenceThreshold: Float = 0.60f
-) {
-    private val unifiedBounds = RectF()
-    private var hasTarget = false
-    private var lastTrackId = ""
-    private var lastGoodTimestampMs = 0L
-    private var frontLayer = ActiveBlurLayer.LAYER_A
-    private var consecutiveHealthyFrames = 0
-    private var lastOverride = false
-
-    fun step(
-        trackId: String,
-        detectedBounds: RectF?,
-        confidence: Float,
-        nowMs: Long,
-        frameBudgetRemainingMs: Long = 16L,
-        isOverrideLingerieBody: Boolean = false
-    ): LayerABFrame? {
-        if (!SingleLayerBlurCoordinator.isRealTrackId(trackId)) {
-            return null
-        }
-
-        val validFresh = detectedBounds != null && SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(detectedBounds)
-        if (validFresh) {
-            val clamped = RectF(
-                detectedBounds.left.coerceIn(0f, 1f),
-                detectedBounds.top.coerceIn(0f, 1f),
-                detectedBounds.right.coerceIn(0f, 1f),
-                detectedBounds.bottom.coerceIn(0f, 1f)
-            )
-            val isNewTrack = !hasTarget || lastTrackId != trackId
-            val frameGapMs = if (isNewTrack) 0L else (nowMs - lastGoodTimestampMs).coerceAtLeast(0L)
-            unifiedBounds.set(clamped)
-            hasTarget = true
-            lastTrackId = trackId
-            lastGoodTimestampMs = nowMs
-            lastOverride = isOverrideLingerieBody
-
-            val proactiveSwapNeeded = !isNewTrack && (
-                confidence < lowConfidenceThreshold ||
-                    frameBudgetRemainingMs <= handoffLeadMs ||
-                    frameGapMs >= staleThresholdMs
-                )
-            if (proactiveSwapNeeded) {
-                frontLayer = ActiveBlurLayer.LAYER_B
-                consecutiveHealthyFrames = 0
-            } else if (frontLayer == ActiveBlurLayer.LAYER_B) {
-                consecutiveHealthyFrames++
-                if (consecutiveHealthyFrames >= stableFramesToReturnToA.coerceAtLeast(1)) {
-                    frontLayer = ActiveBlurLayer.LAYER_A
-                    consecutiveHealthyFrames = 0
-                }
-            }
-
-            return LayerABFrame(
-                trackId = trackId,
-                unifiedBounds = RectF(unifiedBounds),
-                layerABounds = RectF(unifiedBounds),
-                layerBBounds = RectF(unifiedBounds),
-                frontLayer = frontLayer,
-                layerAAlpha = if (frontLayer == ActiveBlurLayer.LAYER_A) 1f else 0f,
-                layerBAlpha = if (frontLayer == ActiveBlurLayer.LAYER_B) 1f else 0f,
-                isOverrideLingerieBody = lastOverride,
-                isPredictedHold = false
-            )
-        }
-
-        if (!hasTarget || lastTrackId != trackId) {
-            return null
-        }
-        val elapsedMs = (nowMs - lastGoodTimestampMs).coerceAtLeast(0L)
-        if (elapsedMs > holdTimeoutMs.coerceAtLeast(0L)) {
-            reset()
-            return null
-        }
-
-        frontLayer = ActiveBlurLayer.LAYER_B
-        consecutiveHealthyFrames = 0
-        return LayerABFrame(
-            trackId = trackId,
-            unifiedBounds = RectF(unifiedBounds),
-            layerABounds = RectF(unifiedBounds),
-            layerBBounds = RectF(unifiedBounds),
-            frontLayer = frontLayer,
-            layerAAlpha = 0f,
-            layerBAlpha = 1f,
-            isOverrideLingerieBody = lastOverride,
-            isPredictedHold = true
-        )
-    }
-
-    fun reset() {
-        unifiedBounds.setEmpty()
-        hasTarget = false
-        lastTrackId = ""
-        lastGoodTimestampMs = 0L
-        frontLayer = ActiveBlurLayer.LAYER_A
-        consecutiveHealthyFrames = 0
-        lastOverride = false
-    }
+    LAYER_A
 }
 
 object FacialAppearanceAnalyzer {
@@ -294,11 +168,6 @@ object FacialAppearanceAnalyzer {
     val FEMALE_PROFILE = FemaleStructuralProfile()
 
     const val MODEL_ASSET_LABEL = "litert:model_gender_q.tflite"
-    const val MIN_SHARPNESS_FOR_DECISION = 3.5f
-    const val MIN_NORM_FACE_WIDTH_FOR_CERTAINTY = 0.020f
-    const val MAX_YAW_DEG_FOR_DECISION = 45f
-    const val SHARP_YAW_DAMP_DEG = 28f
-    const val JUVENILE_CAUTION_SCORE = 0.55f
     const val DECISIVE_FEMALE_THRESHOLD = 0.62f
     const val DECISIVE_MALE_THRESHOLD = 0.40f
     const val VERIFIED_FACIAL_HAIR_BLOCK_THRESHOLD = 0.30f
@@ -626,7 +495,8 @@ object FacialAppearanceAnalyzer {
             cues = structureCues,
             facialHairScore = facialHairScore,
             modelFemaleProbability = modelFemArg,
-            femaleVoiceScore = resolvedVoiceScore
+            femaleVoiceScore = resolvedVoiceScore,
+            femaleVoiceCue = resolvedVoiceCue
         )
         val maleAudit = MaleAppearanceAuditor.audit(
             cues = structureCues,
@@ -661,8 +531,6 @@ object FacialAppearanceAnalyzer {
         val probMale = (1f - probFemale).coerceIn(0f, 1f)
         val rawConfidence = max(probFemale, probMale)
         val margin = abs(probFemale - probMale)
-
-        val inSupportedDistance = faceNormWidth in FEMALE_PROFILE.minDistanceFaceWidthRatio..FEMALE_PROFILE.maxCloseFaceWidthRatio
 
         val (predicted, reason) = when {
             orientationCheck?.inversionSuspected == true -> {
@@ -715,8 +583,8 @@ object FacialAppearanceAnalyzer {
             femaleProfileMatched = ensemble.femaleProfileMatched,
             femaleAudit = femaleAudit,
             maleAudit = maleAudit,
-            voiceCue = femaleVoiceCue,
-            distanceRangeSupported = inSupportedDistance
+            voiceCue = resolvedVoiceCue,
+            distanceRangeSupported = true
         )
     }
 

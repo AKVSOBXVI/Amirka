@@ -62,7 +62,8 @@ object FemaleAppearanceAuditor {
         cues: FacialStructureCues,
         facialHairScore: Float,
         modelFemaleProbability: Float? = null,
-        femaleVoiceScore: Float? = null
+        femaleVoiceScore: Float? = null,
+        femaleVoiceCue: FemaleVoiceCue? = null
     ): FemaleAuditResult {
         val hair = facialHairScore.coerceIn(0f, 1f)
         val exceedsCleanFaceLimit = hair > REFERENCE_PROFILE.maxFacialHairScore
@@ -122,7 +123,9 @@ object FemaleAppearanceAuditor {
         }
 
         // Female-only voice cue integration (works across both close and far distances; never leaks to male auditor).
-        val validVoice = femaleVoiceScore?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+        val rawVoice = femaleVoiceScore?.takeIf { it.isFinite() }
+            ?: femaleVoiceCue?.takeIf { it.isActive && it.femaleVoiceProbability.isFinite() }?.femaleVoiceProbability
+        val validVoice = rawVoice?.coerceIn(0f, 1f)
         val voiceApplied = validVoice != null && validVoice >= REFERENCE_PROFILE.femaleVoiceMinScore
         val voiceBoost = if (voiceApplied) {
             matched.add("female_voice")

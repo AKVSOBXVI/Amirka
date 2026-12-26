@@ -24,6 +24,7 @@ import com.example.domain.model.PowerProfile
 import com.example.domain.model.ScreenShieldStatus
 import com.example.service.ScreenShieldService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -54,6 +55,7 @@ class GhaddViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _studioState = MutableStateFlow(StudioUiState())
     val studioState: StateFlow<StudioUiState> = _studioState.asStateFlow()
+    private var reprocessJob: Job? = null
 
     fun setPersonFilter(filter: PersonFilter) {
         viewModelScope.launch {
@@ -128,7 +130,8 @@ class GhaddViewModel(application: Application) : AndroidViewModel(application) {
             blurIntensity = intensity,
             grayscaleBlur = grayscale
         )
-        viewModelScope.launch {
+        reprocessJob?.cancel()
+        reprocessJob = viewModelScope.launch {
             processBitmap(original, overrideSettings, incrementStats = false)
         }
     }
@@ -224,7 +227,11 @@ class GhaddViewModel(application: Application) : AndroidViewModel(application) {
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(intent, "مشاركة الصورة المموّهة"))
+            runCatching {
+                context.startActivity(Intent.createChooser(intent, "مشاركة الصورة المموّهة"))
+            }.onFailure {
+                _studioState.value = _studioState.value.copy(message = "لا يوجد تطبيق متاح للمشاركة")
+            }
         }
     }
 
@@ -239,12 +246,14 @@ class GhaddViewModel(application: Application) : AndroidViewModel(application) {
             MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
         }
         val maxDim = 1440
-        if (maxOf(raw.width, raw.height) > maxDim) {
+        val processed = if (maxOf(raw.width, raw.height) > maxDim) {
             val scale = maxDim.toFloat() / maxOf(raw.width, raw.height).toFloat()
             Bitmap.createScaledBitmap(raw, (raw.width * scale).toInt().coerceAtLeast(1), (raw.height * scale).toInt().coerceAtLeast(1), true)
         } else {
             raw.copy(Bitmap.Config.ARGB_8888, true)
         }
+        if (processed !== raw && !raw.isRecycled) raw.recycle()
+        processed
     }.getOrNull()
 
     override fun onCleared() {

@@ -5,10 +5,12 @@ import com.aistudio.ghaddalbasar.khfpzm.ai.ActiveBlurLayer
 import com.aistudio.ghaddalbasar.khfpzm.ai.FacialAppearanceAnalyzer
 import com.aistudio.ghaddalbasar.khfpzm.ai.FacialStructureCues
 import com.aistudio.ghaddalbasar.khfpzm.ai.FemaleAppearanceAuditor
+import com.aistudio.ghaddalbasar.khfpzm.ai.FemaleVoiceCue
 import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedGenderBlurEngine
 import com.aistudio.ghaddalbasar.khfpzm.ai.IndependentGenderFilterResolver
 import com.aistudio.ghaddalbasar.khfpzm.ai.MaleAppearanceAuditor
 import com.aistudio.ghaddalbasar.khfpzm.ai.SingleLayerBlurCoordinator
+import com.aistudio.ghaddalbasar.khfpzm.audit.BlurMode
 import com.example.domain.model.DetectedFaceRegion
 import com.example.domain.model.DetectedGender
 import com.example.domain.model.PersonFilter
@@ -285,5 +287,106 @@ class AntiRandomBlurAndSingleLayerTest {
         )
         assertTrue(confirmedDenseBeard.hasFacialHairCue)
         assertTrue(confirmedDenseBeard.isMatch)
+    }
+
+    @Test
+    fun `FemaleVoiceCue works across close and far distances only in female path with no extra gates`() {
+        val neutralCues = FacialStructureCues(
+            faceAspectRatio = 1.25f,
+            jawToFaceWidthRatio = 0.75f,
+            chinSharpnessRatio = 0.36f,
+            browToEyeSpacingRatio = 0.11f,
+            landmarksAvailable = true,
+            browArchRatio = 0.10f,
+            cheekFullnessRatio = 1.22f
+        )
+        val activeVoice = FemaleVoiceCue(
+            isActive = true,
+            femaleVoiceProbability = 0.88f,
+            pitchHz = 225f,
+            sourceLabel = "mic_female"
+        )
+
+        val directAudit = FemaleAppearanceAuditor.audit(
+            cues = neutralCues,
+            facialHairScore = 0.0f,
+            modelFemaleProbability = 0.50f,
+            femaleVoiceCue = activeVoice
+        )
+        assertTrue(directAudit.isMatch)
+        assertTrue(directAudit.femaleVoiceApplied)
+        assertTrue(directAudit.matchedCues.contains("female_voice"))
+
+        // Close and far distances with heavy yaw / low sharpness / juvenile score still classify directly.
+        val farReport = FacialAppearanceAnalyzer.analyze(
+            modelFemaleProbability = 0.50f,
+            hasModelScore = true,
+            structureCues = neutralCues,
+            facialHairScore = 0.0f,
+            sharpnessScore = 1.0f,
+            lightingSkewed = true,
+            faceNormWidth = 0.012f,
+            yawDeg = 55f,
+            childScore = 0.90f,
+            femaleVoiceCue = activeVoice
+        )
+        assertEquals(DetectedGender.FEMALE, farReport.predictedGender)
+        assertTrue(farReport.distanceRangeSupported)
+        assertTrue(farReport.shouldBlurForFilter(PersonFilter.WOMEN_ONLY))
+
+        val closeReport = FacialAppearanceAnalyzer.analyze(
+            modelFemaleProbability = 0.50f,
+            hasModelScore = true,
+            structureCues = neutralCues,
+            facialHairScore = 0.0f,
+            faceNormWidth = 0.85f,
+            femaleVoiceCue = activeVoice
+        )
+        assertEquals(DetectedGender.FEMALE, closeReport.predictedGender)
+        assertTrue(closeReport.distanceRangeSupported)
+    }
+
+    @Test
+    fun `FocusedGenderBlurEngine classifies in 1 frame enforces 60m lock and OVERRIDE_LINGERIE_BODY bypasses MEN_ONLY`() {
+        assertEquals(1, ActiveBlurLayer.entries.size)
+        assertEquals(ActiveBlurLayer.LAYER_A, ActiveBlurLayer.entries.first())
+        assertEquals(3_600_000L, FocusedGenderBlurEngine.SESSION_LOCK_RETENTION_MS)
+
+        val engine = FocusedGenderBlurEngine()
+        val now = 10_000L
+        val femaleOverride = DetectedFaceRegion(
+            trackingId = 42,
+            bounds = RectF(0.25f, 0.15f, 0.50f, 0.45f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.90f,
+            beardMustacheScore = 0.0f,
+            isRevealingBodyOverride = true
+        )
+        val regularFemale = DetectedFaceRegion(
+            trackingId = 43,
+            bounds = RectF(0.55f, 0.15f, 0.80f, 0.45f),
+            gender = DetectedGender.FEMALE,
+            femaleConfidence = 0.90f,
+            beardMustacheScore = 0.0f,
+            isRevealingBodyOverride = false
+        )
+
+        val menOnlyMasks = engine.refineAndFilterMasks(
+            regions = listOf(femaleOverride, regularFemale),
+            personFilter = PersonFilter.MEN_ONLY,
+            nowMs = now
+        )
+        assertEquals(1, menOnlyMasks.size)
+        val overrideMask = menOnlyMasks.first()
+        assertEquals(42, overrideMask.trackingId)
+        assertTrue(overrideMask.isOverrideLingerieBody)
+        assertEquals(BlurMode.BODY, overrideMask.blurMode)
+        assertEquals(1.0f, overrideMask.requiredBlurIntensity, 0.0001f)
+        assertTrue(overrideMask.isSessionLocked)
+        assertEquals(1, overrideMask.observationCount)
+
+        // Remains locked within the 60-minute session window.
+        assertTrue(engine.isTrackOverrideLocked(42, nowMs = now + 3_599_000L))
+        assertFalse(engine.isTrackOverrideLocked(42, nowMs = now + 3_601_000L))
     }
 }

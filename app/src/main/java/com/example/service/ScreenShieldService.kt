@@ -36,6 +36,10 @@ import androidx.core.app.NotificationCompat
 import com.aistudio.ghaddalbasar.khfpzm.ai.FocusedBlurMask
 import com.aistudio.ghaddalbasar.khfpzm.ai.SingleLayerBlurCoordinator
 import com.aistudio.ghaddalbasar.khfpzm.ai.SingleLayerFrame
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuard
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardAction
+import com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardSnapshot
+import com.aistudio.ghaddalbasar.khfpzm.guard.FaceGuardObservation
 import com.example.MainActivity
 import com.example.R
 import com.example.ai.PersonDetectorEngine
@@ -43,6 +47,7 @@ import com.example.data.SettingsRepository
 import com.example.domain.model.AppSettings
 import com.example.domain.model.BlurStyle
 import com.example.domain.model.ScreenShieldStatus
+import com.example.shared.AdaptiveResolutionController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -84,6 +89,10 @@ class ScreenShieldService : Service() {
 
     private val coordinators = ConcurrentHashMap<String, SingleLayerBlurCoordinator>()
     private val activeOverrideById = ConcurrentHashMap<String, Boolean>()
+    private val aiFaceGuard = AiFaceGuard()
+    private val adaptiveResolution = AdaptiveResolutionController(baseWidth = 960, minWidth = 360)
+    @Volatile
+    private var lastInferenceMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -245,13 +254,19 @@ class ScreenShieldService : Service() {
             scope.launch {
                 try {
                     val engine = detector ?: return@launch
-                    val result = engine.detectMasks(
-                        bitmap = bitmap,
-                        personFilter = currentSettings.personFilter,
-                        blurTarget = currentSettings.blurTarget,
-                        isStaticFrame = false,
-                        nowMs = SystemClock.elapsedRealtime()
-                    )
+                    val startMs = SystemClock.elapsedRealtime()
+                    val result = runCatching {
+                        engine.detectMasks(
+                            bitmap = bitmap,
+                            personFilter = currentSettings.personFilter,
+                            blurTarget = currentSettings.blurTarget,
+                            isStaticFrame = false,
+                            nowMs = startMs
+                        )
+                    }.getOrNull() ?: return@launch
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                    lastInferenceMs = elapsedMs
+                    adaptiveResolution.recommendWidth(elapsedMs)
                     applyDetectedMasks(result.masks, currentSettings)
                 } finally {
                     if (!bitmap.isRecycled) bitmap.recycle()
@@ -283,7 +298,18 @@ class ScreenShieldService : Service() {
         }
 
         val activeFrames = ArrayList<SingleLayerFrame>(freshById.size + coordinators.size)
+        val guardObservations = ArrayList<FaceGuardObservation>(freshById.size)
         for ((tid, mask) in freshById) {
+            guardObservations.add(
+                FaceGuardObservation(
+                    trackId = mask.trackingId,
+                    normBounds = mask.targetNormBounds,
+                    gender = mask.gender,
+                    confidence = mask.appearanceConfidence,
+                    isRevealingOverride = mask.isOverrideLingerieBody,
+                    beardMustacheScore = mask.beardMustacheScore
+                )
+            )
             val coord = coordinators.getOrPut(tid) { SingleLayerBlurCoordinator() }
             activeOverrideById[tid] = mask.isOverrideLingerieBody
             val frame = coord.step(
@@ -314,13 +340,71 @@ class ScreenShieldService : Service() {
             }
         }
 
+        // Independent second auditing AI (single-layer mode; zero A/B switching).
+        val activeIds = activeFrames.mapNotNull { it.trackId.toIntOrNull() }
+        val activeBounds = activeFrames.mapNotNull { frame ->
+            frame.trackId.toIntOrNull()?.let { it to frame.unifiedBounds }
+        }.toMap()
+        val guardCommands = aiFaceGuard.evaluate(
+            AiFaceGuardSnapshot(
+                timestampMs = nowMs,
+                personFilter = currentSettings.personFilter,
+                observations = guardObservations,
+                activeTrackIds = activeIds,
+                activeBounds = activeBounds,
+                isStaticFrame = false
+            )
+        )
+        val repairedFrames = applyGuardCommands(activeFrames, guardCommands)
+
         mainHandler.post {
             overlayView?.updateMasks(
-                frames = activeFrames,
+                frames = repairedFrames,
                 style = currentSettings.blurStyle,
                 intensity = currentSettings.blurIntensity
             )
         }
+    }
+
+    private fun applyGuardCommands(
+        frames: List<SingleLayerFrame>,
+        commands: List<com.aistudio.ghaddalbasar.khfpzm.guard.AiFaceGuardCommand>
+    ): List<SingleLayerFrame> {
+        if (commands.isEmpty()) return frames
+        val byId = LinkedHashMap<String, SingleLayerFrame>(frames.size)
+        for (f in frames) byId[f.trackId] = f
+        for (cmd in commands) {
+            val key = cmd.trackId.toString()
+            when (cmd.action) {
+                AiFaceGuardAction.REMOVE_NON_SELECTED_MASK -> {
+                    byId.remove(key)
+                    coordinators.remove(key)
+                    activeOverrideById.remove(key)
+                }
+                AiFaceGuardAction.REBLUR_SELECTED_FACE,
+                AiFaceGuardAction.UPDATE_MASK_POSITION,
+                AiFaceGuardAction.RESIZE_MASK_TO_FACE,
+                AiFaceGuardAction.REASSIGN_TRACK_MASK -> {
+                    val target = cmd.targetBounds ?: continue
+                    if (cmd.trackId >= 0 && SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(target)) {
+                        val existing = byId[key]
+                        byId[key] = (existing ?: SingleLayerFrame(trackId = key, unifiedBounds = RectF(target)))
+                            .copy(
+                                unifiedBounds = RectF(target),
+                                isOverrideLingerieBody = existing?.isOverrideLingerieBody == true ||
+                                    activeOverrideById[key] == true
+                            )
+                    }
+                }
+                AiFaceGuardAction.FREEZE_STATIC_MASK -> {
+                    val existing = byId[key] ?: continue
+                    byId[key] = existing.copy(velocityX = 0f, velocityY = 0f, isStaticFrozen = true)
+                }
+                AiFaceGuardAction.HOLD_ACTIVE_LAYER,
+                AiFaceGuardAction.TRIGGER_REACQUISITION -> Unit
+            }
+        }
+        return byId.values.toList()
     }
 
     private fun stopProjection() {
@@ -336,6 +420,8 @@ class ScreenShieldService : Service() {
         stopProjection()
         coordinators.clear()
         activeOverrideById.clear()
+        aiFaceGuard.reset()
+        adaptiveResolution.reset()
         detector?.resetTrackingState()
         overlayView?.let { v ->
             v.clearMasks()
@@ -431,6 +517,7 @@ private class SingleLayerBlurOverlayView(context: Context) : View(context) {
     private var blurStyle: BlurStyle = BlurStyle.GAUSSIAN
     private var blurIntensity: Float = 0.85f
     private var lastUpdateUptimeMs: Long = 0L
+    private var lastDrawUptimeMs: Long = 0L
     private var vsyncActive = false
     private val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val drawRect = RectF()
@@ -439,12 +526,16 @@ private class SingleLayerBlurOverlayView(context: Context) : View(context) {
     private val vsyncCallback = Choreographer.FrameCallback {
         vsyncActive = false
         if (frames.isEmpty()) return@FrameCallback
-        val elapsed = (SystemClock.uptimeMillis() - lastUpdateUptimeMs).coerceAtLeast(0L)
+        val now = SystemClock.uptimeMillis()
+        val elapsed = (now - lastUpdateUptimeMs).coerceAtLeast(0L)
         if (elapsed > OVERLAY_TTL_MS) {
             clearMasks()
             return@FrameCallback
         }
-        invalidate()
+        if ((now - lastDrawUptimeMs) >= SingleLayerBlurCoordinator.SYNC_INTERVAL_MS) {
+            lastDrawUptimeMs = now
+            invalidate()
+        }
         if (frames.any { !it.isStaticFrozen }) {
             scheduleFrame()
         }
@@ -457,7 +548,9 @@ private class SingleLayerBlurOverlayView(context: Context) : View(context) {
         }
         this.blurStyle = style
         this.blurIntensity = intensity.coerceIn(0.25f, 1.0f)
-        this.lastUpdateUptimeMs = if (this.frames.isEmpty()) 0L else SystemClock.uptimeMillis()
+        val now = SystemClock.uptimeMillis()
+        this.lastUpdateUptimeMs = if (this.frames.isEmpty()) 0L else now
+        this.lastDrawUptimeMs = now
         invalidate()
         if (this.frames.isNotEmpty() && this.frames.any { !it.isStaticFrozen }) {
             scheduleFrame()
@@ -467,6 +560,7 @@ private class SingleLayerBlurOverlayView(context: Context) : View(context) {
     fun clearMasks() {
         frames = emptyList()
         lastUpdateUptimeMs = 0L
+        lastDrawUptimeMs = 0L
         vsyncActive = false
         choreographer?.removeFrameCallback(vsyncCallback)
         invalidate()
@@ -507,33 +601,66 @@ private class SingleLayerBlurOverlayView(context: Context) : View(context) {
             if (drawRect.width() <= 1f || drawRect.height() <= 1f) continue
 
             val intensity = if (frame.isOverrideLingerieBody) 1.0f else blurIntensity
-            val centerAlpha = (210f + intensity * 45f).roundToInt().coerceIn(210, 255)
+            val centerAlpha = when (blurStyle) {
+                BlurStyle.FROSTED_SOLID, BlurStyle.SOLID_BLACK, BlurStyle.SOLID_GRAY ->
+                    (230f + intensity * 25f).roundToInt().coerceIn(230, 255)
+                BlurStyle.PIXELATE ->
+                    (218f + intensity * 37f).roundToInt().coerceIn(218, 255)
+                BlurStyle.GAUSSIAN ->
+                    (210f + intensity * 45f).roundToInt().coerceIn(210, 255)
+            }
             val baseColor = when (blurStyle) {
                 BlurStyle.SOLID_BLACK -> Color.rgb(10, 12, 14)
                 BlurStyle.SOLID_GRAY -> Color.rgb(104, 112, 118)
-                else -> Color.rgb(18, 28, 32)
+                BlurStyle.FROSTED_SOLID -> Color.rgb(28, 42, 48)
+                BlurStyle.PIXELATE -> Color.rgb(34, 48, 52)
+                BlurStyle.GAUSSIAN -> Color.rgb(18, 28, 32)
             }
             val cx = drawRect.centerX()
             val cy = drawRect.centerY()
             val rad = max(drawRect.width(), drawRect.height()) * 0.62f
-            maskPaint.shader = RadialGradient(
-                cx,
-                cy,
-                rad,
-                intArrayOf(
-                    Color.argb(centerAlpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
-                    Color.argb((centerAlpha * 0.90f).roundToInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
-                    Color.argb((centerAlpha * 0.48f).roundToInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
-                    Color.argb(0, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
-                ),
-                floatArrayOf(0f, 0.56f, 0.80f, 1f),
-                Shader.TileMode.CLAMP
+            val shaderKey = ShaderCacheKey(
+                cx = cx.roundToInt(),
+                cy = cy.roundToInt(),
+                rad = rad.roundToInt(),
+                color = baseColor,
+                alpha = centerAlpha
             )
+            val cached = shaderCache[frame.trackId]
+            val shader = if (cached != null && cached.key == shaderKey) {
+                cached.shader
+            } else {
+                RadialGradient(
+                    cx,
+                    cy,
+                    rad,
+                    intArrayOf(
+                        Color.argb(centerAlpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
+                        Color.argb((centerAlpha * 0.90f).roundToInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
+                        Color.argb((centerAlpha * 0.48f).roundToInt(), Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)),
+                        Color.argb(0, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
+                    ),
+                    floatArrayOf(0f, 0.56f, 0.80f, 1f),
+                    Shader.TileMode.CLAMP
+                ).also { newShader ->
+                    shaderCache[frame.trackId] = CachedShader(shaderKey, newShader)
+                }
+            }
+            maskPaint.shader = shader
             canvas.drawOval(drawRect, maskPaint)
+        }
+        if (shaderCache.size > snapshot.size * 2) {
+            val activeIds = snapshot.mapTo(HashSet(snapshot.size)) { it.trackId }
+            shaderCache.keys.retainAll(activeIds)
         }
     }
 
+    private data class ShaderCacheKey(val cx: Int, val cy: Int, val rad: Int, val color: Int, val alpha: Int)
+    private data class CachedShader(val key: ShaderCacheKey, val shader: RadialGradient)
+    private val shaderCache = HashMap<String, CachedShader>()
+
     override fun onDetachedFromWindow() {
+        shaderCache.clear()
         clearMasks()
         super.onDetachedFromWindow()
     }

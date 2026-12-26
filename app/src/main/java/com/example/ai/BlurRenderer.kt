@@ -47,7 +47,7 @@ object BlurRenderer {
                 (norm.bottom * h).coerceIn(0f, h)
             )
             if (rect.width() <= 2f || rect.height() <= 2f) continue
-            drawFeatheredRegion(canvas, result, rect, style, clampedIntensity, grayscale)
+            drawFeatheredRegion(canvas, source, rect, style, clampedIntensity, grayscale)
         }
         return result
     }

@@ -277,6 +277,7 @@ class FocusedGenderBlurEngine(
             var modelFemaleProb: Float? = null
             var hasModelScore = false
             var beardScore = 0f
+            var shadowLikely = false
             if (alignedCrop != null) {
                 try {
                     if (classifier != null) {
@@ -286,6 +287,7 @@ class FocusedGenderBlurEngine(
                             hasModelScore = true
                         }
                         beardScore = pred.lowerFaceMaleCueScore
+                        shadowLikely = pred.shadowLikely
                     }
                 } finally {
                     if (!alignedCrop.isRecycled) alignedCrop.recycle()
@@ -330,7 +332,8 @@ class FocusedGenderBlurEngine(
                 modelFemaleProbability = modelFemaleProb,
                 hasModelScore = hasModelScore,
                 structureCues = structureCues,
-                facialHairScore = beardScore
+                facialHairScore = beardScore,
+                shadowLikely = shadowLikely
             )
             val rawFemaleProb = appearanceReport.femaleProbability
             val verifiedBeardScore = appearanceReport.facialHairScore
@@ -1109,25 +1112,6 @@ class FocusedGenderBlurEngine(
         }
     }
 
-    private fun analyzeBeardCue(crop128Source: Bitmap): Pair<Float, Boolean> {
-        val scaled = if (crop128Source.width == 128 && crop128Source.height == 128) {
-            crop128Source
-        } else {
-            runCatching { Bitmap.createScaledBitmap(crop128Source, 128, 128, true) }.getOrNull()
-                ?: return 0f to false
-        }
-        return try {
-            val pixels = IntArray(128 * 128)
-            scaled.getPixels(pixels, 0, 128, 0, 0, 128, 128)
-            val report = FacialDetailAnalyzer.analyze128x128Pixels(pixels)
-            report.lowerFaceMaleCueScore to (report.lightingSkewed || report.shadowLikely)
-        } finally {
-            if (scaled !== crop128Source && !scaled.isRecycled) {
-                scaled.recycle()
-            }
-        }
-    }
-
     private fun extractNormalizedContour(face: Face, sourceW: Int, sourceH: Int): List<PointF> =
         extractNormalizedContourPoints(face, FaceContour.FACE, sourceW, sourceH)
 
@@ -1171,8 +1155,6 @@ class FocusedGenderBlurEngine(
     }
 
     companion object {
-        private const val MIN_FACE_SIZE_RATIO = 0.04f
-        private const val MIN_NORM_FACE_DIM = 0.015f
         private const val FALLBACK_TRACK_ID_BASE = 900_000
 
         /** 60-minute session lock retention matching [UnifiedAuditEngine.LOCK_RETENTION_MS]. */

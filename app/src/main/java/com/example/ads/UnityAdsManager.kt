@@ -67,7 +67,8 @@ object UnityAdsManager {
     }
 
     fun showInterstitialIfReady(activity: Activity, onDismissed: () -> Unit = {}) {
-        val placement = runCatching { activity.getString(R.string.unity_ads_interstitial_placement) }.getOrDefault("")
+        val appContext = activity.applicationContext
+        val placement = runCatching { appContext.getString(R.string.unity_ads_interstitial_placement) }.getOrDefault("")
         if (!adLoaded || placement.isBlank()) {
             onDismissed()
             return
@@ -84,7 +85,7 @@ object UnityAdsManager {
                         error: UnityAds.UnityAdsShowError?,
                         message: String?
                     ) {
-                        loadInterstitial(activity)
+                        loadInterstitial(appContext)
                         onDismissed()
                     }
 
@@ -94,7 +95,7 @@ object UnityAdsManager {
                         placementId: String?,
                         state: UnityAds.UnityAdsShowCompletionState?
                     ) {
-                        loadInterstitial(activity)
+                        loadInterstitial(appContext)
                         onDismissed()
                     }
                 }

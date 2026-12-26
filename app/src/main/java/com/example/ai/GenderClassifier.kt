@@ -52,8 +52,17 @@ class LiteRtGenderClassifier(
             val buffer = FileInputStream(afd.fileDescriptor).use { fis ->
                 fis.channel.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
             }
-            val options = Interpreter.Options().apply { numThreads = 2 }
-            val interp = Interpreter(buffer, options)
+            val interp = try {
+                val accelOptions = Interpreter.Options().apply {
+                    numThreads = 2
+                    setUseXNNPACK(true)
+                    setCancellable(true)
+                }
+                Interpreter(buffer, accelOptions)
+            } catch (_: Throwable) {
+                val cpuOptions = Interpreter.Options().apply { numThreads = 2 }
+                Interpreter(buffer, cpuOptions)
+            }
             val shape = interp.getInputTensor(0).shape()
             if (shape.size >= 3 && shape[1] in 64..512) {
                 inputSize = shape[1]
