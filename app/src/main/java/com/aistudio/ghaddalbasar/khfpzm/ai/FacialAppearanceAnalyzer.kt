@@ -103,12 +103,6 @@ data class FacialAppearanceReport(
     val femaleAudit: FemaleAuditResult? = null,
     val maleAudit: MaleAuditResult? = null
 ) {
-    /**
-     * Direct filter match based purely on the female-vs-male decision:
-     * - `WOMEN_ONLY`: blurs `FEMALE`.
-     * - `MEN_ONLY`: blurs `MALE` (`OVERRIDE_LINGERIE_BODY` bypasses at call site).
-     * - `WOMEN_AND_MEN`: blurs all detected subjects.
-     */
     fun shouldBlurForFilter(
         personFilter: PersonFilter,
         blurUnknownFallback: Boolean = false
@@ -118,12 +112,6 @@ data class FacialAppearanceReport(
         PersonFilter.MEN_ONLY -> predictedGender == DetectedGender.MALE
     }
 
-    /**
-     * Fully independent per-filter check:
-     * - `OVERRIDE_LINGERIE_BODY`: ALWAYS true (overrides `MEN_ONLY` and `WOMEN_ONLY`).
-     * - `WOMEN_ONLY`: governed solely by [femaleAudit].
-     * - `MEN_ONLY`: governed solely by [maleAudit].
-     */
     fun shouldBlurIndependently(
         personFilter: PersonFilter,
         isOverrideLingerieBody: Boolean = false
@@ -159,11 +147,6 @@ data class DualLayerFrame(
     val layerBBounds: RectF = RectF(unifiedBounds)
 )
 
-/**
- * Predictive A/B layer coordinator using identical unified bounds (exact same width, height, and RectF)
- * for both Layer A and Layer B so Layer B rises proactively before any stutter, confidence drop, or
- * frame-budget overrun and smoothly hands back to Layer A only after [stableFramesToReturnToA] healthy frames.
- */
 class PredictiveLayerABCoordinator(
     private val staleThresholdMs: Long = 45L,
     private val handoffLeadMs: Long = 12L,
@@ -283,13 +266,8 @@ object FacialAppearanceAnalyzer {
     const val VERIFIED_FACIAL_HAIR_BLOCK_THRESHOLD = 0.30f
     const val MAX_STRUCTURE_WEIGHT_ADJUSTMENT = 0.20f
     const val MAX_FACIAL_HAIR_ADJUSTMENT = 0.24f
+    private const val MIN_GENDER_MARGIN = 0.015f
 
-    /**
-     * Checks whether raw 2-class probabilities from `model_gender_q.tflite`
-     * (`index 0 = male`, `index 1 = female`) stay normalized and consistent with
-     * verified facial hair and co-occurring structural cues (detecting potential index inversion
-     * without blindly flipping predictions on single-frame noise).
-     */
     fun checkModelOutputOrientation(
         maleProb: Float,
         femaleProb: Float,
@@ -421,7 +399,6 @@ object FacialAppearanceAnalyzer {
         yawDeg: Float = 0f,
         childScore: Float = 0f
     ): EnsembleCueEvaluation {
-        // Pure female-shape vs male-shape comparison (no shadow, yaw, or child gating/damping).
         val facialHair = facialHairScore.coerceIn(0f, 1f)
 
         var femaleCount = 0
@@ -577,15 +554,29 @@ object FacialAppearanceAnalyzer {
         )
         val hair = ensemble.verifiedFacialHairScore
 
+        val orientationCheck = if (hasValidModel) {
+            checkModelOutputOrientation(
+                maleProb = modelMaleArg ?: 0.5f,
+                femaleProb = modelFemArg ?: 0.5f,
+                verifiedFacialHairScore = hair,
+                femaleCueCount = ensemble.femaleCueCount,
+                maleCueCount = ensemble.maleCueCount
+            )
+        } else {
+            null
+        }
+
         val baseFemale = modelFemArg ?: 0.5f
         val probFemale = (baseFemale + ensemble.netProbabilityDelta).coerceIn(0f, 1f)
         val probMale = (1f - probFemale).coerceIn(0f, 1f)
         val rawConfidence = max(probFemale, probMale)
+        val margin = abs(probFemale - probMale)
 
-        // Decide purely by comparing female shape vs male shape (zero quality/size/yaw/child/shadow/uncertainty gates).
         val (predicted, reason) = when {
-            probFemale > probMale -> DetectedGender.FEMALE to if (hasValidModel) "female_shape_match" else "female_shape_cues_only"
-            probMale > probFemale -> DetectedGender.MALE to if (hasValidModel) "male_shape_match" else "male_shape_cues_only"
+            margin >= MIN_GENDER_MARGIN && probFemale > probMale ->
+                DetectedGender.FEMALE to if (hasValidModel) "female_shape_match" else "female_shape_cues_only"
+            margin >= MIN_GENDER_MARGIN && probMale > probFemale ->
+                DetectedGender.MALE to if (hasValidModel) "male_shape_match" else "male_shape_cues_only"
             femaleAudit.isMatch && !maleAudit.isMatch -> DetectedGender.FEMALE to femaleAudit.decisionReason
             maleAudit.isMatch && !femaleAudit.isMatch -> DetectedGender.MALE to maleAudit.decisionReason
             else -> DetectedGender.UNKNOWN to "neutral_shape_tie"
@@ -610,7 +601,7 @@ object FacialAppearanceAnalyzer {
             isJuvenileCautious = false,
             ensembleAdjustment = ensemble.netProbabilityDelta,
             decisionReason = reason,
-            orientationCheck = null,
+            orientationCheck = orientationCheck,
             profileMatch = ensemble.profileMatch,
             maleProfileMatched = ensemble.maleProfileMatched,
             femaleProfileMatched = ensemble.femaleProfileMatched,
