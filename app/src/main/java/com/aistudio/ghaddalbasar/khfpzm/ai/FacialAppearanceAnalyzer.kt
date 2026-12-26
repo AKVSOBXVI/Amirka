@@ -99,7 +99,9 @@ data class FacialAppearanceReport(
     val orientationCheck: ModelOutputOrientationCheck? = null,
     val profileMatch: String = "NEUTRAL_PROFILE",
     val maleProfileMatched: Boolean = false,
-    val femaleProfileMatched: Boolean = false
+    val femaleProfileMatched: Boolean = false,
+    val femaleAudit: FemaleAuditResult? = null,
+    val maleAudit: MaleAuditResult? = null
 ) {
     /**
      * Direct filter match based purely on the female-vs-male decision:
@@ -114,6 +116,30 @@ data class FacialAppearanceReport(
         PersonFilter.WOMEN_AND_MEN -> true
         PersonFilter.WOMEN_ONLY -> predictedGender == DetectedGender.FEMALE
         PersonFilter.MEN_ONLY -> predictedGender == DetectedGender.MALE
+    }
+
+    /**
+     * Fully independent per-filter check:
+     * - `OVERRIDE_LINGERIE_BODY`: ALWAYS true (overrides `MEN_ONLY` and `WOMEN_ONLY`).
+     * - `WOMEN_ONLY`: governed solely by [femaleAudit].
+     * - `MEN_ONLY`: governed solely by [maleAudit].
+     */
+    fun shouldBlurIndependently(
+        personFilter: PersonFilter,
+        isOverrideLingerieBody: Boolean = false
+    ): Boolean {
+        val fAudit = femaleAudit
+        val mAudit = maleAudit
+        return if (fAudit != null && mAudit != null) {
+            IndependentGenderFilterResolver.shouldEmitForFilter(
+                personFilter = personFilter,
+                femaleAudit = fAudit,
+                maleAudit = mAudit,
+                isOverrideLingerieBody = isOverrideLingerieBody
+            )
+        } else {
+            isOverrideLingerieBody || shouldBlurForFilter(personFilter)
+        }
     }
 }
 
@@ -531,18 +557,27 @@ object FacialAppearanceAnalyzer {
         yawDeg: Float = 0f,
         childScore: Float = 0f
     ): FacialAppearanceReport {
+        val hasValidModel = hasModelScore && modelFemaleProbability != null && modelFemaleProbability.isFinite()
+        val modelFemArg = if (hasValidModel) modelFemaleProbability!!.coerceIn(0f, 1f) else null
+        val modelMaleArg = modelFemArg?.let { (1f - it).coerceIn(0f, 1f) }
+        val femaleAudit = FemaleAppearanceAuditor.audit(
+            cues = structureCues,
+            facialHairScore = facialHairScore,
+            modelFemaleProbability = modelFemArg
+        )
+        val maleAudit = MaleAppearanceAuditor.audit(
+            cues = structureCues,
+            facialHairScore = facialHairScore,
+            modelMaleProbability = modelMaleArg
+        )
+
         val ensemble = evaluateEnsembleCues(
             cues = structureCues,
             facialHairScore = facialHairScore
         )
         val hair = ensemble.verifiedFacialHairScore
-        val hasValidModel = hasModelScore && modelFemaleProbability != null && modelFemaleProbability.isFinite()
 
-        val baseFemale = if (hasValidModel) {
-            modelFemaleProbability!!.coerceIn(0f, 1f)
-        } else {
-            0.5f
-        }
+        val baseFemale = modelFemArg ?: 0.5f
         val probFemale = (baseFemale + ensemble.netProbabilityDelta).coerceIn(0f, 1f)
         val probMale = (1f - probFemale).coerceIn(0f, 1f)
         val rawConfidence = max(probFemale, probMale)
@@ -551,8 +586,8 @@ object FacialAppearanceAnalyzer {
         val (predicted, reason) = when {
             probFemale > probMale -> DetectedGender.FEMALE to if (hasValidModel) "female_shape_match" else "female_shape_cues_only"
             probMale > probFemale -> DetectedGender.MALE to if (hasValidModel) "male_shape_match" else "male_shape_cues_only"
-            ensemble.femaleProfileMatched -> DetectedGender.FEMALE to "female_profile_tiebreak"
-            ensemble.maleProfileMatched -> DetectedGender.MALE to "male_profile_tiebreak"
+            femaleAudit.isMatch && !maleAudit.isMatch -> DetectedGender.FEMALE to femaleAudit.decisionReason
+            maleAudit.isMatch && !femaleAudit.isMatch -> DetectedGender.MALE to maleAudit.decisionReason
             else -> DetectedGender.UNKNOWN to "neutral_shape_tie"
         }
 
@@ -578,7 +613,9 @@ object FacialAppearanceAnalyzer {
             orientationCheck = null,
             profileMatch = ensemble.profileMatch,
             maleProfileMatched = ensemble.maleProfileMatched,
-            femaleProfileMatched = ensemble.femaleProfileMatched
+            femaleProfileMatched = ensemble.femaleProfileMatched,
+            femaleAudit = femaleAudit,
+            maleAudit = maleAudit
         )
     }
 
