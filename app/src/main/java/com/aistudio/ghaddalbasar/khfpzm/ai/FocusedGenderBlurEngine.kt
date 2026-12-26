@@ -244,12 +244,14 @@ class FocusedGenderBlurEngine(
         val claimedIds = HashSet<Int>(faces.size)
         val output = ArrayList<FocusedBlurMask>(faces.size)
 
-        for ((index, face) in faces.withIndex()) {
-            val rawTid = face.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
+        for (face in faces) {
+            // Strictly require a REAL TrackID and valid finite non-empty bounds (zero phantom masks).
+            val rawTid = face.trackingId ?: continue
+            if (rawTid < 0) continue
             val boundsPx = RectF(face.boundingBox)
-            // Single-pass pixel -> normalized conversion (no small-face gate).
+            if (!SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(boundsPx)) continue
             val rawFullFaceNorm = normalizeBoundsOnce(boundsPx, sourceW, sourceH)
-            if (rawFullFaceNorm.width() <= 0f || rawFullFaceNorm.height() <= 0f) {
+            if (!SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(rawFullFaceNorm)) {
                 continue
             }
 
@@ -399,11 +401,14 @@ class FocusedGenderBlurEngine(
                 facialHairScore = beardScore,
                 modelMaleProbability = if (hasModelScore && modelFemaleProb != null) (1f - modelFemaleProb).coerceIn(0f, 1f) else null
             )
+            val orientInversion = appearanceReport.orientationCheck?.inversionSuspected == true
             val shouldEmit = IndependentGenderFilterResolver.shouldEmitForFilter(
                 personFilter = personFilter,
                 femaleAudit = femaleAudit,
                 maleAudit = maleAudit,
-                isOverrideLingerieBody = classified.isOverrideLingerieBody
+                isOverrideLingerieBody = classified.isOverrideLingerieBody,
+                hasValidRealTarget = true,
+                orientationInversionSuspected = orientInversion
             )
             val emittedGender = if (classified.isOverrideLingerieBody) {
                 if (femaleAudit.isMatch) DetectedGender.FEMALE else classified.gender
@@ -411,21 +416,23 @@ class FocusedGenderBlurEngine(
                 IndependentGenderFilterResolver.resolveGenderLabel(
                     personFilter = personFilter,
                     femaleAudit = femaleAudit,
-                    maleAudit = maleAudit
+                    maleAudit = maleAudit,
+                    orientationInversionSuspected = orientInversion
                 )
             }
             val decisionReason = when {
                 classified.isOverrideLingerieBody -> "OVERRIDE_LINGERIE_BODY"
+                orientInversion -> "EXCLUDED_MODEL_ORIENTATION_CONFLICT:${appearanceReport.orientationCheck?.warningReason}"
                 personFilter == PersonFilter.WOMEN_ONLY ->
-                    if (femaleAudit.isMatch) "WOMEN_ONLY:${femaleAudit.decisionReason}" else "WOMEN_ONLY_SKIP:${femaleAudit.decisionReason}"
+                    if (shouldEmit) "WOMEN_ONLY:${femaleAudit.decisionReason}" else "WOMEN_ONLY_SKIP:${femaleAudit.decisionReason}"
                 personFilter == PersonFilter.MEN_ONLY ->
-                    if (maleAudit.isMatch) "MEN_ONLY:${maleAudit.decisionReason}" else "MEN_ONLY_SKIP:${maleAudit.decisionReason}"
+                    if (shouldEmit) "MEN_ONLY:${maleAudit.decisionReason}" else "MEN_ONLY_SKIP:${maleAudit.decisionReason}"
                 else ->
                     "WOMEN_AND_MEN:f=${femaleAudit.isMatch},m=${maleAudit.isMatch}"
             }
             UnifiedAuditEngine.logAudit(
                 "FocusedGenderBlurEngine",
-                "DECISION trackId=$trackingId filter=$personFilter emit=$shouldEmit gender=$emittedGender femaleAudit=(${femaleAudit.isMatch}/${"%.2f".format(femaleAudit.femaleScore)}) maleAudit=(${maleAudit.isMatch}/${"%.2f".format(maleAudit.maleScore)}) beard=${"%.2f".format(verifiedBeardScore)} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
+                "DECISION trackId=$trackingId filter=$personFilter emit=$shouldEmit gender=$emittedGender femaleAudit=(${femaleAudit.isMatch}/${"%.2f".format(femaleAudit.femaleScore)}) maleAudit=(${maleAudit.isMatch}/${"%.2f".format(maleAudit.maleScore)}) beard=${"%.2f".format(verifiedBeardScore)} orientInversion=$orientInversion override=${classified.isOverrideLingerieBody} reason=$decisionReason"
             )
             if (!shouldEmit) continue
 
@@ -513,7 +520,8 @@ class FocusedGenderBlurEngine(
         frameBitmap: Bitmap? = null,
         sourceWidthPx: Int = frameBitmap?.width ?: 0,
         sourceHeightPx: Int = frameBitmap?.height ?: 0,
-        isStaticFrame: Boolean = false
+        isStaticFrame: Boolean = false,
+        femaleVoiceScore: Float? = null
     ): List<FocusedBlurMask> {
         if (regions.isEmpty()) return emptyList()
         evictExpiredTracks(nowMs)
@@ -526,8 +534,11 @@ class FocusedGenderBlurEngine(
         val claimedIds = HashSet<Int>(regions.size)
         val output = ArrayList<FocusedBlurMask>(regions.size)
 
-        for ((index, region) in regions.withIndex()) {
-            val rawTid = region.trackingId ?: (index + FALLBACK_TRACK_ID_BASE)
+        for (region in regions) {
+            // Strictly require a REAL TrackID and valid finite non-empty bounds (zero phantom/orphan masks).
+            val rawTid = region.trackingId ?: continue
+            if (rawTid < 0) continue
+            if (!SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(region.bounds)) continue
             val alreadyNormalized = region.bounds.right <= 1.5f && region.bounds.bottom <= 1.5f
             val fullNorm = normalizeRegionIfNeeded(
                 rect = region.bounds,
@@ -535,7 +546,7 @@ class FocusedGenderBlurEngine(
                 sourceWidthPx = if (sourceWidthPx > 0) sourceWidthPx else 1,
                 sourceHeightPx = if (sourceHeightPx > 0) sourceHeightPx else 1
             )
-            if (fullNorm.width() <= 0f || fullNorm.height() <= 0f) continue
+            if (!SingleLayerBlurCoordinator.isValidFiniteNonEmptyRect(fullNorm)) continue
 
             val tid = resolvePersistentTrackId(
                 incomingId = rawTid,
@@ -592,17 +603,30 @@ class FocusedGenderBlurEngine(
             val safeRawFemale = if (region.femaleConfidence.isFinite()) region.femaleConfidence.coerceIn(0f, 1f) else 0.5f
             val hasExplicitModelScore = !(region.gender == DetectedGender.UNKNOWN && safeRawFemale == 0.5f)
             val safeHair = region.beardMustacheScore.coerceIn(0f, 1f)
-            // Independent auditors: female audit NEVER depends on male audit and vice versa.
+            // Independent auditors: female voice signal applies STRICTLY to femaleAudit ONLY.
             val femaleAudit = FemaleAppearanceAuditor.audit(
                 cues = regionCues,
                 facialHairScore = safeHair,
-                modelFemaleProbability = if (hasExplicitModelScore) safeRawFemale else null
+                modelFemaleProbability = if (hasExplicitModelScore) safeRawFemale else null,
+                femaleVoiceScore = femaleVoiceScore
             )
             val maleAudit = MaleAppearanceAuditor.audit(
                 cues = regionCues,
                 facialHairScore = safeHair,
                 modelMaleProbability = if (hasExplicitModelScore) (1f - safeRawFemale).coerceIn(0f, 1f) else null
             )
+            val orientCheck = if (hasExplicitModelScore) {
+                FacialAppearanceAnalyzer.checkModelOutputOrientation(
+                    maleProb = (1f - safeRawFemale).coerceIn(0f, 1f),
+                    femaleProb = safeRawFemale,
+                    verifiedFacialHairScore = safeHair,
+                    femaleCueCount = femaleAudit.matchedCueCount,
+                    maleCueCount = maleAudit.matchedCueCount
+                )
+            } else {
+                null
+            }
+            val orientInversion = orientCheck?.inversionSuspected == true
             val ensemble = FacialAppearanceAnalyzer.evaluateEnsembleCues(
                 cues = regionCues,
                 facialHairScore = safeHair
@@ -630,7 +654,9 @@ class FocusedGenderBlurEngine(
                 personFilter = personFilter,
                 femaleAudit = femaleAudit,
                 maleAudit = maleAudit,
-                isOverrideLingerieBody = classified.isOverrideLingerieBody
+                isOverrideLingerieBody = classified.isOverrideLingerieBody,
+                hasValidRealTarget = true,
+                orientationInversionSuspected = orientInversion
             )
             val emittedGender = if (classified.isOverrideLingerieBody) {
                 if (femaleAudit.isMatch) DetectedGender.FEMALE else classified.gender
@@ -638,21 +664,23 @@ class FocusedGenderBlurEngine(
                 IndependentGenderFilterResolver.resolveGenderLabel(
                     personFilter = personFilter,
                     femaleAudit = femaleAudit,
-                    maleAudit = maleAudit
+                    maleAudit = maleAudit,
+                    orientationInversionSuspected = orientInversion
                 )
             }
             val decisionReason = when {
                 classified.isOverrideLingerieBody -> "OVERRIDE_LINGERIE_BODY"
+                orientInversion -> "EXCLUDED_MODEL_ORIENTATION_CONFLICT:${orientCheck?.warningReason}"
                 personFilter == PersonFilter.WOMEN_ONLY ->
-                    if (femaleAudit.isMatch) "WOMEN_ONLY:${femaleAudit.decisionReason}" else "WOMEN_ONLY_SKIP:${femaleAudit.decisionReason}"
+                    if (shouldEmit) "WOMEN_ONLY:${femaleAudit.decisionReason}" else "WOMEN_ONLY_SKIP:${femaleAudit.decisionReason}"
                 personFilter == PersonFilter.MEN_ONLY ->
-                    if (maleAudit.isMatch) "MEN_ONLY:${maleAudit.decisionReason}" else "MEN_ONLY_SKIP:${maleAudit.decisionReason}"
+                    if (shouldEmit) "MEN_ONLY:${maleAudit.decisionReason}" else "MEN_ONLY_SKIP:${maleAudit.decisionReason}"
                 else ->
                     "WOMEN_AND_MEN:f=${femaleAudit.isMatch},m=${maleAudit.isMatch}"
             }
             UnifiedAuditEngine.logAudit(
                 "FocusedGenderBlurEngine",
-                "DECISION trackId=$tid filter=$personFilter emit=$shouldEmit gender=$emittedGender femaleAudit=(${femaleAudit.isMatch}/${"%.2f".format(femaleAudit.femaleScore)}) maleAudit=(${maleAudit.isMatch}/${"%.2f".format(maleAudit.maleScore)}) beard=${"%.2f".format(safeHair)} override=${classified.isOverrideLingerieBody} reason=$decisionReason"
+                "DECISION trackId=$tid filter=$personFilter emit=$shouldEmit gender=$emittedGender femaleAudit=(${femaleAudit.isMatch}/${"%.2f".format(femaleAudit.femaleScore)}) maleAudit=(${maleAudit.isMatch}/${"%.2f".format(maleAudit.maleScore)}) beard=${"%.2f".format(safeHair)} orientInversion=$orientInversion override=${classified.isOverrideLingerieBody} reason=$decisionReason"
             )
             if (!shouldEmit) continue
 

@@ -813,7 +813,14 @@ class ScreenShieldService : Service() {
                             return
                         }
 
-                        val stabilizedRegions = rawDetection.faceRegions
+                        // Reject any region missing a real TrackID or valid finite non-empty bounds (zero random/orphan blur).
+                        val stabilizedRegions = rawDetection.faceRegions.filter { reg ->
+                            val tid = reg.trackingId
+                            tid != null && tid >= 0 &&
+                                reg.bounds.left.isFinite() && reg.bounds.top.isFinite() &&
+                                reg.bounds.right.isFinite() && reg.bounds.bottom.isFinite() &&
+                                reg.bounds.right > reg.bounds.left && reg.bounds.bottom > reg.bounds.top
+                        }
                         val focusedMasks = focusedGenderBlurEngine.refineAndFilterMasks(
                             regions = stabilizedRegions,
                             personFilter = activeSettings.personFilter,
@@ -840,8 +847,8 @@ class ScreenShieldService : Service() {
                             .associateBy { it.trackingId }
                         val fwPx = frameBitmap.width.toFloat().coerceAtLeast(1f)
                         val fhPx = frameBitmap.height.toFloat().coerceAtLeast(1f)
-                        val promotedStabilized = stabilizedRegions.mapIndexed { idx, region ->
-                            val tid = region.trackingId ?: (900_000 + idx)
+                        val promotedStabilized = stabilizedRegions.mapNotNull { region ->
+                            val tid = region.trackingId ?: return@mapNotNull null
                             val regionNorm = RectF(
                                 (region.bounds.left / fwPx).coerceIn(0f, 1f),
                                 (region.bounds.top / fhPx).coerceIn(0f, 1f),
@@ -873,15 +880,11 @@ class ScreenShieldService : Service() {
                         val hasRevealingBodyOverride = overrideTrackIds.isNotEmpty() ||
                             promotedStabilized.any { it.isRevealingBodyOverride }
                         val focusedMaskByTrackId = focusedMasks.associateBy { it.trackingId }
-                        val filteredRegions = promotedStabilized.mapIndexedNotNull { idx, region ->
-                            val tid = region.trackingId ?: (900_000 + idx)
+                        val filteredRegions = promotedStabilized.mapNotNull { region ->
+                            val tid = region.trackingId ?: return@mapNotNull null
                             val mask = focusedMaskByTrackId[tid]
                             when {
-                                region.isRevealingBodyOverride -> region.copy(
-                                    matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
-                                    isEligibleMatch = true
-                                )
-                                activeSettings.personFilter == PersonFilter.WOMEN_AND_MEN -> region.copy(
+                                region.isRevealingBodyOverride && mask != null -> region.copy(
                                     matchState = com.example.domain.model.TrackMatchState.MATCHED_LOCKED,
                                     isEligibleMatch = true
                                 )
@@ -897,8 +900,8 @@ class ScreenShieldService : Service() {
                             it.trackingId ?: it.hashCode()
                         }
                         val acceptedTrackIds = filteredRegions.mapNotNull { it.trackingId }.toSet()
-                        val directRejectedBounds = promotedStabilized.mapIndexedNotNull { idx, region ->
-                            val tid = region.trackingId ?: (900_000 + idx)
+                        val directRejectedBounds = promotedStabilized.mapNotNull { region ->
+                            val tid = region.trackingId ?: return@mapNotNull null
                             if (tid in acceptedTrackIds || region.isRevealingBodyOverride) null else region.bounds
                         }
                         if (!isProvisional) {
@@ -3260,14 +3263,18 @@ private class ShieldOverlayView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val activeLayers = perFaceBuffers.activeLayersSnapshot()
-        if (activeLayers.isEmpty()) return
+        if (activeLayers.isEmpty() || activeRectCount <= 0) return
+        val nowUptime = SystemClock.uptimeMillis()
+        if (lastConfirmedUiMs > 0L && activeWatchdogTtlMs > 0L && (nowUptime - lastConfirmedUiMs) > activeWatchdogTtlMs) {
+            return
+        }
         val vw = width.toFloat()
         val vh = height.toFloat()
         if (vw <= 1f || vh <= 1f) return
         // Direct Frame-Synced Pose: update mask coordinates on the exact draw frame with zero Animator lag
         val drawNanos = System.nanoTime()
         if (lastConfirmedNanos > 0L && activeRectCount > 0) {
-            stepLerpTowardTargets(SystemClock.uptimeMillis(), drawNanos)
+            stepLerpTowardTargets(nowUptime, drawNanos)
         }
 
         val intensityNorm = ((currentIntensity.coerceIn(0.25f, 1.0f) - 0.25f) / 0.75f).coerceIn(0f, 1f)
@@ -3294,8 +3301,9 @@ private class ShieldOverlayView(context: Context) : View(context) {
             )
         }
 
-        // Draw EXACTLY ONE active layer (Layer A OR Layer B) per independent face pair.
+        // Draw single active layer per real, non-expired TrackID with valid non-empty bounds.
         for (layerState in activeLayers) {
+            if (layerState.trackId < 0) continue
             val layerRegion = layerState.region ?: continue
             var poolIdx = -1
             for (p in 0 until activeRectCount) {
@@ -3304,39 +3312,23 @@ private class ShieldOverlayView(context: Context) : View(context) {
                     break
                 }
             }
-            val nLeft: Float
-            val nTop: Float
-            val nRight: Float
-            val nBottom: Float
-            val nCx: Float
-            val nCy: Float
-            val baseCx: Float
-            val baseCy: Float
-            val angle: Float
-            if (poolIdx >= 0) {
-                val n = displayRectPool[poolIdx]
-                val baseN = baseTargetRectPool[poolIdx]
-                nLeft = n.left
-                nTop = n.top
-                nRight = n.right
-                nBottom = n.bottom
-                nCx = n.centerX()
-                nCy = n.centerY()
-                baseCx = baseN.centerX()
-                baseCy = baseN.centerY()
-                angle = displayAnglePool[poolIdx]
-            } else {
-                val nb = layerRegion.bounds
-                nLeft = nb.left
-                nTop = nb.top
-                nRight = nb.right
-                nBottom = nb.bottom
-                nCx = nb.centerX
-                nCy = nb.centerY
-                baseCx = nCx
-                baseCy = nCy
-                angle = layerRegion.angleDeg
+            if (poolIdx < 0) continue
+            val n = displayRectPool[poolIdx]
+            val baseN = baseTargetRectPool[poolIdx]
+            if (!n.left.isFinite() || !n.top.isFinite() || !n.right.isFinite() || !n.bottom.isFinite() ||
+                n.right <= n.left || n.bottom <= n.top
+            ) {
+                continue
             }
+            val nLeft = n.left
+            val nTop = n.top
+            val nRight = n.right
+            val nBottom = n.bottom
+            val nCx = n.centerX()
+            val nCy = n.centerY()
+            val baseCx = baseN.centerX()
+            val baseCy = baseN.centerY()
+            val angle = displayAnglePool[poolIdx]
 
             screenRectScratch.set(
                 (nLeft * vw).coerceIn(0f, vw),
@@ -3344,6 +3336,7 @@ private class ShieldOverlayView(context: Context) : View(context) {
                 (nRight * vw).coerceIn(0f, vw),
                 (nBottom * vh).coerceIn(0f, vh)
             )
+            if (screenRectScratch.width() <= 1f || screenRectScratch.height() <= 1f) continue
             val normContour = if (!isBandMode) {
                 contoursByTrackId[layerState.trackId] ?: emptyList()
             } else {

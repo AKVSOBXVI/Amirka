@@ -9,8 +9,9 @@ import com.example.domain.model.PersonFilter
  * - Elevated, clearly arched/defined eyebrows above the eyelids (bold/defined brows permitted when elevated/arched)
  * - Fuller upper cheeks relative to lower jaw
  * - Compact nose width relative to face width
+ * - Optional long hair cue
  * - Optional narrower shoulder-to-hip / defined waist proportions
- * - Absence of dense confirmed facial hair
+ * - Mandatory absence of beard and mustache (`facialHairScore <= 0.08f`)
  *
  * Contains NO personal image bytes, handles, or text from the screenshot.
  */
@@ -25,7 +26,9 @@ data class FemaleReferenceProfile(
     val noseMaxFaceRatio: Float = 0.24f,
     val shoulderToHipMaxRatio: Float = 1.08f,
     val waistToHipMaxRatio: Float = 0.80f,
-    val denseFacialHairMaxScore: Float = 0.25f,
+    val longHairMinScore: Float = 0.55f,
+    val femaleVoiceMinScore: Float = 0.55f,
+    val maxFacialHairScore: Float = 0.08f,
     val matchThreshold: Float = 0.50f
 )
 
@@ -37,7 +40,8 @@ data class FemaleAuditResult(
     val matchedCues: List<String>,
     val hasDenseFacialHair: Boolean,
     val profileName: String,
-    val decisionReason: String
+    val decisionReason: String,
+    val femaleVoiceApplied: Boolean = false
 )
 
 data class MaleAuditResult(
@@ -54,26 +58,28 @@ data class MaleAuditResult(
 /**
  * Completely independent female-appearance auditor.
  * NEVER reads, invokes, or depends on [MaleAppearanceAuditor].
- * Evaluates only female reference cues (softer/narrower jaw & chin, elevated/arched eyebrows,
- * fuller upper cheeks, compact nose, optional body proportions, and absence of dense facial hair)
- * without extra audit gates (no sharpness, size, yaw, child, shadow, or stabilization delays).
+ * - Enforces mandatory absence of beard/mustache (`facialHairScore <= 0.08f`).
+ * - Incorporates optional long-hair cue and optional female voice signal STRICTLY inside the female path
+ *   (never passed to or used by [MaleAppearanceAuditor]).
  */
 object FemaleAppearanceAuditor {
 
     val REFERENCE_PROFILE = FemaleReferenceProfile()
 
-    private const val MAX_CUE_BOOST = 0.26f
-    private const val DENSE_HAIR_PENALTY_WEIGHT = 0.40f
-    private const val MAX_DENSE_HAIR_PENALTY = 0.35f
+    private const val MAX_CUE_BOOST = 0.30f
+    private const val MAX_VOICE_BOOST = 0.14f
+    private const val DENSE_HAIR_PENALTY_WEIGHT = 0.45f
+    private const val MAX_DENSE_HAIR_PENALTY = 0.40f
 
     fun audit(
         cues: FacialStructureCues,
         facialHairScore: Float,
-        modelFemaleProbability: Float? = null
+        modelFemaleProbability: Float? = null,
+        femaleVoiceScore: Float? = null
     ): FemaleAuditResult {
         val hair = facialHairScore.coerceIn(0f, 1f)
-        val hasDenseHair = hair >= REFERENCE_PROFILE.denseFacialHairMaxScore
-        val matched = ArrayList<String>(7)
+        val exceedsCleanFaceLimit = hair > REFERENCE_PROFILE.maxFacialHairScore
+        val matched = ArrayList<String>(9)
         var cueBoost = 0f
 
         val jaw = cues.jawToFaceWidthRatio
@@ -112,6 +118,13 @@ object FemaleAppearanceAuditor {
             cueBoost += 0.030f
         }
 
+        val hasLongHair = (cues.longHairHint == true) ||
+            (cues.longHairScore != null && cues.longHairScore >= REFERENCE_PROFILE.longHairMinScore)
+        if (hasLongHair) {
+            matched.add("long_hair")
+            cueBoost += 0.055f
+        }
+
         val shr = cues.shoulderToHipRatio
         val wth = cues.waistToHipRatio
         if ((shr != null && shr <= REFERENCE_PROFILE.shoulderToHipMaxRatio) ||
@@ -121,9 +134,20 @@ object FemaleAppearanceAuditor {
             cueBoost += 0.045f
         }
 
-        val clampedBoost = cueBoost.coerceAtMost(MAX_CUE_BOOST)
-        val hairPenalty = if (hasDenseHair) {
-            (hair * DENSE_HAIR_PENALTY_WEIGHT).coerceIn(0.08f, MAX_DENSE_HAIR_PENALTY)
+        // Female voice signal applies STRICTLY inside the female audit path ONLY.
+        val validVoice = femaleVoiceScore?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+        val voiceApplied = validVoice != null && validVoice >= REFERENCE_PROFILE.femaleVoiceMinScore
+        val voiceBoost = if (voiceApplied) {
+            matched.add("female_voice")
+            (validVoice!! * MAX_VOICE_BOOST).coerceIn(0.04f, MAX_VOICE_BOOST)
+        } else {
+            0f
+        }
+
+        val clampedBoost = (cueBoost.coerceAtMost(MAX_CUE_BOOST) + voiceBoost)
+            .coerceAtMost(MAX_CUE_BOOST + MAX_VOICE_BOOST)
+        val hairPenalty = if (exceedsCleanFaceLimit) {
+            (hair * DENSE_HAIR_PENALTY_WEIGHT).coerceIn(0.10f, MAX_DENSE_HAIR_PENALTY)
         } else {
             0f
         }
@@ -135,16 +159,16 @@ object FemaleAppearanceAuditor {
         }
         val finalScore = (baseProb + clampedBoost - hairPenalty).coerceIn(0f, 1f)
 
-        // Independent match: passes iff female score reaches threshold (0.50f) AND no dense facial hair is confirmed.
-        val isMatch = !hasDenseHair && when {
+        // Mandatory rule: facialHairScore MUST be <= 0.08f, AND strictly above 0.50f (never blur neutral ties).
+        val isMatch = !exceedsCleanFaceLimit && when {
             modelFemaleProbability != null && modelFemaleProbability.isFinite() ->
-                finalScore >= REFERENCE_PROFILE.matchThreshold
+                finalScore > REFERENCE_PROFILE.matchThreshold
             else ->
                 matched.isNotEmpty() && finalScore > REFERENCE_PROFILE.matchThreshold
         }
 
         val reason = when {
-            hasDenseHair -> "female_audit_rejected_dense_facial_hair"
+            exceedsCleanFaceLimit -> "female_audit_rejected_facial_hair_gt_0_08"
             isMatch && matched.isNotEmpty() -> "female_reference_match:${matched.joinToString("+")}"
             isMatch -> "female_model_match"
             else -> "female_audit_no_match"
@@ -156,9 +180,10 @@ object FemaleAppearanceAuditor {
             referenceCueScore = clampedBoost,
             matchedCueCount = matched.size,
             matchedCues = matched,
-            hasDenseFacialHair = hasDenseHair,
+            hasDenseFacialHair = exceedsCleanFaceLimit,
             profileName = REFERENCE_PROFILE.name,
-            decisionReason = reason
+            decisionReason = reason,
+            femaleVoiceApplied = voiceApplied
         )
     }
 }
@@ -188,9 +213,7 @@ data class MaleReferenceProfile(
 /**
  * Completely independent male-appearance auditor.
  * NEVER reads, invokes, or depends on [FemaleAppearanceAuditor].
- * Evaluates only male reference cues (wider/straighter jaw & broader chin, straighter brows closer to eyes
- * or prominent brow ridge, flatter cheeks, larger nose ratio, broader shoulders, and confirmed beard/mustache/stubble)
- * without extra audit gates (no sharpness, size, yaw, child, shadow, or stabilization delays).
+ * NEVER consumes female voice signals or long-hair female cues.
  */
 object MaleAppearanceAuditor {
 
@@ -253,8 +276,7 @@ object MaleAppearanceAuditor {
         // Covers BOTH full dense beard (Reference 1) AND mustache / chin stubble (Reference 2).
         val hairBoost = if (hasMustacheOrStubble) {
             matched.add(if (hasConfirmedFacialHair) "confirmed_beard_or_mustache" else "mustache_or_stubble")
-            val scaled = (hair * 0.42f).coerceIn(0.08f, MAX_HAIR_BOOST)
-            scaled
+            (hair * 0.42f).coerceIn(0.08f, MAX_HAIR_BOOST)
         } else {
             0f
         }
@@ -297,11 +319,11 @@ object MaleAppearanceAuditor {
 
 /**
  * Resolves blur eligibility strictly using the independent auditors:
- * - `OVERRIDE_LINGERIE_BODY`: ALWAYS true (bypasses MEN_ONLY, WOMEN_ONLY, and everything else).
- * - `WOMEN_ONLY`: governed by [FemaleAppearanceAuditor] and NEVER blurs a subject matched by [MaleAppearanceAuditor]
- *   (confirmed beard/mustache/stubble or stronger male reference match).
+ * - `OVERRIDE_LINGERIE_BODY`: ALWAYS true ONLY when [hasValidRealTarget] is true.
+ * - `WOMEN_ONLY`: governed by [FemaleAppearanceAuditor] (`facialHairScore <= 0.08f`), NEVER blurs
+ *   any confirmed facial hair, `MALE` match, `orientationInversion`, or `neutral_shape_tie`.
  * - `MEN_ONLY`: governed solely by [MaleAppearanceAuditor] (`maleAudit.isMatch`).
- * - `WOMEN_AND_MEN`: true if either independent auditor matches.
+ * - `WOMEN_AND_MEN`: true only when either independent auditor matches (never default-blurs `neutral_shape_tie`).
  */
 object IndependentGenderFilterResolver {
 
@@ -309,40 +331,48 @@ object IndependentGenderFilterResolver {
         personFilter: PersonFilter,
         femaleAudit: FemaleAuditResult,
         maleAudit: MaleAuditResult,
-        isOverrideLingerieBody: Boolean
+        isOverrideLingerieBody: Boolean,
+        hasValidRealTarget: Boolean = true,
+        orientationInversionSuspected: Boolean = false
     ): Boolean {
+        if (!hasValidRealTarget) return false
         if (isOverrideLingerieBody) return true
         return when (personFilter) {
             PersonFilter.WOMEN_ONLY ->
-                femaleAudit.isMatch &&
+                !orientationInversionSuspected &&
+                    femaleAudit.isMatch &&
+                    !femaleAudit.hasDenseFacialHair &&
                     !maleAudit.hasFacialHairCue &&
                     !(maleAudit.isMatch && maleAudit.maleScore >= femaleAudit.femaleScore)
-            PersonFilter.MEN_ONLY -> maleAudit.isMatch
-            PersonFilter.WOMEN_AND_MEN -> femaleAudit.isMatch || maleAudit.isMatch
+            PersonFilter.MEN_ONLY -> maleAudit.isMatch && !orientationInversionSuspected
+            PersonFilter.WOMEN_AND_MEN ->
+                !orientationInversionSuspected && (femaleAudit.isMatch || maleAudit.isMatch)
         }
     }
 
     fun resolveGenderLabel(
         personFilter: PersonFilter,
         femaleAudit: FemaleAuditResult,
-        maleAudit: MaleAuditResult
+        maleAudit: MaleAuditResult,
+        orientationInversionSuspected: Boolean = false
     ): DetectedGender = when (personFilter) {
         PersonFilter.WOMEN_ONLY ->
-            if (shouldEmitForFilter(PersonFilter.WOMEN_ONLY, femaleAudit, maleAudit, false)) {
+            if (shouldEmitForFilter(PersonFilter.WOMEN_ONLY, femaleAudit, maleAudit, false, true, orientationInversionSuspected)) {
                 DetectedGender.FEMALE
-            } else if (maleAudit.isMatch) {
+            } else if (maleAudit.isMatch || maleAudit.hasFacialHairCue) {
                 DetectedGender.MALE
             } else {
                 DetectedGender.UNKNOWN
             }
         PersonFilter.MEN_ONLY ->
-            if (maleAudit.isMatch) DetectedGender.MALE else DetectedGender.UNKNOWN
+            if (maleAudit.isMatch && !orientationInversionSuspected) DetectedGender.MALE else DetectedGender.UNKNOWN
         PersonFilter.WOMEN_AND_MEN -> when {
-            maleAudit.hasFacialHairCue -> DetectedGender.MALE
+            orientationInversionSuspected -> DetectedGender.UNKNOWN
+            maleAudit.hasFacialHairCue || femaleAudit.hasDenseFacialHair -> DetectedGender.MALE
             femaleAudit.isMatch && !maleAudit.isMatch -> DetectedGender.FEMALE
             maleAudit.isMatch && !femaleAudit.isMatch -> DetectedGender.MALE
-            femaleAudit.femaleScore >= maleAudit.maleScore && femaleAudit.isMatch -> DetectedGender.FEMALE
-            maleAudit.isMatch -> DetectedGender.MALE
+            femaleAudit.femaleScore > maleAudit.maleScore && femaleAudit.isMatch -> DetectedGender.FEMALE
+            maleAudit.maleScore > femaleAudit.femaleScore && maleAudit.isMatch -> DetectedGender.MALE
             else -> DetectedGender.UNKNOWN
         }
     }

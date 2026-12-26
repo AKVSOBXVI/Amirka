@@ -323,7 +323,8 @@ class UnifiedRulesAndProactiveSwapTest {
         )
         assertEquals(DetectedGender.MALE, report.predictedGender)
         assertFalse(report.shouldBlurForFilter(PersonFilter.WOMEN_ONLY))
-        assertNull(report.orientationCheck)
+        assertNotNull(report.orientationCheck)
+        assertFalse(report.orientationCheck!!.inversionSuspected)
     }
 
     @Test
@@ -373,9 +374,10 @@ class UnifiedRulesAndProactiveSwapTest {
         assertTrue(outOfRange.isSensitive)
         assertEquals(BlurMode.BODY, outOfRange.overrideBlurMode)
         assertEquals(1.0f, outOfRange.requiredBlurIntensity, 0.0001f)
-        assertEquals(0f, outOfRange.sensitiveNormBounds!!.left, 0.0001f)
-        assertEquals(1f, outOfRange.sensitiveNormBounds!!.right, 0.0001f)
-        assertEquals(1f, outOfRange.sensitiveNormBounds!!.bottom, 0.0001f)
+        val bounds = outOfRange.sensitiveNormBounds!!
+        assertEquals(0f, bounds.left, 0.0001f)
+        assertEquals(1f, bounds.right, 0.0001f)
+        assertEquals(1f, bounds.bottom, 0.0001f)
 
         assertFalse(
             SensitiveContentDetector.hasValidTorsoGeometry(
